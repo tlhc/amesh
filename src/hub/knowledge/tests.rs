@@ -284,6 +284,23 @@ fn publish_trims_content_and_rejects_blank_fields() {
 }
 
 #[test]
+fn publish_rejects_nul_in_any_text_field() {
+    let mut db = store();
+    let author = peer("p1", "c1");
+    for field in ["title", "body", "applies_to", "evidence"] {
+        let status = err(
+            &mut db,
+            "publish",
+            with(entry("t"), field, json!("aaa bbb\u{0}zzz")),
+            &author,
+            NOW,
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+    }
+    assert_eq!(rows(&db), 0);
+}
+
+#[test]
 fn publish_limits_fields_by_utf8_bytes() {
     let mut db = store();
     let author = peer("p1", "c1");
@@ -461,6 +478,138 @@ fn search_matches_like_wildcards_literally() {
 }
 
 #[test]
+fn search_falls_back_to_entries_holding_most_terms() {
+    let mut db = store();
+    let (mine, other) = (peer("p1", "c1"), peer("p2", "c2"));
+    let two = publish(&mut db, &mine, NOW, entry("kestrel osprey"));
+    publish(&mut db, &mine, NOW, entry("kestrel"));
+    publish(&mut db, &other, NOW, entry("kestrel osprey heron"));
+    publish(
+        &mut db,
+        &mine,
+        NOW,
+        with(entry("osprey heron"), "ttl_seconds", json!(10)),
+    );
+    let revoked = publish(&mut db, &mine, NOW, entry("kestrel heron"));
+    ok(
+        &mut db,
+        "revoke",
+        json!({"id": revoked["id"], "reason": "wrong"}),
+        &mine,
+        NOW,
+    );
+    let found = search(
+        &mut db,
+        &mine,
+        NOW + 10,
+        json!({"query": "kestrel osprey heron"}),
+    );
+    assert_eq!(ids(&found), [two["id"].as_str().unwrap()]);
+    assert_eq!(found[0]["missing_terms"], json!(["heron"]));
+
+    let three = publish(&mut db, &mine, NOW + 10, entry("kestrel osprey heron"));
+    let newer = publish(&mut db, &mine, NOW + 11, entry("osprey egret"));
+    let found = search(
+        &mut db,
+        &mine,
+        NOW + 12,
+        json!({"query": "kestrel osprey heron egret"}),
+    );
+    assert_eq!(
+        ids(&found),
+        [
+            three["id"].as_str().unwrap(),
+            newer["id"].as_str().unwrap(),
+            two["id"].as_str().unwrap()
+        ]
+    );
+    assert_eq!(found[0]["missing_terms"], json!(["egret"]));
+    assert_eq!(found[1]["missing_terms"], json!(["kestrel", "heron"]));
+    let five = json!({"query": "kestrel osprey plover dunlin curlew"});
+    assert!(search(&mut db, &mine, NOW + 12, five).is_empty());
+}
+
+#[test]
+fn search_fallback_breaks_ties_by_id_within_the_limit() {
+    let mut db = store();
+    let author = peer("p1", "c1");
+    let mut expected: Vec<String> = (0..2)
+        .map(|_| {
+            publish(&mut db, &author, NOW, entry("kestrel osprey"))["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    expected.sort();
+    let query = "kestrel osprey heron";
+    let found = search(&mut db, &author, NOW, json!({"query": query}));
+    assert_eq!(ids(&found), expected);
+    let first = search(&mut db, &author, NOW, json!({"query": query, "limit": 1}));
+    assert_eq!(ids(&first), [expected[0].as_str()]);
+}
+
+#[test]
+fn search_returns_full_matches_alone_without_missing_terms() {
+    let mut db = store();
+    let author = peer("p1", "c1");
+    let full = publish(&mut db, &author, NOW, entry("kestrel osprey heron"));
+    publish(&mut db, &author, NOW + 1, entry("kestrel osprey"));
+    let found = search(
+        &mut db,
+        &author,
+        NOW + 2,
+        json!({"query": "kestrel osprey heron"}),
+    );
+    assert_eq!(ids(&found), [full["id"].as_str().unwrap()]);
+    assert!(found[0].get("missing_terms").is_none());
+}
+
+#[test]
+fn search_keeps_one_and_two_term_queries_strict() {
+    let mut db = store();
+    let author = peer("p1", "c1");
+    publish(&mut db, &author, NOW, entry("kestrel"));
+    for query in ["heron", "kestrel heron", "kestrel KESTREL heron"] {
+        let found = search(&mut db, &author, NOW, json!({"query": query}));
+        assert!(found.is_empty(), "{query}");
+    }
+}
+
+#[test]
+fn search_fallback_matches_like_wildcards_literally() {
+    let mut db = store();
+    let author = peer("p1", "c1");
+    let literal = publish(
+        &mut db,
+        &author,
+        NOW,
+        with(
+            with(
+                entry("path"),
+                "applies_to",
+                json!("src/hub/job_dag_tests.rs"),
+            ),
+            "body",
+            json!("cpu at 100% load"),
+        ),
+    );
+    publish(
+        &mut db,
+        &author,
+        NOW,
+        with(
+            with(entry("path"), "applies_to", json!("src/hub/jobXdag")),
+            "body",
+            json!("100 requests"),
+        ),
+    );
+    let found = search(&mut db, &author, NOW, json!({"query": "job_dag 100% zzz"}));
+    assert_eq!(ids(&found), [literal["id"].as_str().unwrap()]);
+    assert_eq!(found[0]["missing_terms"], json!(["zzz"]));
+}
+
+#[test]
 fn search_orders_newest_first_then_by_id() {
     let mut db = store();
     let author = peer("p1", "c1");
@@ -520,7 +669,12 @@ fn search_validates_the_query() {
     let widest = format!(" {} ", "a".repeat(256));
     assert!(search(&mut db, &author, NOW, json!({"query": widest})).is_empty());
     let too_long = "a".repeat(257);
-    for query in ["  ", "a b c d e f g h i", too_long.as_str()] {
+    for query in [
+        "  ",
+        "a b c d e f g h i",
+        too_long.as_str(),
+        "kestrel osprey heron \u{0}",
+    ] {
         let status = err(&mut db, "search", json!({"query": query}), &author, NOW);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
     }

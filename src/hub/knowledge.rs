@@ -194,13 +194,14 @@ fn publish(
 
 fn search(db: &Connection, args: SearchArgs, peer: &Peer, now: u64) -> Result<Value, Failure> {
     let query = args.query.trim();
-    let terms: Vec<&str> = query.split_whitespace().collect();
+    let mut terms: Vec<&str> = query.split_whitespace().collect();
     if terms.is_empty() || terms.len() > QUERY_TERMS || query.len() > QUERY_BYTES {
         return Err(fail(
             StatusCode::BAD_REQUEST,
             format!("query must be 1 to {QUERY_TERMS} terms within {QUERY_BYTES} UTF-8 bytes"),
         ));
     }
+    no_nul("query", query)?;
     let limit = args.limit.unwrap_or(SEARCH_LIMIT);
     if !(1..=SEARCH_LIMIT).contains(&limit) {
         return Err(fail(
@@ -208,55 +209,87 @@ fn search(db: &Connection, args: SearchArgs, peer: &Peer, now: u64) -> Result<Va
             format!("limit must be 1 to {SEARCH_LIMIT}"),
         ));
     }
+    /* LIKE folds ASCII case only, so a term repeated in another ASCII case is one condition
+    and must count once toward the fallback below */
+    let mut seen = std::collections::HashSet::new();
+    terms.retain(|term| seen.insert(term.to_ascii_lowercase()));
     /* every term is literal: LIKE's wildcards and its escape character are escaped, and the
     fields are joined by a newline no term can hold, so a term never matches across two.
     Evidence stays out: it is only checked for shape, never for truth */
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM knowledge WHERE circle = ?1 AND revoked_at IS NULL AND expires_at > ?2"
-    );
     let mut values: Vec<rusqlite::types::Value> =
         vec![peer.circle.clone().into(), secs(now).into()];
-    for term in terms {
+    let mut hits = Vec::new();
+    for (index, term) in terms.iter().enumerate() {
         let pattern = term
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
         values.push(format!("%{pattern}%").into());
-        sql.push_str(&format!(
-            " AND (title || char(10) || body || char(10) || applies_to) LIKE ?{} ESCAPE '\\'",
+        hits.push(format!(
+            "((title || char(10) || body || char(10) || applies_to) LIKE ?{} ESCAPE '\\') AS hit_{index}",
             values.len()
         ));
     }
-    values.push(secs(limit).into());
-    sql.push_str(&format!(
-        " ORDER BY created_at DESC, id ASC LIMIT ?{}",
-        values.len()
-    ));
-    let mut statement = db.prepare(&sql).map_err(internal)?;
-    let items = statement
-        .query_map(params_from_iter(values), |row| {
-            let entry = entry(row, now)?;
-            let excerpt: String = entry["body"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(EXCERPT_CHARS)
-                .collect();
-            Ok(json!({
-                "id": entry["id"],
-                "title": entry["title"],
-                "excerpt": excerpt,
-                "applies_to": entry["applies_to"],
-                "publisher_peer": entry["publisher_peer"],
-                "publisher_session": entry["publisher_session"],
-                "created_at": entry["created_at"],
-                "expires_at": entry["expires_at"],
-                "status": entry["status"],
-            }))
-        })
-        .map_err(internal)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(internal)?;
+    let matched: Vec<String> = (0..terms.len())
+        .map(|index| format!("hit_{index}"))
+        .collect();
+    let matched = matched.join(" + ");
+    let sql = format!(
+        "SELECT * FROM (SELECT {COLUMNS}, {} FROM knowledge \
+         WHERE circle = ?1 AND revoked_at IS NULL AND expires_at > ?2) \
+         WHERE {matched} >= ?{} ORDER BY {matched} DESC, created_at DESC, id ASC LIMIT ?{}",
+        hits.join(", "),
+        values.len() + 1,
+        values.len() + 2
+    );
+    let run = |need: usize| -> Result<Vec<Value>, Failure> {
+        let mut bound = values.clone();
+        bound.push((need as i64).into());
+        bound.push(secs(limit).into());
+        let mut statement = db.prepare(&sql).map_err(internal)?;
+        let items = statement
+            .query_map(params_from_iter(bound), |row| {
+                let entry = entry(row, now)?;
+                let excerpt: String = entry["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(EXCERPT_CHARS)
+                    .collect();
+                let mut item = json!({
+                    "id": entry["id"],
+                    "title": entry["title"],
+                    "excerpt": excerpt,
+                    "applies_to": entry["applies_to"],
+                    "publisher_peer": entry["publisher_peer"],
+                    "publisher_session": entry["publisher_session"],
+                    "created_at": entry["created_at"],
+                    "expires_at": entry["expires_at"],
+                    "status": entry["status"],
+                });
+                let mut missing = Vec::new();
+                for (index, term) in terms.iter().enumerate() {
+                    if row.get::<_, i64>(format!("hit_{index}").as_str())? == 0 {
+                        missing.push(*term);
+                    }
+                }
+                if !missing.is_empty() {
+                    item["missing_terms"] = json!(missing);
+                }
+                Ok(item)
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(internal)?;
+        Ok(items)
+    };
+    let mut items = run(terms.len())?;
+    /* a query of three or more terms that misses by a word still names its entry; one or two
+    terms stay strict, since half of two is any one common word */
+    let fallback = terms.len().div_ceil(2).max(2);
+    if items.is_empty() && fallback < terms.len() {
+        items = run(fallback)?;
+    }
     Ok(json!({"items": items}))
 }
 
@@ -453,6 +486,7 @@ fn text(field: &str, value: &str, max: usize) -> Result<String, Failure> {
             format!("{field} must be 1 to {max} UTF-8 bytes after trimming"),
         ));
     }
+    no_nul(field, value)?;
     Ok(value.to_string())
 }
 
@@ -465,7 +499,20 @@ fn body_text(value: &str, max: usize) -> Result<String, Failure> {
             format!("body must be 1 to {max} UTF-8 bytes as given"),
         ));
     }
+    no_nul("body", value)?;
     Ok(value.to_string())
+}
+
+/* LIKE reads both its pattern and the text only up to a NUL: a query term is cut there (one
+that starts with a NUL matches every entry), and stored text after one could never match */
+fn no_nul(field: &str, value: &str) -> Result<(), Failure> {
+    if value.contains('\0') {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("{field} must not contain U+0000"),
+        ));
+    }
+    Ok(())
 }
 
 fn secs(value: u64) -> i64 {
