@@ -1378,6 +1378,16 @@ export default function AmeshHooks(pi) {
     }
     id = selfId || id;
     const bind = process.env.AMESH_BIND || "127.0.0.1:8378";
+    /* pi's global WebSocket is undici on an EnvHttpProxyAgent, which sends ws:// through
+    http_proxy and ignores CIDR no_proxy entries; dial the hub directly, as the CLI does.
+    undici reads no_proxy ?? NO_PROXY, while curl and pi-ai treat an empty no_proxy as unset
+    and honour "*" only as the whole value, so both views keep what they had */
+    if (process.env.http_proxy ?? process.env.HTTP_PROXY) {
+      const key = process.env.no_proxy !== undefined ? "no_proxy" : "NO_PROXY";
+      const current = process.env[key] || process.env.NO_PROXY || "";
+      const entries = current.split(/[,\s]/);
+      process.env[key] = entries.includes("*") || entries.includes(bind) ? current : [current, bind].filter(Boolean).join(",");
+    }
     socket = new WebSocket(`ws://${bind}/ws`);
     const active = socket;
     socket.addEventListener("open", () => {

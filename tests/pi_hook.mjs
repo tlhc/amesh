@@ -44,6 +44,8 @@ globalThis.WebSocket = class {
       throw new Error("connect-fail");
     }
     this.url = url;
+    /* what pi's undici dispatcher would read when this socket dials */
+    this.noProxy = process.env.no_proxy ?? process.env.NO_PROXY;
     this.readyState = 0;
     this._l = {};
     socketSink.push(this);
@@ -291,6 +293,116 @@ if (!daemonOnly) {
   );
   await capHandlers.get("session_shutdown")({}, context);
   delete process.env.AMESH_CONNECT_BACKOFF_MS;
+}
+/* pi's global WebSocket sends ws:// through http_proxy and matches no_proxy literally, so a
+CIDR entry such as 127.0.0.0/8 never covers the hub: the hub endpoint has to be in the
+variable undici reads by the time the socket dials */
+if (!daemonOnly) {
+  const proxyKeys = ["http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"];
+  const savedProxyEnv = Object.fromEntries(proxyKeys.map((key) => [key, process.env[key]]));
+  const proxySockets = [];
+  socketSink = proxySockets;
+  wsFailRemaining = 0;
+  process.env.AMESH_CONNECT_BACKOFF_MS = "10";
+  const entries = (value) => String(value ?? "").split(/[,\s]/).filter(Boolean);
+  async function DialWith(env) {
+    for (const key of proxyKeys) {
+      if (env[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = env[key];
+      }
+    }
+    proxySockets.length = 0;
+    const proxyHandlers = new Map();
+    AmeshHooks({
+      on(event, handler) { proxyHandlers.set(event, handler); },
+      sendMessage() {},
+      sendUserMessage() {},
+      registerTool() {},
+    });
+    await proxyHandlers.get("session_start")({}, context);
+    await waitCount(proxySockets, 1, 4000);
+    return proxyHandlers;
+  }
+  try {
+    await test("an http proxy gets the hub endpoint into no_proxy before the socket dials", async () => {
+      const proxyHandlers = await DialWith({ http_proxy: "http://127.0.0.1:9", no_proxy: "127.0.0.0/8" });
+      try {
+        assert.equal(proxySockets.length, 1, "the socket dialed");
+        assert.deepEqual(entries(proxySockets[0].noProxy), ["127.0.0.0/8", process.env.AMESH_BIND]);
+        proxySockets[0].close();
+        assert.equal(await waitUntil(() => proxySockets.length >= 2, 4000), true, "the socket redialed");
+        assert.deepEqual(entries(proxySockets[1].noProxy), ["127.0.0.0/8", process.env.AMESH_BIND], "a redial adds nothing");
+        assert.equal(process.env.NO_PROXY, undefined, "no_proxy is the variable undici reads");
+      } finally {
+        await proxyHandlers.get("session_shutdown")({}, context);
+      }
+    });
+    await test("NO_PROXY carries the hub endpoint when no_proxy is unset", async () => {
+      const proxyHandlers = await DialWith({ HTTP_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost" });
+      try {
+        assert.equal(proxySockets.length, 1, "the socket dialed");
+        assert.deepEqual(entries(proxySockets[0].noProxy), ["localhost", process.env.AMESH_BIND]);
+        assert.equal(process.env.no_proxy, undefined);
+      } finally {
+        await proxyHandlers.get("session_shutdown")({}, context);
+      }
+    });
+    await test("without an http proxy the environment is left alone", async () => {
+      /* an empty http_proxy wins over HTTP_PROXY in undici, so it means no proxy as well */
+      for (const env of [{}, { http_proxy: "", HTTP_PROXY: "http://127.0.0.1:9" }]) {
+        const proxyHandlers = await DialWith(env);
+        try {
+          assert.equal(proxySockets.length, 1, "the socket dialed");
+          assert.equal(process.env.no_proxy, undefined);
+          assert.equal(process.env.NO_PROXY, undefined);
+        } finally {
+          await proxyHandlers.get("session_shutdown")({}, context);
+        }
+      }
+    });
+    /* undici bypasses every host on a "*" anywhere in the list, but curl, Python and pi-ai
+    honour it only as the whole value, so appending to it would send their traffic to the proxy */
+    await test("a wildcard no_proxy stays as it is", async () => {
+      for (const [env, key] of [[{ http_proxy: "http://127.0.0.1:9", no_proxy: "*" }, "no_proxy"], [{ HTTP_PROXY: "http://127.0.0.1:9", NO_PROXY: "*" }, "NO_PROXY"]]) {
+        const proxyHandlers = await DialWith(env);
+        try {
+          assert.equal(proxySockets.length, 1, "the socket dialed");
+          assert.equal(process.env[key], "*");
+        } finally {
+          await proxyHandlers.get("session_shutdown")({}, context);
+        }
+      }
+    });
+    /* undici lets an empty no_proxy shadow NO_PROXY, while curl and pi-ai fall back to NO_PROXY:
+    the hub goes into no_proxy together with what NO_PROXY held, so neither view loses entries */
+    await test("an empty no_proxy is seeded from NO_PROXY", async () => {
+      const proxyHandlers = await DialWith({ http_proxy: "http://127.0.0.1:9", no_proxy: "", NO_PROXY: "corp.internal" });
+      try {
+        assert.equal(proxySockets.length, 1, "the socket dialed");
+        assert.deepEqual(entries(proxySockets[0].noProxy), ["corp.internal", process.env.AMESH_BIND]);
+        assert.equal(process.env.NO_PROXY, "corp.internal");
+      } finally {
+        await proxyHandlers.get("session_shutdown")({}, context);
+      }
+      const wildcardHandlers = await DialWith({ http_proxy: "http://127.0.0.1:9", no_proxy: "", NO_PROXY: "*" });
+      try {
+        assert.equal(process.env.no_proxy, "*", "the wildcard reaches undici as well");
+      } finally {
+        await wildcardHandlers.get("session_shutdown")({}, context);
+      }
+    });
+  } finally {
+    for (const key of proxyKeys) {
+      if (savedProxyEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedProxyEnv[key];
+      }
+    }
+    delete process.env.AMESH_CONNECT_BACKOFF_MS;
+  }
 }
 socketSink = sockets;
 wsFailRemaining = 1;
