@@ -47,6 +47,9 @@ daemon
   gc [--apply true] [--attachments-days N] [--home DIR]
                                    Default dry-run. --apply true deletes leftover stamps/logs and dead pid files.
                                    Attachments are skipped unless --attachments-days N is set.
+                                   pi inbox journals no live window holds, with no row in the last 24 h,
+                                   go too: under --home, or under HOME when AMESH_STATE is its default. The
+                                   hub on that default state also removes them at start and every minute.
   setup [pi|claude-code|codex|opencode] [--home DIR] [--peer-id ID]
                                    Default installs all four runtimes. --peer-id applies to pi/Claude/Codex; OpenCode names peers per session.
   uninstall [pi|claude-code|codex|opencode] [--home DIR] [--apply true]
@@ -2001,6 +2004,131 @@ pub(crate) fn gc_candidates(
     out
 }
 
+/* heldSeconds in pi_hook.js: past it, pi gives a held record up. A done row may go with it,
+since pi checks a replay against the marker its injection left in the session */
+const PI_INBOX_KEEP_SECS: u64 = 24 * 3600;
+
+pub(crate) struct PiInboxSweep {
+    pub(crate) removed: Vec<PathBuf>,
+    pub(crate) kept: Vec<(String, String)>,
+}
+
+/* where pi keeps amesh's accept journals for this user, the directory `setup pi` targets. Only
+a hub or gc on this home's default state owns it: one on its own AMESH_STATE, a test's or a
+sandbox's, may still share HOME with a real user */
+pub(crate) fn pi_inbox_dir(state: &Path) -> Option<PathBuf> {
+    if state != default_state_file() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let args = Args::parse(&[], &[]).ok()?;
+    Some(pi_agent_dir(&args, Path::new(&home)).join("amesh-inbox"))
+}
+
+/* one pass over a pi agent's amesh-inbox, name by name. A name whose lock a live window holds,
+or whose journal has any row inside the keep window, is left alone. Otherwise
+its journal and staging file go first and its lock file last, all while this pass holds the
+lock, so a window starting meanwhile waits instead of writing beside the deletion */
+pub(crate) fn sweep_pi_inbox(dir: &Path, apply: bool) -> PiInboxSweep {
+    let mut sweep = PiInboxSweep {
+        removed: Vec::new(),
+        kept: Vec::new(),
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return sweep;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        match [".jsonl.owner", ".jsonl.tmp", ".jsonl"]
+            .iter()
+            .find_map(|suffix| file.strip_suffix(suffix))
+        {
+            Some(name) if !name.is_empty() => names.push(name.to_string()),
+            _ => sweep.kept.push((file, "unknown file".into())),
+        }
+    }
+    names.sort();
+    names.dedup();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    for name in names {
+        let journal = dir.join(format!("{name}.jsonl"));
+        let owner = dir.join(format!("{name}.jsonl.owner"));
+        /* dropping it at the end of this name releases the lock */
+        let lock = match OpenOptions::new().read(true).write(true).open(&owner) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(fs::TryLockError::WouldBlock) => {
+                    sweep.kept.push((name, "held".into()));
+                    continue;
+                }
+                Err(fs::TryLockError::Error(error)) => {
+                    sweep.kept.push((name, format!("error: lock: {error}")));
+                    continue;
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                sweep.kept.push((name, format!("error: lock: {error}")));
+                continue;
+            }
+        };
+        match active_since(&journal, now.saturating_sub(PI_INBOX_KEEP_SECS)) {
+            Ok(false) => {}
+            Ok(true) => {
+                sweep.kept.push((name, "active within 24h".into()));
+                continue;
+            }
+            Err(error) => {
+                sweep.kept.push((name, format!("error: journal: {error}")));
+                continue;
+            }
+        }
+        let mut doomed = vec![journal, dir.join(format!("{name}.jsonl.tmp"))];
+        /* only a lock file this pass holds: one that appeared after it found none is a window
+        starting now, which holds it */
+        doomed.extend(lock.is_some().then_some(owner));
+        for path in doomed {
+            if !path.exists() {
+                continue;
+            }
+            if apply {
+                if let Err(error) = fs::remove_file(&path) {
+                    sweep.kept.push((
+                        name.clone(),
+                        format!("error: remove {}: {error}", path.display()),
+                    ));
+                    break;
+                }
+            }
+            sweep.removed.push(path);
+        }
+    }
+    if apply && fs::read_dir(dir).is_ok_and(|mut left| left.next().is_none()) {
+        let _ = fs::remove_dir(dir);
+    }
+    sweep
+}
+
+/* whether a pi journal has a row inside the window, accept, claim or done alike: pi gives an
+undelivered row up after 24 h, and a done row answers a replay before pi reads the session for
+its marker. A row without a time counts as recent. A torn line, even one cut inside a character,
+never had its recv sent, so the hub still holds that record */
+fn active_since(journal: &Path, since: u64) -> io::Result<bool> {
+    let bytes = match fs::read(journal) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|row| row["at"].as_u64().unwrap_or(u64::MAX) >= since))
+}
+
 fn sweep_stale_runtime_files() {
     let Some(dir) = hook_ws_dir() else {
         return;
@@ -2063,6 +2191,22 @@ fn gc(args: &Args) -> Result<Value> {
         (false, true) => request("POST", "/gc", Some(json!({"apply": apply})))
             .unwrap_or_else(|error| json!({"error": error.to_string()})),
     };
+    let pi_inbox = if home_set {
+        Some(pi_agent_dir(args, &home(args)?).join("amesh-inbox"))
+    } else {
+        pi_inbox_dir(&state_file())
+    };
+    let pi_inbox = pi_inbox.map_or_else(
+        || json!("not run: AMESH_STATE is not this home's default"),
+        |dir| {
+            let sweep = sweep_pi_inbox(&dir, apply);
+            json!({
+                "dir": dir.display().to_string(),
+                "removed": sweep.removed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+                "kept": sweep.kept.iter().map(|(name, reason)| json!({"name": name, "reason": reason})).collect::<Vec<_>>(),
+            })
+        },
+    );
     Ok(json!({
         "ok": true,
         "dry_run": !apply,
@@ -2074,6 +2218,7 @@ fn gc(args: &Args) -> Result<Value> {
         "attachments_days": days,
         "removed": removed,
         "state": state,
+        "pi_inbox": pi_inbox,
     }))
 }
 
@@ -4221,28 +4366,43 @@ fn hook(raw: &[String]) -> Result<()> {
         if raw.len() != 2 {
             return Err("hook hold requires one path".into());
         }
+        use std::os::unix::fs::MetadataExt;
         let parent = std::os::unix::process::parent_id();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        };
+        let mut file = open()?;
         /* stdin is the owning process's pipe: its EOF means that process is gone, and exiting
         here is what releases the lock, including for a waiter still blocked in lock() */
         std::thread::spawn(|| {
             let result = io::copy(&mut io::stdin(), &mut io::sink());
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         });
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                let pid = fs::read_to_string(path).unwrap_or_default();
-                println!("waiting {}", pid.trim());
-                io::stdout().flush()?;
-                file.lock()?;
+        /* a sweep deletes a settled name's lock file while holding it, so a lock won on a file
+        no longer at the path guards nothing: open the path again and wait on that one */
+        loop {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    let pid = fs::read_to_string(path).unwrap_or_default();
+                    println!("waiting {}", pid.trim());
+                    io::stdout().flush()?;
+                    file.lock()?;
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            let held = file.metadata()?;
+            if fs::metadata(path)
+                .is_ok_and(|now| now.dev() == held.dev() && now.ino() == held.ino())
+            {
+                break;
+            }
+            file = open()?;
         }
         file.set_len(0)?;
         writeln!(file, "{parent}")?;

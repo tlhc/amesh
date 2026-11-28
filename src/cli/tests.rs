@@ -1246,3 +1246,173 @@ fn ack_reminder_uses_schema_message_field() {
     );
     assert!(!reminder.contains("correlation_id, result"), "{reminder}");
 }
+
+/* a scratch pi amesh-inbox per test, under its own directory in the system temp dir */
+fn pi_inbox_fixture(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "amesh-pi-inbox-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .join("amesh-inbox");
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn write_journal(dir: &Path, name: &str, rows: &[Value]) {
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(dir.join(format!("{name}.jsonl")), text).unwrap();
+}
+
+#[test]
+fn pi_inbox_sweep_removes_a_settled_name_lock_file_last() {
+    let dir = pi_inbox_fixture("settled");
+    let then = epoch_secs() - 2 * 86400;
+    write_journal(
+        &dir,
+        "old-pi",
+        &[
+            json!({"t": "a", "id": "r1", "at": then, "text": "x"}),
+            json!({"t": "d", "id": "r1", "at": then}),
+        ],
+    );
+    fs::write(dir.join("old-pi.jsonl.tmp"), "").unwrap();
+    fs::write(dir.join("old-pi.jsonl.owner"), "123\n").unwrap();
+    let dry = sweep_pi_inbox(&dir, false);
+    assert_eq!(
+        dry.removed.len(),
+        3,
+        "a dry run reports the journal, staging file and lock"
+    );
+    assert!(
+        dir.join("old-pi.jsonl.owner").exists(),
+        "a dry run removes nothing"
+    );
+    let sweep = sweep_pi_inbox(&dir, true);
+    assert!(sweep.kept.is_empty(), "{:?}", sweep.kept);
+    assert_eq!(
+        sweep.removed,
+        vec![
+            dir.join("old-pi.jsonl"),
+            dir.join("old-pi.jsonl.tmp"),
+            dir.join("old-pi.jsonl.owner")
+        ],
+        "the lock file goes last"
+    );
+    assert!(!dir.exists(), "an emptied inbox directory goes too");
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn pi_inbox_sweep_leaves_a_name_whose_lock_is_held() {
+    let dir = pi_inbox_fixture("held");
+    write_journal(&dir, "live-pi", &[json!({"t": "d", "id": "r1", "at": 1})]);
+    let owner = dir.join("live-pi.jsonl.owner");
+    fs::write(&owner, "1\n").unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&owner)
+        .unwrap();
+    lock.lock().unwrap();
+    let sweep = sweep_pi_inbox(&dir, true);
+    assert!(sweep.removed.is_empty(), "{:?}", sweep.removed);
+    assert_eq!(
+        sweep.kept,
+        vec![("live-pi".to_string(), "held".to_string())]
+    );
+    assert!(owner.exists() && dir.join("live-pi.jsonl").exists());
+    drop(lock);
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn pi_inbox_sweep_keeps_a_journal_with_any_row_inside_the_window() {
+    let dir = pi_inbox_fixture("recent");
+    let now = epoch_secs();
+    write_journal(
+        &dir,
+        "busy-pi",
+        &[
+            json!({"t": "a", "id": "fresh", "at": now - 60, "text": "x"}),
+            json!({"t": "a", "id": "stale", "at": now - 2 * 86400, "text": "y"}),
+        ],
+    );
+    write_journal(
+        &dir,
+        "tomb-pi",
+        &[json!({"t": "d", "id": "r1", "at": now - 60})],
+    );
+    write_journal(
+        &dir,
+        "odd-pi",
+        &[json!({"t": "a", "id": "r2", "text": "z"})],
+    );
+    let sweep = sweep_pi_inbox(&dir, true);
+    assert!(sweep.removed.is_empty(), "{:?}", sweep.removed);
+    let active = |name: &str| (name.to_string(), "active within 24h".to_string());
+    assert_eq!(
+        sweep.kept,
+        vec![active("busy-pi"), active("odd-pi"), active("tomb-pi")],
+        "an undelivered row, a tombstone and a row without a time all keep their journal"
+    );
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn pi_inbox_sweep_reads_past_a_torn_tail_cut_inside_a_character() {
+    let dir = pi_inbox_fixture("torn");
+    let then = epoch_secs() - 3 * 86400;
+    let mut bytes = format!(
+        "{}\n{}\n{{\"t\":\"a\",\"id\":\"torn\",\"text\":\"",
+        json!({"t": "a", "id": "r1", "at": then, "text": "x"}),
+        json!({"t": "s", "id": "r1", "at": then + 30, "session": "s1"})
+    )
+    .into_bytes();
+    bytes.extend_from_slice(&"中".as_bytes()[..2]);
+    fs::write(dir.join("torn-pi.jsonl"), bytes).unwrap();
+    let sweep = sweep_pi_inbox(&dir, false);
+    assert!(sweep.kept.is_empty(), "{:?}", sweep.kept);
+    assert_eq!(sweep.removed, vec![dir.join("torn-pi.jsonl")]);
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn pi_inbox_sweep_removes_expired_rows_and_orphans_but_keeps_unknown_files() {
+    let dir = pi_inbox_fixture("orphans");
+    write_journal(
+        &dir,
+        "gone-pi",
+        &[json!({"t": "a", "id": "r1", "at": epoch_secs() - 2 * 86400, "text": "x"})],
+    );
+    fs::write(dir.join("lonely-pi.jsonl.owner"), "9\n").unwrap();
+    fs::write(dir.join("staged-pi.jsonl.tmp"), "").unwrap();
+    fs::write(dir.join("notes.txt"), "keep me").unwrap();
+    let sweep = sweep_pi_inbox(&dir, true);
+    let mut removed = sweep.removed.clone();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            dir.join("gone-pi.jsonl"),
+            dir.join("lonely-pi.jsonl.owner"),
+            dir.join("staged-pi.jsonl.tmp")
+        ]
+    );
+    assert_eq!(
+        sweep.kept,
+        vec![("notes.txt".to_string(), "unknown file".to_string())]
+    );
+    assert!(
+        dir.join("notes.txt").exists(),
+        "an unknown file stays, and so does its directory"
+    );
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}

@@ -2799,6 +2799,91 @@ await test("reinjection stops after three attempts and other messages still deli
   }
 });
 
+await test("a replay whose journal was swept is checked against the session it was owed to", async () => {
+  const dir = InboxLog(cwd);
+  const state = VerifySession();
+  const first = VerifyInstance(state);
+  let second = null;
+  try {
+    await verifyStarted(state, first);
+    const connect = JSON.parse(first.sockets[0].sent[0]);
+    assert.equal(connect.mark_replay, true, "the connect frame asks the hub to mark replays");
+    for (const [id, message] of [["rec-swept-1", "landed marked"], ["rec-swept-2", "landed unmarked"]]) {
+      fire(first.sockets[0], { type: "notify", message, id, from_peer: "amesh-codex", replay: false });
+      deliver(state, first.users.at(-1).content);
+      await first.handlers.get("message_end")({}, state.ctx);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await first.handlers.get("agent_settled")({}, state.ctx);
+    }
+    assert.equal(first.users.length, 2);
+    await first.handlers.get("session_shutdown")({}, state.ctx);
+    /* what the hub's sweep leaves of a journal no window holds */
+    rmSync(InboxLogFile(dir, connect.peer_id));
+    second = VerifyInstance(state);
+    await verifyStarted(state, second);
+    fire(second.sockets[0], { type: "notify", message: "landed marked", id: "rec-swept-1", from_peer: "amesh-codex", replay: true });
+    fire(second.sockets[0], { type: "notify", message: "landed unmarked", id: "rec-swept-2", from_peer: "amesh-codex" });
+    fire(second.sockets[0], { type: "notify", message: "never landed", id: "rec-swept-3", from_peer: "amesh-codex", replay: true });
+    assert.deepEqual(
+      recvsOf(second.sockets[0]).map((frame) => frame.id),
+      ["rec-swept-1", "rec-swept-2", "rec-swept-3"],
+      "every replay is acknowledged once",
+    );
+    assert.equal(Injected(second, "landed marked"), 0, "a replay the session holds is not injected again");
+    assert.equal(Injected(second, "landed unmarked"), 0, "a frame the hub did not mark is checked the same way");
+    assert.equal(Injected(second, "never landed"), 1, "a replay the session lacks is injected");
+    const done = readFileSync(InboxLogFile(dir, connect.peer_id), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.t === "d")
+      .map((row) => row.id);
+    assert.ok(done.includes("rec-swept-1") && done.includes("rec-swept-2"), "an answered replay leaves a done row");
+  } finally {
+    await second?.handlers.get("session_shutdown")({}, state.ctx);
+    await first.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("a replay is matched against the whole session file, in user messages only", async () => {
+  const dir = InboxLog(cwd);
+  const state = VerifySession();
+  const first = VerifyInstance(state);
+  let second = null;
+  try {
+    await verifyStarted(state, first);
+    const connect = JSON.parse(first.sockets[0].sent[0]);
+    fire(first.sockets[0], { type: "notify", message: "deep plain", id: "rec-deep-1", from_peer: "amesh-codex", replay: false });
+    deliver(state, first.users.at(-1).content);
+    await first.handlers.get("message_end")({}, state.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await first.handlers.get("agent_settled")({}, state.ctx);
+    fire(first.sockets[0], { type: "notify", message: "deep escaped", id: 'rec-deep-2"&', from_peer: "amesh-codex", replay: false });
+    deliver(state, first.users.at(-1).content);
+    await first.handlers.get("message_end")({}, state.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(first.users.length, 2);
+    /* a long run after both, then a tool that printed the header of a record pi never took */
+    for (let i = 0; i < 450; i++) {
+      state.history.push({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `step ${i}` }] } });
+    }
+    state.history.push({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: '<peer-message record-id="rec-deep-3">' }] } });
+    await first.handlers.get("session_shutdown")({}, state.ctx);
+    rmSync(InboxLogFile(dir, connect.peer_id));
+    second = VerifyInstance(state);
+    await verifyStarted(state, second);
+    fire(second.sockets[0], { type: "notify", message: "deep plain", id: "rec-deep-1", from_peer: "amesh-codex", replay: true });
+    fire(second.sockets[0], { type: "notify", message: "deep escaped", id: 'rec-deep-2"&', from_peer: "amesh-codex", replay: true });
+    fire(second.sockets[0], { type: "notify", message: "only quoted", id: "rec-deep-3", from_peer: "amesh-codex", replay: true });
+    assert.equal(Injected(second, "deep plain"), 0, "a marker more than 400 entries back still answers the replay");
+    assert.equal(Injected(second, "deep escaped"), 0, "the lookup escapes the id the way the marker was written");
+    assert.equal(Injected(second, "only quoted"), 1, "a marker quoted outside a user message does not count");
+  } finally {
+    await second?.handlers.get("session_shutdown")({}, state.ctx);
+    await first.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
 
 function EntryTextFor(entry) {
   const content = entry?.message?.content;

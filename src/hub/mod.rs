@@ -1878,11 +1878,16 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    if let Some(dir) = crate::cli::pi_inbox_dir(&app.state_path) {
+        let _ = PI_INBOX.set(dir);
+    }
     let sweep_app = app.clone();
     tokio::spawn(async move {
+        sweep_pi_inbox().await;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             sweep_runtime_files(&sweep_app).await;
+            sweep_pi_inbox().await;
         }
     });
     eprintln!("amesh http://{bind} state {}", app.state_path.display());
@@ -4878,6 +4883,26 @@ async fn delete_schedule(
     }
     persist_ok(&mut hub)?;
     Ok(Json(json!({"ok": true, "schedule_id": id})))
+}
+
+/* the user's pi accept journals; set once by serve, so a hub a test builds in-process never
+reaches a real home */
+static PI_INBOX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+async fn sweep_pi_inbox() {
+    let Some(dir) = PI_INBOX.get().cloned() else {
+        return;
+    };
+    let Ok(sweep) =
+        tokio::task::spawn_blocking(move || crate::cli::sweep_pi_inbox(&dir, true)).await
+    else {
+        return;
+    };
+    for (name, reason) in &sweep.kept {
+        if let Some(error) = reason.strip_prefix("error: ") {
+            eprintln!("amesh sweep: pi inbox {name}: {error}");
+        }
+    }
 }
 
 /* Every peer the hub still knows keeps its stamp and log. What is left over belongs to

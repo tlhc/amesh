@@ -10065,3 +10065,161 @@ fn codex_drainer_reports_an_unloaded_thread_in_status() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/* a pi inbox under the sandbox home: a settled name a sweep may take, and the files it should */
+fn stale_pi_inbox(root: &Path) -> PathBuf {
+    let inbox = root.join(".pi/agent/amesh-inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::write(
+        inbox.join("old-pi.jsonl"),
+        format!("{}\n", json!({"t": "d", "id": "r1", "at": 1})),
+    )
+    .unwrap();
+    fs::write(inbox.join("old-pi.jsonl.owner"), "1\n").unwrap();
+    inbox
+}
+
+#[test]
+fn gc_reports_stale_pi_inbox_files_and_removes_them_with_apply() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.root.to_str().unwrap();
+    let inbox = stale_pi_inbox(&sandbox.root);
+    let dry = sandbox.json(&["gc", "--home", home], None);
+    assert_eq!(
+        dry["pi_inbox"]["removed"].as_array().unwrap().len(),
+        2,
+        "{dry}"
+    );
+    assert!(
+        inbox.join("old-pi.jsonl.owner").exists(),
+        "a dry run keeps the files"
+    );
+    let applied = sandbox.json(&["gc", "--home", home, "--apply", "true"], None);
+    assert_eq!(
+        applied["pi_inbox"]["removed"].as_array().unwrap().len(),
+        2,
+        "{applied}"
+    );
+    assert!(!inbox.exists(), "the emptied inbox is gone");
+}
+
+#[test]
+fn gc_sweeps_the_pi_inbox_of_home_only_on_that_home_default_state() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    let inbox = stale_pi_inbox(&sandbox.root);
+    let gc = |env: &[(&str, &str)]| -> Value {
+        let output = sandbox.run_text(&["gc", "--apply", "true"], "", env);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let own = gc(&[("HOME", root)]);
+    assert!(own["pi_inbox"].is_string(), "{own}");
+    assert!(
+        inbox.join("old-pi.jsonl").exists() && inbox.join("old-pi.jsonl.owner").exists(),
+        "a gc on AMESH_STATE outside HOME/.amesh must not sweep that home's pi inbox"
+    );
+    let state = format!("{root}/.amesh/state.db");
+    let default = gc(&[("HOME", root), ("AMESH_STATE", state.as_str())]);
+    assert_eq!(
+        default["pi_inbox"]["removed"].as_array().map(Vec::len),
+        Some(2),
+        "{default}"
+    );
+    assert!(!inbox.exists(), "the gc on the default state sweeps it");
+}
+
+#[test]
+fn hook_hold_retakes_a_lock_file_a_sweep_deleted_while_it_waited() {
+    let sandbox = Sandbox::new();
+    let owner = sandbox.root.join("x.jsonl.owner");
+    fs::write(&owner, "1\n").unwrap();
+    let sweep = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&owner)
+        .unwrap();
+    sweep.lock().unwrap();
+    let mut holder = sandbox
+        .command()
+        .args(["hook", "hold"])
+        .arg(&owner)
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(holder.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert!(line.starts_with("waiting"), "{line}");
+    fs::remove_file(&owner).unwrap();
+    drop(sweep);
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "owner");
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&owner)
+        .expect("the holder takes a lock file at the path again");
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the file at the path is the one the holder locks"
+    );
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+}
+
+#[test]
+fn hub_on_the_default_state_sweeps_stale_pi_inbox_files_when_it_starts() {
+    let mut sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    let inbox = stale_pi_inbox(&sandbox.root);
+    fs::write(
+        inbox.join("live-pi.jsonl"),
+        format!("{}\n", json!({"t": "d", "id": "r2", "at": 1})),
+    )
+    .unwrap();
+    let mut holder = sandbox
+        .command()
+        .args(["hook", "hold"])
+        .arg(inbox.join("live-pi.jsonl.owner"))
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(holder.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "owner");
+    let state = format!("{root}/.amesh/state.db");
+    sandbox.start_with(&[("HOME", root.as_str()), ("AMESH_STATE", state.as_str())]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while inbox.join("old-pi.jsonl.owner").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !inbox.join("old-pi.jsonl").exists() && !inbox.join("old-pi.jsonl.owner").exists(),
+        "the hub sweeps a settled name at start"
+    );
+    assert!(
+        inbox.join("live-pi.jsonl").exists() && inbox.join("live-pi.jsonl.owner").exists(),
+        "a name a live holder keeps stays"
+    );
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+}
+
+#[test]
+fn hub_on_its_own_state_leaves_the_pi_inbox_of_a_shared_home_alone() {
+    let mut sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    let inbox = stale_pi_inbox(&sandbox.root);
+    sandbox.start_with(&[("HOME", root.as_str())]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        inbox.join("old-pi.jsonl").exists() && inbox.join("old-pi.jsonl.owner").exists(),
+        "a hub on AMESH_STATE outside HOME/.amesh must not sweep that home's pi inbox"
+    );
+}

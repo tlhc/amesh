@@ -452,10 +452,13 @@ export default function AmeshHooks(pi) {
     return "";
   }
 
-  function MarkerIn(entries, id) {
-    const marker = `record-id="${id}"`;
-    for (let i = entries.length - 1; i >= 0 && i >= entries.length - 400; i--) {
-      if (entries[i]?.type === "message" && EntryText(entries[i]).includes(marker)) {
+  /* a record enters the session as a user message; a tool result or a reply can quote its
+  marker without pi ever having taken the record */
+  function MarkerIn(entries, id, depth = 400) {
+    const marker = `record-id="${EscapeAttr(id)}"`;
+    for (let i = entries.length - 1; i >= 0 && i >= entries.length - depth; i--) {
+      const entry = entries[i];
+      if (entry?.type === "message" && entry.message?.role === "user" && EntryText(entry).includes(marker)) {
         return true;
       }
     }
@@ -834,7 +837,7 @@ export default function AmeshHooks(pi) {
     Trim();
   }
 
-  function Accept(entry) {
+  function Accept(entry, replay = false) {
     if (!EnsureLog()) {
       return false;
     }
@@ -842,6 +845,15 @@ export default function AmeshHooks(pi) {
       return true;
     }
     const now = Math.floor(Date.now() / 1000);
+    /* the hub replays a record only to the session it was owed to; once this journal has lost
+    the id, swept, pruned or left under an older name, its marker anywhere in that session's
+    file is what shows pi already took it */
+    const entries = replay ? lastCtx?.sessionManager?.getEntries?.() : null;
+    if (entry.id && Array.isArray(entries) && MarkerIn(entries, entry.id, Infinity)) {
+      accepted.set(entry.id, { entry: null, done: true, at: now });
+      Complete([entry]);
+      return true;
+    }
     if (entry.id) {
       try {
         WriteLog(logFile, [{ t: "a", at: now, ...entry }]);
@@ -1054,13 +1066,15 @@ export default function AmeshHooks(pi) {
       return false;
     }
     const text = body.text || body.message || "";
+    /* only a frame the hub marked as a first copy skips the session check: an HTTP drain
+    carries no mark */
     return Accept({
       id: body.id,
       text: FormatPeer(body.from_peer || "unknown", body.type, text, body.correlation_id, body.id),
       type: body.type,
       session,
       cid: body.correlation_id,
-    });
+    }, body.replay !== false);
   }
 
   function EnqueueInbox(result) {
@@ -1393,7 +1407,7 @@ export default function AmeshHooks(pi) {
     socket.addEventListener("open", () => {
       connectLogged = false;
       sureTries = 0;
-      const frame = { type: "connect", peer_id: id, recv: true, build };
+      const frame = { type: "connect", peer_id: id, recv: true, mark_replay: true, build };
       if (process.env.AMESH_TOKEN) {
         frame.auth_token = process.env.AMESH_TOKEN;
       }

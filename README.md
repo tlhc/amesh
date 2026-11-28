@@ -59,6 +59,8 @@ amesh peer ask amesh-pi "status of the tests" --from-peer operator
 
 A taken name gets `-2`, `-3`; pi, Claude Code, and Codex can pin one with `--peer-id ID` or `AMESH_PEER_ID`. OpenCode assigns an identity per root session. `amesh mcp`, `amesh hook`, and the pi extension start `amesh serve` when the hub is down and `AMESH_BIND` is loopback, `0.0.0.0` or `::`; it logs to `serve.log` next to the state file. `amesh uninstall [runtime] --apply true` removes the hooks and MCP entries.
 
+The pi extension keeps an accept log per peer name in `~/.pi/agent/amesh-inbox`, which stops a replayed message from being injected twice. The hub on the default state deletes a log that no pi window holds once it has gone 24 h without a row, at start and every minute; `amesh gc` lists those logs and `--apply true` deletes them. A replay that arrives after its log is gone is checked against the pi session instead.
+
 ### Codex (App Server)
 
 Codex receives messages through App Server. After `amesh setup codex`, start one server and attach sessions with `--remote unix://`:
