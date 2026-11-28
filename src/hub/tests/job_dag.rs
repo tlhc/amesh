@@ -4962,3 +4962,58 @@ fn a_job_watch_policy_is_declared_by_both_tools() {
         );
     }
 }
+
+#[tokio::test]
+async fn mcp_job_writes_leave_out_the_prompt_the_caller_sent() {
+    let f = team("one", &["boss", "w1"]).await;
+    let (status, created) = f
+        .tool(
+            "amesh_job_create",
+            json!({"title": "audit", "prompt": "list stale docs",
+                "assigned_peer": "w1", "from_peer": "boss"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert!(created.get("prompt").is_none(), "{created}");
+    assert_eq!(created["title"], "audit", "{created}");
+    assert!(created["ask_id"].is_string(), "{created}");
+    let id = created["job_id"].as_str().unwrap().to_string();
+    let (_, updated) = f
+        .tool(
+            "amesh_job_update",
+            json!({"job_id": id, "state": "queued", "prompt": "list stale docs and fix them",
+                "from_peer": "boss"}),
+        )
+        .await;
+    assert!(updated.get("prompt").is_none(), "{updated}");
+    assert_eq!(updated["job_id"], id.as_str(), "{updated}");
+    assert!(updated["ask_id"].is_string(), "{updated}");
+    let (_, shown) = f
+        .tool(
+            "amesh_job_status",
+            json!({"job_id": id, "from_peer": "boss"}),
+        )
+        .await;
+    assert_eq!(shown["prompt"], "list stale docs and fix them", "{shown}");
+    let (_, http) = f
+        .request(
+            "POST",
+            "/jobs",
+            json!({"title": "http", "prompt": "keep it", "from_peer": "boss"}),
+        )
+        .await;
+    assert_eq!(
+        http["prompt"], "keep it",
+        "HTTP keeps the whole job: {http}"
+    );
+    let (_, patched) = f
+        .set_state(
+            &id,
+            json!({"state": "queued", "prompt": "fix them over HTTP", "from_peer": "boss"}),
+        )
+        .await;
+    assert_eq!(
+        patched["prompt"], "fix them over HTTP",
+        "HTTP keeps the whole job: {patched}"
+    );
+}

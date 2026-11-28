@@ -138,6 +138,8 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 
 Argument type errors for `assigned_peer`, `to_peers`, and job metadata (`backend`, `path`), type errors from the shared MCP boolean/integer readers, and malformed `depends_on` return HTTP 200 with `result.isError: true`. The text content is a JSON object with `code: "INVALID_ARGUMENT"`, `field`, `error`, and a correction `hint`. Whole-object validation in `amesh_ack` and `amesh_job_update` keeps HTTP 400. Other errors retain their existing HTTP status; omitted and null optional values keep their defaults.
 
+`amesh_job_create` and `amesh_job_update` return the job without `prompt`; `amesh_job_status`, `amesh_job_list` with `detail=true` and the HTTP routes return it. `amesh_knowledge_publish` returns the entry without `body` and `evidence`; `amesh_knowledge_get` returns them.
+
 ## Aliases
 
 Same handlers, no extra semantics:

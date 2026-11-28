@@ -958,3 +958,53 @@ fn erase_sleep_budget_body(path: &Path) {
     reader.execute_batch("ROLLBACK").unwrap();
     println!("erase sleep budget {requested}");
 }
+
+#[tokio::test]
+async fn mcp_publish_leaves_out_the_text_the_publisher_sent() {
+    let (app, _path) = fixture().await;
+    let call = |name: &str, args: Value| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}})
+    };
+    let text = |body: &Value| -> Value {
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let (status, body) = request(
+        router(app.clone()),
+        "/mcp",
+        call("amesh_knowledge_publish", publication()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let published = text(&body);
+    assert_eq!(published["ok"], true, "{published}");
+    let entry = &published["knowledge"];
+    assert!(entry["id"].is_string(), "{published}");
+    assert!(entry.get("body").is_none(), "{published}");
+    assert!(entry.get("evidence").is_none(), "{published}");
+    let (_, body) = request(
+        router(app.clone()),
+        "/mcp",
+        call(
+            "amesh_knowledge_get",
+            json!({"id": entry["id"], "from_peer": "reader"}),
+        ),
+    )
+    .await;
+    let read = text(&body);
+    assert_eq!(read["knowledge"]["body"], publication()["body"], "{read}");
+    assert_eq!(
+        read["knowledge"]["evidence"],
+        publication()["evidence"],
+        "{read}"
+    );
+    let mut again = publication();
+    again["title"] = json!("inbox ACK over HTTP");
+    let (status, http) = request(router(app.clone()), "/knowledge/publish", again).await;
+    assert_eq!(status, StatusCode::OK, "{http}");
+    assert_eq!(
+        http["knowledge"]["body"],
+        publication()["body"],
+        "HTTP keeps the whole entry: {http}"
+    );
+}

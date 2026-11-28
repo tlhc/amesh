@@ -4203,6 +4203,15 @@ fn job_summary(job: &Job) -> Value {
     })
 }
 
+/* an MCP caller wrote this prompt in the same call, so echoing it back only fills its
+context; HTTP keeps the whole job and amesh_job_status still returns the prompt */
+fn without_prompt(mut job: Value) -> String {
+    if let Some(job) = job.as_object_mut() {
+        job.remove("prompt");
+    }
+    job.to_string()
+}
+
 async fn create_job(
     State(app): State<App>,
     headers: HeaderMap,
@@ -6155,9 +6164,16 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
         | "amesh_knowledge_get"
         | "amesh_knowledge_revoke"
         | "amesh_knowledge_delete" => {
-            knowledge_action(app, name.trim_start_matches("amesh_knowledge_"), args)
-                .await?
-                .to_string()
+            let mut body =
+                knowledge_action(app, name.trim_start_matches("amesh_knowledge_"), args).await?;
+            /* the publisher sent body and evidence in this call; get still returns them */
+            if name == "amesh_knowledge_publish" {
+                if let Some(entry) = body.get_mut("knowledge").and_then(Value::as_object_mut) {
+                    entry.remove("body");
+                    entry.remove("evidence");
+                }
+            }
+            body.to_string()
         }
         "amesh_whoami" => args
             .get("peer_id")
@@ -6368,7 +6384,7 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 }),
             )
             .await?;
-            res.0.to_string()
+            without_prompt(res.0)
         }
         "amesh_job_list" => {
             let hub = app.inner.lock().await;
@@ -6438,7 +6454,7 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 Json(req),
             )
             .await?;
-            res.0.to_string()
+            without_prompt(res.0)
         }
         "amesh_job_cancel" => {
             let id = args
