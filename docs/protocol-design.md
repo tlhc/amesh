@@ -156,4 +156,5 @@ Same handlers, no extra semantics:
 - `amesh_list_peers(detail=true)` returns a JSON array of the same `PeerView` rows used by the snapshot roster, after the usual peer probe and circle check.
 - Rows are sorted by peer ID. The default response keeps its five tab-separated columns.
 - `running` counts jobs; `queued` counts retained inbox records; `activity: null` means unknown. `push` and `acks` describe the current transport.
-- `build` is the current WebSocket client's reported binary identity, or null. With a live connection and a known hub build, `stale` is true when the client build differs or is missing, false when equal; otherwise null. Reinstalling the same commit can change this identity.
+- `build` is the identity the connected client reports, or null. Codex and Claude Code report the amesh binary they run, and the OpenCode plugin the binary it was rendered with (rerun `amesh setup opencode` after a deploy). A Pi extension reports a hash of its `pi_hook.js` template, so a new binary leaves it current unless the template changed.
+- `stale` is true when a connected client's `build` differs from what the hub expects or is missing, false when it matches, and null otherwise.
