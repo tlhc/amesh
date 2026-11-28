@@ -472,7 +472,54 @@ fn knowledge_mcp_ttl_bounds_match_the_publish_contract() {
     let ttl = &publish["inputSchema"]["properties"]["ttl_seconds"];
     assert_eq!(ttl["type"], "integer");
     assert_eq!(ttl["minimum"], 1);
-    assert_eq!(ttl["maximum"], 2_592_000);
+    assert_eq!(ttl["maximum"], json!(crate::hub::knowledge::TTL_MAX));
+    assert_eq!(
+        publish["description"].as_str().unwrap(),
+        crate::hub::knowledge::publish_tool_description()
+    );
+    assert_eq!(
+        ttl["description"].as_str().unwrap(),
+        crate::hub::knowledge::ttl_seconds_description()
+    );
+}
+
+#[test]
+fn knowledge_cli_help_states_the_ttl_bounds() {
+    let help = crate::cli::help_text();
+    let want = format!(
+        "Default TTL {}s, max {}s.",
+        crate::hub::knowledge::TTL_DEFAULT,
+        crate::hub::knowledge::TTL_MAX
+    );
+    assert!(help.contains(&want), "{help}");
+}
+
+#[test]
+fn readme_states_the_ttl_bounds() {
+    let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
+    let want = format!(
+        "expires after {} days by default, at most {}",
+        crate::hub::knowledge::ttl_days(crate::hub::knowledge::TTL_DEFAULT),
+        crate::hub::knowledge::ttl_days(crate::hub::knowledge::TTL_MAX),
+    );
+    assert!(readme.contains(&want), "{readme}");
+}
+
+#[test]
+fn pi_hook_ttl_copy_matches_the_derived_descriptions() {
+    let pi = crate::cli::PI_HOOK_JS;
+    assert!(
+        pi.contains(&crate::hub::knowledge::publish_tool_description()),
+        "pi_hook.js publish description diverged from TTL_DEFAULT"
+    );
+    assert!(
+        pi.contains(&crate::hub::knowledge::ttl_seconds_description()),
+        "pi_hook.js ttl_seconds description diverged from TTL_DEFAULT"
+    );
+    assert!(
+        pi.contains(&format!("maximum: {}", crate::hub::knowledge::TTL_MAX)),
+        "pi_hook.js ttl_seconds maximum diverged from TTL_MAX"
+    );
 }
 
 #[test]

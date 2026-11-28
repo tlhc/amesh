@@ -102,7 +102,7 @@ knowledge
   knowledge publish --title T --body B --applies-to A --evidence E
                     [--ttl-seconds N] [--replaces ID]
                                    Limits are UTF-8 bytes: title 200, body 8192, applies-to
-                                   and evidence 2048 each. Default TTL 604800s, max 2592000s.
+                                   and evidence 2048 each. Default TTL {ttl_default}s, max {ttl_max}s.
                                    --replaces publishes the new entry and withdraws the old
                                    one in one write.
   knowledge search QUERY [--limit N]  Literal AND over title, body and applies-to; query at
@@ -130,10 +130,18 @@ internals
                                    deprecated: hook_ws injects App Server when no Claude inbox socket
 AMESH_BIND defaults to 127.0.0.1:8378; AMESH_TOKEN optionally supplies Bearer auth.";
 
+pub(crate) fn help_text() -> String {
+    HELP.replace(
+        "{ttl_default}",
+        &crate::hub::knowledge::TTL_DEFAULT.to_string(),
+    )
+    .replace("{ttl_max}", &crate::hub::knowledge::TTL_MAX.to_string())
+}
+
 pub fn run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        println!("{HELP}");
+        println!("{}", help_text());
         return Some(0);
     }
     if args == ["serve"] {
@@ -156,7 +164,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
         || args == ["help"]
     {
-        println!("{HELP}");
+        println!("{}", help_text());
         return Ok(());
     }
     let output = match args[0].as_str() {
@@ -1480,7 +1488,7 @@ const KNOWLEDGE_EVIDENCE_MAX: usize = 2048;
 const KNOWLEDGE_REASON_MAX: usize = 1024;
 const KNOWLEDGE_QUERY_MAX: usize = 256;
 const KNOWLEDGE_QUERY_WORDS_MAX: usize = 8;
-const KNOWLEDGE_TTL_MAX: u64 = 2_592_000;
+const KNOWLEDGE_TTL_MAX: u64 = crate::hub::knowledge::TTL_MAX;
 const KNOWLEDGE_LIMIT_MAX: u64 = 5;
 
 /* knowledge calls are the hub's: it owns the circle, the caller identity and the clock,
@@ -1546,7 +1554,7 @@ fn knowledge(raw: &[String]) -> Result<Value> {
                 "applies_to": bounded_flag(&args, "applies-to", KNOWLEDGE_SCOPE_MAX)?,
                 "evidence": bounded_flag(&args, "evidence", KNOWLEDGE_EVIDENCE_MAX)?,
             });
-            /* omitted keys keep the hub's defaults: 7 days, and no replacement */
+            /* omitted keys keep the hub's default TTL and no replacement */
             if let Some(ttl) = number_flag(&args, "ttl-seconds", 1, KNOWLEDGE_TTL_MAX)? {
                 body["ttl_seconds"] = json!(ttl);
             }

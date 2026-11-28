@@ -215,7 +215,7 @@ fn publish_stamps_the_callers_identity_time_and_default_ttl() {
     assert_eq!(knowledge["publisher_peer"], "p1");
     assert_eq!(knowledge["publisher_session"], "p1-session");
     assert_eq!(knowledge["created_at"], NOW);
-    assert_eq!(knowledge["expires_at"], NOW + 7 * DAY);
+    assert_eq!(knowledge["expires_at"], NOW + super::TTL_DEFAULT);
     assert_eq!(knowledge["status"], "active");
     for field in [
         "revoked_at",
@@ -337,7 +337,7 @@ fn publish_limits_fields_by_utf8_bytes() {
 }
 
 #[test]
-fn publish_bounds_ttl_to_whole_seconds_up_to_thirty_days() {
+fn publish_bounds_ttl_to_whole_seconds_up_to_the_max() {
     let mut db = store();
     let author = peer("p1", "c1");
     let shortest = publish(
@@ -351,12 +351,12 @@ fn publish_bounds_ttl_to_whole_seconds_up_to_thirty_days() {
         &mut db,
         &author,
         NOW,
-        with(entry("t"), "ttl_seconds", json!(30 * DAY)),
+        with(entry("t"), "ttl_seconds", json!(super::TTL_MAX)),
     );
-    assert_eq!(longest["expires_at"], NOW + 30 * DAY);
+    assert_eq!(longest["expires_at"], NOW + super::TTL_MAX);
     for ttl in [
         json!(0),
-        json!(30 * DAY + 1),
+        json!(super::TTL_MAX + 1),
         json!(-5),
         json!(1.5),
         json!("60"),

@@ -36,10 +36,33 @@ CREATE INDEX IF NOT EXISTS knowledge_circle_expires ON knowledge(circle, expires
 ";
 
 const COLUMNS: &str = "id,circle,title,body,applies_to,evidence,publisher_peer,publisher_session,created_at,expires_at,revoked_at,revoke_reason,revoked_by_peer,revoked_by_session";
-const TTL_DEFAULT: u64 = 7 * 86400;
-const TTL_MAX: u64 = 30 * 86400;
+pub(crate) const TTL_DEFAULT: u64 = 14 * 86400;
+pub(crate) const TTL_MAX: u64 = 30 * 86400;
 /* how long an expired or revoked entry stays readable by id before purge deletes it */
 const KEEP_SECS: u64 = 7 * 86400;
+
+pub(crate) fn ttl_days(secs: u64) -> u64 {
+    secs / 86400
+}
+
+pub(crate) fn publish_tool_description() -> String {
+    format!(
+        "Publish reusable knowledge you have verified, with applicability and evidence. Same-circle only. Evidence is publisher-reported, not independently certified. Default lifetime {} days, maximum {}; replaces atomically publishes a new entry and revokes the old one.",
+        ttl_days(TTL_DEFAULT),
+        ttl_days(TTL_MAX),
+    )
+}
+
+pub(crate) fn ttl_seconds_description() -> String {
+    format!(
+        "Default {} ({} days), max {} ({} days). Shorten it when earlier revalidation is expected; go past the default only for findings expected to stay applicable with an explicit version or scope and replayable evidence. A pin or URL is not proof of stability, and a TTL never replaces checks before reuse.",
+        TTL_DEFAULT,
+        ttl_days(TTL_DEFAULT),
+        TTL_MAX,
+        ttl_days(TTL_MAX),
+    )
+}
+
 const SEARCH_LIMIT: u64 = 5;
 /* a delete waits this long for another connection before it reports the bytes as left behind */
 const ERASE_BUSY_MS: u64 = 500;

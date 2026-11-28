@@ -1,7 +1,7 @@
 mod derive;
 mod inbox;
 mod job_history;
-mod knowledge;
+pub(crate) mod knowledge;
 
 use inbox::{Inbox, Outbound, QueuedRecord};
 
@@ -6075,14 +6075,16 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
             t
         },
         {
+            let publish_desc = knowledge::publish_tool_description();
+            let ttl_desc = knowledge::ttl_seconds_description();
             let mut t = obj(
-                "Publish reusable knowledge you have verified, with applicability and evidence. Same-circle only. Evidence is publisher-reported, not independently certified. Default lifetime 7 days, maximum 30; replaces atomically publishes a new entry and revokes the old one.",
+                &publish_desc,
                 json!({
                     "title": {"type":"string", "description":"Name the project, question and answer with useful identifiers; at most 200 UTF-8 bytes"},
                     "body": {"type":"string", "description":"Answer one reusable question. The first 300 characters form the search excerpt: lead with the scoped answer. Add a short keys: line with exact identifiers and the user's search words, in both the user's language and the entry's. Distinguish measured, source-checked and inferred claims; keep inferred claims qualified and preserve conditions and exceptions. Stored as given including whitespace; at most 8192 UTF-8 bytes before trimming"},
                     "applies_to": {"type":"string", "description":"Use pin: repo@commit plus the checked working-tree state (clean or identified dirty content); watch: actual repository-relative paths; scope: modes, versions, dependencies and environment. For non-repository findings name the checked version or host. State what changes require revalidation. At most 2048 UTF-8 bytes"},
                     "evidence": {"type":"string", "description":"Map claims to source paths/functions/lines or replay commands and observed results. Use durable artifact references and hashes where available; label temporary evidence and its replay limits. At most 2048 UTF-8 bytes"},
-                    "ttl_seconds": {"type":"integer", "minimum":1, "maximum":2592000, "description":"Default 604800 (7 days), max 2592000 (30 days). Shorten it when earlier revalidation is expected; go past the default only for findings expected to stay applicable with an explicit version or scope and replayable evidence. A pin or URL is not proof of stability, and a TTL never replaces checks before reuse."},
+                    "ttl_seconds": {"type":"integer", "minimum":1, "maximum": knowledge::TTL_MAX, "description": ttl_desc},
                     "replaces": {"type":"string", "description":"Id of the entry this one supersedes; set it after search/get only for a verified correction or addition in the same scope. Keep duplicates unchanged; an entry for a different version or scope stays alongside the new entry."}
                 }),
                 &["title", "body", "applies_to", "evidence"],
