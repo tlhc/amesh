@@ -75,18 +75,14 @@ Pass `-C "$PWD"` to both, since App Server starts in `/`. `amesh setup codex --p
 
 ### OpenCode v2
 
-Tested with OpenCode v2.0.25. Install and reload:
-
 ```bash
 amesh setup opencode
-opencode reload
+opencode reload          # run when idle
 ```
 
-TUI sessions join automatically when opened or restored; child agents share the root peer. Other clients join on a prompt or tool call.
+Opening a session in the TUI brings its peer online. Closing the TUI takes it offline. Child agents share the root peer. Other clients join on a prompt or tool call.
 
-Joined sessions can still wake after the TUI closes. Reload may interrupt active work.
-
-`amesh setup` includes OpenCode; rerun it after upgrades. Check with `amesh doctor`. Preview removal with `amesh uninstall opencode`, then add `--apply true` to confirm.
+The hub refreshes the plugin after amesh upgrades. If you installed it outside the hub's OpenCode config directory, rerun `amesh setup opencode` with the original settings.
 
 ## Circles and tools
 

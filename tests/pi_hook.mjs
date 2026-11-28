@@ -865,6 +865,16 @@ for (const [name, reason, entries, expected, history = entries] of [
 }
 
 let inboxSessionIndex = 0;
+function RegisterInboxSession(directory, sessionId) {
+  const input = JSON.stringify({ cwd: directory, session_id: sessionId });
+  /* A transport failure can leave stdout empty even after the hub registered this session. */
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const output = execFileSync(executable, ["hook", "session", "--backend=pi"], { input, encoding: "utf8" });
+    if (output) return JSON.parse(output);
+  }
+  assert.fail(`hook session returned no registration for ${sessionId} in ${directory} after two attempts`);
+}
+
 function InboxSession() {
   const entries = [];
   const sessionId = `pi-inbox-${++inboxSessionIndex}`;
@@ -876,10 +886,7 @@ function InboxSession() {
     },
   };
   const ctx = { cwd, sessionManager };
-  const registered = JSON.parse(execFileSync(executable, ["hook", "session", "--backend=pi"], {
-    input: JSON.stringify({ cwd, session_id: sessionManager.getSessionId() }),
-    encoding: "utf8",
-  }));
+  const registered = RegisterInboxSession(cwd, sessionManager.getSessionId());
   return { ctx, id: registered.peer_id, primer: registered.context };
 }
 
@@ -2002,10 +2009,7 @@ function InboxSessionAt(directory) {
       entries.push({ type: "custom_message", customType, content, display });
     },
   };
-  const registered = JSON.parse(execFileSync(executable, ["hook", "session", "--backend=pi"], {
-    input: JSON.stringify({ cwd: directory, session_id: sessionId }),
-    encoding: "utf8",
-  }));
+  const registered = RegisterInboxSession(directory, sessionId);
   return { ctx: { cwd: directory, sessionManager }, id: registered.peer_id };
 }
 

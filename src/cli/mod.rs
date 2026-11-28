@@ -2259,18 +2259,145 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        if let Ok(existing) = fs::metadata(&path) {
-            file.set_permissions(existing.permissions())?;
+        let result = (|| {
+            if let Ok(existing) = fs::metadata(&path) {
+                file.set_permissions(existing.permissions())?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(temporary, &path)
+        result
     };
     write().map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+fn is_amesh_temporary_file(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix(".amesh-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    uuid::Uuid::try_parse(id).is_ok_and(|uuid| {
+        uuid.get_version_num() == 4
+            && uuid.get_variant() == uuid::Variant::RFC4122
+            && uuid.to_string() == id
+    })
+}
+
+fn opencode_plugin_paths(directory: &Path) -> Result<[PathBuf; 3]> {
+    const ALLOWED_FILES: &[&str] = &["server.js", "tui.js", ".DS_Store"];
+    let plugin_directory = directory.join("amesh");
+    match fs::symlink_metadata(&plugin_directory) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir() {
+                return Err(format!("{}: ownership mismatch", plugin_directory.display()).into());
+            }
+            for entry in fs::read_dir(&plugin_directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let name = entry.file_name();
+                    let name = name.to_str().unwrap_or_default();
+                    /* Another writer may still be publishing this file. */
+                    if ALLOWED_FILES.contains(&name) || is_amesh_temporary_file(name) {
+                        continue;
+                    }
+                }
+                return Err(format!("{}: ownership mismatch", entry.path().display()).into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let paths = [
+        directory.join("amesh.js"),
+        plugin_directory.join("server.js"),
+        plugin_directory.join("tui.js"),
+    ];
+    for path in &paths {
+        if path.try_exists()?
+            && (!path.is_file() || !fs::read_to_string(path)?.starts_with(AMESH_OPENCODE_HOOK_MARK))
+        {
+            return Err(format!("{}: ownership mismatch", path.display()).into());
+        }
+    }
+    Ok(paths)
+}
+
+fn write_opencode_plugin(paths: &[PathBuf; 3], executable: &str, bind: &str) -> Result<()> {
+    let script = include_str!("opencode_hook.js")
+        .replace("__AMESH_EXECUTABLE__", &serde_json::to_string(executable)?)
+        .replace(
+            "__AMESH_BUILD__",
+            &serde_json::to_string(&crate::hub::own_build())?,
+        )
+        .replace("__AMESH_BIND__", &serde_json::to_string(bind)?)
+        .replace(
+            "__AMESH_CATALOG__",
+            &serde_json::to_string(&crate::hub::mcp_tools())?,
+        );
+    let tui = include_str!("opencode_tui.js");
+    if read_optional(&paths[2])? != tui {
+        write_atomic(&paths[2], tui.as_bytes())?;
+    }
+    /* The server carries the build label. Publish it after its companion so a failed
+    refresh can be retried on the next hub start. */
+    write_atomic(&paths[1], script.as_bytes())?;
+    if paths[0].try_exists()? {
+        fs::remove_file(&paths[0])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_opencode_plugin() -> Result<()> {
+    let args = Args::parse(&[], &[])?;
+    let directory = opencode_dir(&args, &home(&args)?)?.join("plugins");
+    let server = directory.join("amesh/server.js");
+    let legacy = directory.join("amesh.js");
+    let Some(installed) = [&server, &legacy].into_iter().find(|path| path.is_file()) else {
+        return Ok(());
+    };
+    let source = fs::read_to_string(installed)?;
+    if !source.starts_with(AMESH_OPENCODE_HOOK_MARK) {
+        return Ok(());
+    }
+    let setting = |prefix: &str| {
+        source
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix)?.strip_suffix(';'))
+    };
+    let Some(executable) =
+        setting("const executable = ").and_then(|raw| serde_json::from_str::<String>(raw).ok())
+    else {
+        return Ok(());
+    };
+    let configured = Path::new(&executable);
+    let current = std::env::current_exe()?.canonicalize()?;
+    if !configured.is_absolute() || configured.canonicalize().ok() != Some(current) {
+        return Ok(());
+    }
+    let build = serde_json::to_string(&crate::hub::own_build())?;
+    if installed == &server
+        && setting("const build = ") == Some(build.as_str())
+        && !legacy.try_exists()?
+    {
+        return Ok(());
+    }
+    let bind: String = serde_json::from_str(
+        setting("const configuredBind = ").ok_or("OpenCode plugin has no configured bind")?,
+    )?;
+    write_opencode_plugin(&opencode_plugin_paths(&directory)?, &executable, &bind)?;
+    eprintln!("amesh: refreshed OpenCode plugin at {}", server.display());
+    Ok(())
 }
 
 fn setup(args: &Args) -> Result<()> {
@@ -2300,41 +2427,9 @@ fn setup(args: &Args) -> Result<()> {
     }
     let root = home(args)?;
     let opencode_paths = if runtimes.contains(&"opencode") {
-        let directory = opencode_dir(args, &root)?.join("plugins");
-        let plugin_directory = directory.join("amesh");
-        match fs::symlink_metadata(&plugin_directory) {
-            Ok(metadata) => {
-                if !metadata.file_type().is_dir() {
-                    return Err(
-                        format!("{}: ownership mismatch", plugin_directory.display()).into(),
-                    );
-                }
-                for entry in fs::read_dir(&plugin_directory)? {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_file()
-                        || !matches!(entry.file_name().to_str(), Some("server.js" | "tui.js"))
-                    {
-                        return Err(
-                            format!("{}: ownership mismatch", entry.path().display()).into()
-                        );
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let paths = [
-            directory.join("amesh.js"),
-            directory.join("amesh/server.js"),
-            directory.join("amesh/tui.js"),
-        ];
-        for path in &paths {
-            let text = read_optional(path)?;
-            if path.exists() && !text.starts_with(AMESH_OPENCODE_HOOK_MARK) {
-                return Err(format!("{}: ownership mismatch", path.display()).into());
-            }
-        }
-        Some(paths)
+        Some(opencode_plugin_paths(
+            &opencode_dir(args, &root)?.join("plugins"),
+        )?)
     } else {
         None
     };
@@ -2363,28 +2458,8 @@ fn setup(args: &Args) -> Result<()> {
             if args.flags.contains_key("peer-id") {
                 eprintln!("opencode names peers per session; --peer-id not applied");
             }
-            let script = include_str!("opencode_hook.js")
-                .replace("__AMESH_EXECUTABLE__", &serde_json::to_string(&executable)?)
-                .replace(
-                    "__AMESH_BUILD__",
-                    &serde_json::to_string(&crate::hub::own_build())?,
-                )
-                .replace(
-                    "__AMESH_BIND__",
-                    &serde_json::to_string(
-                        &std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into()),
-                    )?,
-                )
-                .replace(
-                    "__AMESH_CATALOG__",
-                    &serde_json::to_string(&crate::hub::mcp_tools())?,
-                );
-            let paths = opencode_paths.as_ref().unwrap();
-            write_atomic(&paths[1], script.as_bytes())?;
-            write_atomic(&paths[2], include_str!("opencode_tui.js").as_bytes())?;
-            if paths[0].exists() {
-                fs::remove_file(&paths[0])?;
-            }
+            let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
+            write_opencode_plugin(opencode_paths.as_ref().unwrap(), &executable, &bind)?;
             println!("OpenCode: run opencode reload to load the plugin; reload rebuilds all locations and may interrupt active work");
         } else {
             install_hooks(

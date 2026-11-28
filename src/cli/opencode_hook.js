@@ -45,6 +45,8 @@ export default {
   async setup(ctx) {
     const stop = new AbortController();
     const roots = new Map();
+    // Resolving a session can outlive the window that just disconnected its root.
+    let disconnects = 0;
     const children = new Set();
     const registrations = [];
     const env = { ...process.env };
@@ -142,12 +144,14 @@ export default {
       }
     }
 
-    function Root(info) {
+    function Root(info, openedAt = 0) {
       let root = roots.get(info.id);
-      if (!root) {
+      root?.lifetime.signal.throwIfAborted();
+      if (!root || (root.stop.signal.aborted && root.closedAt <= openedAt)) {
         root = {
           id: info.id,
           cwd: location,
+          lifetime: root?.lifetime ?? new AbortController(),
           stop: new AbortController(),
           generation: 0,
           queue: [],
@@ -158,18 +162,12 @@ export default {
         };
         roots.set(info.id, root);
       }
-      if (root.stop.signal.aborted)
-        throw Object.assign(
-          new Error(
-            "amesh root is stopped; run opencode reload to participate again",
-          ),
-          { code: "stopped" },
-        );
       return root;
     }
 
-    function Terminate(root, reason) {
+    function Disconnect(root) {
       if (root.stop.signal.aborted) return;
+      root.closedAt = ++disconnects;
       root.stop.abort();
       root.generation++;
       clearTimeout(root.retry);
@@ -178,11 +176,33 @@ export default {
       root.socket = undefined;
       root.queue = [];
       root.bytes = 0;
-      Log(
-        new Error(
-          `${root.id}: ${reason}; run opencode reload to participate again`,
-        ),
+    }
+
+    function Terminate(root, reason) {
+      if (root.lifetime.signal.aborted) return;
+      const error = Object.assign(
+        new Error(`${root.id}: ${reason}; run opencode reload to participate again`),
+        { code: "stopped" },
       );
+      root.lifetime.abort(error);
+      Disconnect(root);
+      Log(error);
+    }
+
+    function WindowClosed(root, signal) {
+      const ended = AbortSignal.any([signal, root.lifetime.signal, stop.signal]);
+      return new Promise((done) => {
+        ended.addEventListener(
+          "abort",
+          () => {
+            // Another window may have reopened this root since this watch began.
+            if (!root.lifetime.signal.aborted && !stop.signal.aborted)
+              Disconnect(roots.get(root.id));
+            done(ended.reason);
+          },
+          { once: true },
+        );
+      });
     }
 
     function Activity(root, state, reason, check = false) {
@@ -395,11 +415,10 @@ export default {
     }
 
     async function Join(root, initial) {
-      if (root.stop.signal.aborted || stop.signal.aborted)
-        throw Object.assign(
-          new Error("amesh root is stopped; run opencode reload"),
-          { code: "stopped" },
-        );
+      root.lifetime.signal.throwIfAborted();
+      stop.signal.throwIfAborted();
+      if (root.stop.signal.aborted)
+        throw new Error("amesh session is offline; open it or send a new prompt");
       if (root.join) return root.join;
       if (root.socket && root.socket.readyState < 2) return;
       root.join = (async () => {
@@ -569,6 +588,7 @@ export default {
                   properties: {
                     sessionID: { type: "string", minLength: 1 },
                     state: { enum: ["idle", "work", "wait"] },
+                    watch: { type: "boolean" },
                   },
                   required: ["sessionID", "state"],
                   additionalProperties: false,
@@ -588,14 +608,25 @@ export default {
             events: {},
           },
           {
-            join: async ({ sessionID, state }, context) => {
+            join: async ({ sessionID, state, watch }, context) => {
               try {
-                const root = Root(await Resolve(sessionID));
+                const openedAt = disconnects;
+                const info = await Resolve(sessionID);
+                stop.signal.throwIfAborted();
+                if (watch) context.signal.throwIfAborted();
+                const root = Root(info, openedAt);
+                const closed = watch && WindowClosed(root, context.signal);
                 if (!root.last) root.last = { state, reason: "session opened" };
                 const fresh = !root.socket || root.socket.readyState >= 2;
-                await Join(root, false);
-                if (fresh)
-                  await Activity(root, root.last.state, root.last.reason, true);
+                try {
+                  await Join(root, false);
+                  if (fresh)
+                    await Activity(root, root.last.state, root.last.reason, true);
+                } catch (error) {
+                  if (!closed) throw error;
+                  if (!root.stop.signal.aborted) Log(error);
+                }
+                if (closed) throw await closed;
                 return { peerID: root.peerID };
               } catch (error) {
                 if (error?.code === "stopped" || error?.code === "location")
@@ -656,9 +687,11 @@ export default {
       registrations.push(
         await ctx.session.hook("prompt", async (input) => {
           try {
+            const openedAt = disconnects;
             const info = await ctx.session.get({ sessionID: input.sessionID });
             if (info.parentID) return;
-            const root = Root(await Resolve(input.sessionID));
+            const root = Root(await Resolve(input.sessionID), openedAt);
+            if (root.stop.signal.aborted) return;
             void Join(root, true)
               .then(() => Activity(root, "work", "prompt"))
               .catch(Log);

@@ -14,7 +14,7 @@ const [pluginPath, executable, cwd] = process.argv.slice(2);
 const source = await readFile(pluginPath, "utf8");
 const commands = [];
 const originalExecFile = childProcess.execFile;
-let onRegistration, onClose;
+let onRegistration, onClose, onLookup;
 /* a report is only visible in the hub after its child exits, so the barriers below wait
 for both the handled event and the children it started */
 let running = 0;
@@ -132,6 +132,7 @@ const ctx = {
   session: {
     async get({ sessionID }) {
       lookups.set(sessionID, (lookups.get(sessionID) ?? 0) + 1);
+      if (onLookup) await onLookup(sessionID);
       const info = sessions.get(sessionID);
       if (!info)
         throw Object.assign(new Error(""), {
@@ -208,6 +209,33 @@ async function Until(predicate, message, ms = 8000) {
 const Processed = () => processed;
 const Lookups = (id) => lookups.get(id) ?? 0;
 const peers = () => Cli(["peer", "list"]);
+function Watch(id) {
+  if (!sessions.has(id)) sessions.set(id, { id, location });
+  const controller = new AbortController();
+  const ended = rpcHandlers.get("amesh").join(
+    { sessionID: id, state: "idle", watch: true },
+    { signal: controller.signal, error: (type, message) => ({ type, message }) },
+  ).catch((error) => error);
+  return { close: () => controller.abort(), ended };
+}
+async function OpenWindow(id) {
+  const start = sockets.length;
+  const window = Watch(id);
+  const connected = () =>
+    sockets.slice(start).find((socket) => socket.frames.some((frame) => frame.type === "connect"));
+  await Until(connected, "window opens its root socket");
+  return { ...window, socket: connected() };
+}
+function PauseLookups(id) {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  onLookup = (sessionID) => {
+    if (sessionID === id) {
+      entered.resolve();
+      return release.promise;
+    }
+  };
+  return { entered: entered.promise, release: release.resolve };
+}
 const Details = async () =>
   JSON.parse(Text(await Invoke("amesh_list_peers", "ses_a", { detail: true })));
 let cleanup;
@@ -999,6 +1027,169 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         assert.equal(Text(await Invoke("amesh_whoami", "ses_b")), b);
       });
     }
+    await t.test("closing a window takes only its peer offline and reopening restores it", async () => {
+      const a = await OpenWindow("ses_window_a");
+      const b = await OpenWindow("ses_window_b");
+      try {
+        a.close();
+        await a.ended;
+        assert(a.socket.readyState >= 2, "closing A must immediately close its socket");
+        assert.equal(b.socket.readyState, 1, "B must stay connected");
+        const status = (socket) => peers().find((peer) => peer.peer_id === socket.frames[0].peer_id)?.status;
+        await Until(() => status(a.socket) === "offline", "the hub must report A offline");
+        assert.equal(status(b.socket), "online");
+        const reopened = await OpenWindow("ses_window_a");
+        try {
+          assert.equal(reopened.socket.frames[0].peer_id, a.socket.frames[0].peer_id);
+        } finally {
+          reopened.close();
+          await reopened.ended;
+        }
+      } finally {
+        b.close();
+        await b.ended;
+      }
+    });
+    await t.test("a quiet second window does not keep the shared peer online or redial it", async () => {
+      const id = "ses_shared_window";
+      const first = await OpenWindow(id);
+      const second = Watch(id);
+      let finished = false;
+      second.ended.then(() => { finished = true; });
+      try {
+        await rpcHandlers.get("amesh").join({ sessionID: id, state: "idle" });
+        first.close();
+        await first.ended;
+        assert(first.socket.readyState >= 2);
+        assert.equal(finished, false, "the other window keeps observing without a retry");
+        const start = sockets.length;
+        await new Promise((done) => setTimeout(done, retryFirstMs + 150));
+        assert.equal(sockets.length, start, "a quiet window must not redial");
+        await hooks.get("prompt")({ sessionID: id });
+        await Until(() => sockets.length > start && sockets.at(-1).readyState === 1, "a new prompt rejoins");
+        const reopened = sockets.at(-1);
+        second.close();
+        await second.ended;
+        assert(reopened.readyState >= 2, "the second window's own exit must take the peer offline again");
+      } finally {
+        first.close();
+        second.close();
+      }
+    });
+    await t.test("a watch already resolving when another window closes cannot reopen its peer", async () => {
+      const id = "ses_resolving_window";
+      const first = await OpenWindow(id);
+      const lookup = PauseLookups(id);
+      const second = Watch(id);
+      try {
+        await lookup.entered;
+        first.close();
+        await first.ended;
+        assert(first.socket.readyState >= 2);
+        const start = sockets.length;
+        const registrations = [];
+        onRegistration = (session) => registrations.push(session);
+        lookup.release();
+        await new Promise((done) => setTimeout(done, 150));
+        assert(!registrations.includes(`opencode:${id}`), "an earlier watch tried to register again");
+        assert.equal(sockets.length, start);
+      } finally {
+        onLookup = onRegistration = undefined;
+        lookup.release();
+        second.close();
+        await second.ended;
+      }
+    });
+    await t.test("old tools, activity and an in-flight prompt cannot wake a closed window", async () => {
+      const id = "ses_background_window";
+      const window = await OpenWindow(id);
+      const lookup = PauseLookups(id);
+      const previousPrompt = hooks.get("prompt")({ sessionID: id });
+      await lookup.entered;
+      try {
+        window.close();
+        await window.ended;
+        const start = sockets.length;
+        lookup.release();
+        await previousPrompt;
+        const handled = Processed();
+        Emit({ type: "session.execution.started", data: { sessionID: id } });
+        await Until(() => Processed() > handled && running === 0, "old activity settled");
+        await assert.rejects(Invoke("amesh_whoami", id), /offline|closed/i);
+        assert.equal(sockets.length, start, "old work must not reconnect");
+        await hooks.get("prompt")({ sessionID: id });
+        await Until(() => sockets.length > start && sockets.at(-1).readyState === 1, "a later root prompt rejoins");
+        assert.equal(Text(await Invoke("amesh_whoami", id)), window.socket.frames[0].peer_id);
+      } finally {
+        onLookup = undefined;
+        lookup.release();
+        window.close();
+      }
+    });
+    await t.test("closing a window during registration prevents its pending connection", async () => {
+      const id = "ses_closing_registration";
+      const start = sockets.length;
+      let window;
+      onRegistration = (session) => {
+        if (session === `opencode:${id}`) window.close();
+      };
+      try {
+        window = Watch(id);
+        await window.ended;
+        await Until(() => running === 0, "the registration child exited");
+        await new Promise((done) => setTimeout(done, retryFirstMs + 150));
+        assert.equal(sockets.length, start, "the cancelled registration must not connect or retry");
+      } finally {
+        onRegistration = undefined;
+        window?.close();
+      }
+    });
+    await t.test("closing a window drops queued delivery and replays it when reopened", async () => {
+      const id = "ses_closing_delivery";
+      const window = await OpenWindow(id);
+      const recipient = window.socket.frames[0].peer_id;
+      const release = Promise.withResolvers();
+      admissionGate = release.promise;
+      const send = (message) => Invoke("amesh_notify_peer", "ses_b", { peer_name: recipient, message });
+      const records = (items) => items.filter((item) => item.sessionID === id);
+      try {
+        await send("already in flight");
+        await Until(() => records(attempts).length === 1, "first delivery has entered synthetic");
+        await send("queued behind it");
+        window.close();
+        await window.ended;
+        admissionGate = undefined;
+        release.resolve();
+        await Until(() => records(admitted).length > 0, "in-flight synthetic settles");
+        assert.equal(records(attempts).length, 1, "the queued delivery must wait for a reopened window");
+        assert(!window.socket.frames.some((frame) => frame.type === "recv"));
+        const reopened = await OpenWindow(id);
+        try {
+          await Until(() => records(admitted).length === 2, "the hub replays the queued delivery");
+          await Until(() => reopened.socket.frames.filter((frame) => frame.type === "recv").length === 2,
+            "both records have been durably received");
+          assert.equal(new Set(records(admitted).map((item) => item.id)).size, 2);
+        } finally {
+          reopened.close();
+          await reopened.ended;
+        }
+      } finally {
+        admissionGate = undefined;
+        release.resolve();
+        window.close();
+      }
+    });
+    await t.test("displacing a watched root terminates its open RPC and future watches", async () => {
+      const id = "ses_displaced_window";
+      const window = await OpenWindow(id);
+      try {
+        window.socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "displaced" }) }));
+        assert.equal((await window.ended).type, "stopped");
+        assert.equal((await Watch(id).ended).type, "stopped");
+      } finally {
+        window.close();
+      }
+    });
     await t.test(
       "location shutdown cleans up only the matching instance",
       async () => {

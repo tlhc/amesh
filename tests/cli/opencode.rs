@@ -1,9 +1,214 @@
 use super::*;
 
 #[test]
+#[cfg(unix)]
+fn opencode_upgrade_refreshes_the_installed_plugin() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut sandbox = Sandbox::new();
+    let config = sandbox.root.join("opencode-config");
+    let vars = [("OPENCODE_CONFIG_DIR", config.to_str().unwrap())];
+    let install = sandbox
+        .command()
+        .args(["setup", "opencode"])
+        .envs(vars)
+        .env("AMESH_BIND", "127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let server = config.join("plugins/amesh/server.js");
+    let tui = server.with_file_name("tui.js");
+    let installed = fs::read_to_string(&server).unwrap();
+    let original_tui = fs::read_to_string(&tui).unwrap();
+    let inode = fs::metadata(&server).unwrap().ino();
+
+    sandbox.start_with(&vars);
+    let old_build = sandbox.json(&["status"], None)["daemon"]["build"].clone();
+    assert_eq!(
+        inode,
+        fs::metadata(&server).unwrap().ino(),
+        "an ordinary start must leave current files alone"
+    );
+
+    let old_catalog = installed
+        .lines()
+        .find(|line| line.starts_with("const catalog = "))
+        .unwrap();
+    let finder_metadata = server.with_file_name(".DS_Store");
+    fs::write(&finder_metadata, b"Finder metadata").unwrap();
+    fs::write(
+        &server,
+        installed.replace(old_catalog, "const catalog = [];"),
+    )
+    .unwrap();
+    fs::write(
+        &tui,
+        "/* amesh-plugin:opencode:v1 */\n// previous TUI plugin\n",
+    )
+    .unwrap();
+    let staged = sandbox.root.join("amesh.new");
+    fs::copy(sandbox.amesh(), &staged).unwrap();
+    fs::rename(staged, sandbox.amesh()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let new_build = loop {
+        let output = sandbox.run(&["status"], None);
+        if let Ok(status) = serde_json::from_slice::<Value>(&output.stdout) {
+            let build = &status["daemon"]["build"];
+            if build.is_string() && *build != old_build {
+                break build.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hub did not switch to its new executable"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let refreshed = fs::read_to_string(server).unwrap();
+    assert!(
+        refreshed.contains(&format!("const build = {new_build};")),
+        "upgrade left the old build in server.js"
+    );
+    assert!(
+        refreshed.contains(old_catalog),
+        "upgrade left the old tool catalog"
+    );
+    assert!(refreshed.contains("const configuredBind = \"127.0.0.1:1\";"));
+    assert_eq!(fs::read_to_string(tui).unwrap(), original_tui);
+    assert_eq!(fs::read(finder_metadata).unwrap(), b"Finder metadata");
+}
+
+#[test]
+#[cfg(unix)]
+fn opencode_upgrade_keeps_a_configured_alias_to_the_same_installation() {
+    let mut sandbox = Sandbox::new();
+    let config = sandbox.root.join("opencode-config");
+    let vars = [("OPENCODE_CONFIG_DIR", config.to_str().unwrap())];
+    assert!(sandbox
+        .run_text(&["setup", "opencode"], "", &vars)
+        .status
+        .success());
+    let server = config.join("plugins/amesh/server.js");
+    let installed = fs::read_to_string(&server).unwrap();
+    let executable = installed
+        .lines()
+        .find(|line| line.starts_with("const executable = "))
+        .unwrap();
+    let updated = sandbox_binary(&sandbox);
+    // Keep the original installation path as a symlink to the replacement binary.
+    fs::remove_file(sandbox.amesh()).unwrap();
+    std::os::unix::fs::symlink(&updated, sandbox.amesh()).unwrap();
+    sandbox.start_from(&updated, &vars);
+    let build = sandbox.json(&["status"], None)["daemon"]["build"].clone();
+    let build_line = format!("const build = {build};");
+    assert!(build.is_string() && !installed.contains(&build_line));
+    let refreshed = fs::read_to_string(&server).unwrap();
+    assert!(
+        refreshed.contains(&build_line),
+        "upgrade skipped the configured alias"
+    );
+    assert!(
+        refreshed.contains(executable),
+        "refresh changed the configured executable"
+    );
+}
+
+#[test]
+fn opencode_hub_skips_a_plugin_owned_by_another_executable() {
+    let mut sandbox = Sandbox::new();
+    let config = sandbox.root.join("opencode-config");
+    let vars = [("OPENCODE_CONFIG_DIR", config.to_str().unwrap())];
+    assert!(sandbox
+        .run_text(&["setup", "opencode"], "", &vars)
+        .status
+        .success());
+    let server = config.join("plugins/amesh/server.js");
+    let original = fs::read(&server).unwrap();
+    let other = sandbox_binary(&sandbox);
+    sandbox.start_from(&other, &vars);
+    assert_eq!(sandbox.json(&["status"], None)["daemon"]["ok"], true);
+    assert!(
+        fs::read(server).unwrap() == original,
+        "the hub replaced a plugin configured for a different executable"
+    );
+}
+
+#[test]
+fn opencode_setup_retries_with_an_interrupted_write() {
+    let sandbox = Sandbox::new();
+    let args = [
+        "setup",
+        "opencode",
+        "--home",
+        sandbox.root.to_str().unwrap(),
+    ];
+    let directory = sandbox.root.join(".config/opencode/plugins/amesh");
+    fs::create_dir_all(&directory).unwrap();
+    let temporary = directory.join(format!(".amesh-{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temporary, b"incomplete write").unwrap();
+    let foreign = directory.join(".amesh-personal.tmp");
+    fs::write(&foreign, b"user file").unwrap();
+    assert!(!sandbox.run(&args, None).status.success());
+    assert_eq!(fs::read(&foreign).unwrap(), b"user file");
+    fs::remove_file(foreign).unwrap();
+
+    let output = sandbox.run(&args, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(directory.join("server.js").is_file());
+    assert_eq!(fs::read(temporary).unwrap(), b"incomplete write");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn opencode_setup_cleans_up_its_failed_write() {
+    let sandbox = Sandbox::new();
+    let args = [
+        "setup",
+        "opencode",
+        "--home",
+        sandbox.root.to_str().unwrap(),
+    ];
+    assert!(sandbox.run(&args, None).status.success());
+    let directory = sandbox.root.join(".config/opencode/plugins/amesh");
+    let server = directory.join("server.js");
+    let chflags = |flags: &str| {
+        assert!(Command::new("/usr/bin/chflags")
+            .arg(flags)
+            .arg(&server)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let previous = "/* amesh-plugin:opencode:v1 */\nold plugin";
+    fs::write(&server, previous).unwrap();
+    chflags("uchg");
+    let failed = sandbox.run(&args, None);
+    chflags("nouchg");
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_to_string(&server).unwrap(), previous);
+    assert_eq!(
+        fs::read_dir(&directory).unwrap().count(),
+        2,
+        "failed write left a temporary file"
+    );
+    assert!(sandbox.run(&args, None).status.success());
+    assert_ne!(fs::read_to_string(server).unwrap(), previous);
+}
+
+#[test]
 fn opencode_setup_default_and_owned_uninstall() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
+    assert_eq!(sandbox.json(&["status"], None)["daemon"]["ok"], true);
+    assert!(!sandbox.root.join(".config/opencode/plugins/amesh").exists());
     let args = ["setup", "--home", sandbox.root.to_str().unwrap()];
     let output = sandbox.run(&args, None);
     assert!(
@@ -24,7 +229,11 @@ fn opencode_setup_default_and_owned_uninstall() {
     );
     assert!(sandbox.run(&args, None).status.success());
     assert_eq!(source, fs::read_to_string(&path).unwrap());
-    let doctor = sandbox.json(&["doctor", "--home", sandbox.root.to_str().unwrap()], None);
+    let doctor = sandbox.json(&["doctor"], None);
+    assert_eq!(
+        doctor["runtimes"]["opencode"]["path"],
+        json!(path.canonicalize().unwrap())
+    );
     assert_eq!(doctor["runtimes"]["opencode"]["hooks_installed"], true);
     let tui = path.with_file_name("tui.js");
     let tui_source = fs::read_to_string(&tui).unwrap();
@@ -103,6 +312,11 @@ fn opencode_hook_registers_without_consuming_inbox_and_reports_activity() {
     let id = registered["peer_id"].as_str().unwrap();
     assert!(registered["circle"].is_string());
     assert!(registered["context"].as_str().unwrap().contains(id));
+    let peer = sandbox.json(&["peer", "whoami", "--peer-id", id], None);
+    assert_eq!(
+        peer["status"], "offline",
+        "registration alone has no live window"
+    );
     sandbox.json(
         &["peer", "notify", id, "retain-inbox", "--from-peer", id],
         None,
@@ -447,6 +661,7 @@ fn opencode_setup_refuses_foreign_directory_and_symlink() {
         "foreign plugin"
     );
     assert!(!directory.join("server.js").exists());
+    fs::remove_file(directory.join("index.js")).unwrap();
     let target = sandbox.root.join("foreign-target");
     fs::rename(&directory, &target).unwrap();
     std::os::unix::fs::symlink(&target, &directory).unwrap();

@@ -228,6 +228,7 @@ impl Sandbox {
     fn command_for(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         isolate_session_env(&mut command, &self.root)
+            .env("HOME", &self.root)
             .env("AMESH_BIND", &self.bind)
             .env("AMESH_TOKEN", "cli-test-token")
             .env("AMESH_STATE", self.root.join("state.json"))

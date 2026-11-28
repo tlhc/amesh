@@ -1861,6 +1861,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         token,
         state_path,
     };
+    if let Err(error) = crate::cli::refresh_opencode_plugin() {
+        eprintln!("amesh: could not refresh OpenCode plugin: {error}");
+    }
     let sched_app = app.clone();
     tokio::spawn(async move {
         loop {
@@ -2360,13 +2363,22 @@ async fn register_peer(
         .filter(|value| !value.is_empty())
         .or_else(|| hub.peers.get(&peer_id).map(|peer| peer.session_id.clone()))
         .unwrap_or_default();
+    /* An OpenCode window can close between registration and its WebSocket handshake. */
+    let status = if backend == "opencode"
+        && session_id.starts_with("opencode:")
+        && !hub.sockets.contains_key(&peer_id)
+    {
+        "offline"
+    } else {
+        "online"
+    };
     let peer = Peer {
         peer_id: peer_id.clone(),
         name,
         path,
         backend: backend.into(),
         circle,
-        status: "online".into(),
+        status: status.into(),
         description,
         session_id,
         last_seen: now_unix(),

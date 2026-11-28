@@ -17,7 +17,10 @@ function Fixture(route = { type: "session", sessionID: "root-a" }) {
     unlistened = false;
   const calls = [],
     toasts = [];
-  let perform = async () => ({ output: { peerID: "peer" } });
+  let perform = (_input, { signal }) =>
+    new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
   globalThis.setInterval = (callback) => {
     tick = callback;
     return { unref() {} };
@@ -107,7 +110,7 @@ test("opening an already-read root immediately joins its own location", async ()
     assert.deepEqual(f.calls[0].input, {
       rpcID: "amesh",
       method: "join",
-      input: { sessionID: "root-a", state: "idle" },
+      input: { sessionID: "root-a", state: "idle", watch: true },
       location: { directory: "/a" },
     });
     await f.tick();
@@ -119,11 +122,14 @@ test("opening an already-read root immediately joins its own location", async ()
     await f.tick();
     assert.equal(f.calls.length, 2);
     assert.equal(f.calls[1].input.location.directory, "/b");
+    assert.equal(f.calls[0].options.signal.aborted, false);
+    f.cleanup();
+    assert(f.calls.every((call) => call.options.signal.aborted));
   } finally {
     f.dispose();
   }
 });
-test("shutdown and reconnection rejoin only the foreground root", async () => {
+test("only matching shutdown and reconnection reset an open watch", async () => {
   const f = Fixture();
   try {
     await Flush();
@@ -165,7 +171,7 @@ test("shutdown during an in-flight join cannot suppress rejoining", async () => 
     f.dispose();
   }
 });
-test("RPC failure backs off and cleanup cancels the request and observer", async () => {
+test("RPC failure backs off and cleanup stops the observer", async () => {
   const f = Fixture({ type: "home" });
   try {
     f.perform(async () => {
@@ -178,7 +184,6 @@ test("RPC failure backs off and cleanup cancels the request and observer", async
     assert.equal(f.toasts.length, 1);
     f.cleanup();
     assert(f.closed());
-    assert(f.calls[0].options.signal.aborted);
     await f.tick();
     assert.equal(f.calls.length, 1);
   } finally {
@@ -243,6 +248,7 @@ test("terminal join failure shows reload once and stops retrying", async () => {
     f.route({ type: "session", sessionID: "root-a" });
     await f.tick();
     assert.match(f.toasts[0].message, /opencode reload/);
+    f.event({ type: "server.connected" });
     await new Promise((resolve) => setTimeout(resolve, 1100));
     await f.tick();
     assert.equal(f.calls.length, 1);
@@ -254,23 +260,81 @@ test("terminal join failure shows reload once and stops retrying", async () => {
   }
 });
 
-test("foreground join refreshes after server-only plugin replacement", async () => {
-  const originalNow = performance.now;
-  let now = performance.now();
-  performance.now = () => now;
-  const f = Fixture();
+test("a settled watch reconnects after server-only plugin replacement", async () => {
+  const f = Fixture({ type: "home" });
+  let finish;
   try {
-    await Flush();
-    now += 29999;
+    f.perform(
+      () => new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    f.route({ type: "session", sessionID: "root-a" });
     await f.tick();
-    assert.equal(f.calls.length, 1);
-    now += 1;
+    finish({ output: {} });
+    await Flush();
+    await new Promise((resolve) => setTimeout(resolve, 1100));
     await f.tick();
     assert.equal(f.calls.length, 2);
-    assert.equal(f.calls[1].input.input.sessionID, "root-a");
   } finally {
     f.dispose();
-    performance.now = originalNow;
+  }
+});
+
+test("closing an internal tab cancels only its watch and never enrolls unvisited tabs", async () => {
+  const f = Fixture({ type: "home" });
+  let open = ["root-a", "root-b"];
+  f.ctx.ui.tabs = {
+    enabled: () => true,
+    list: () => open.map((sessionID) => ({ sessionID })),
+  };
+  try {
+    await f.tick();
+    assert.equal(f.calls.length, 0);
+    f.route({ type: "session", sessionID: "root-a" });
+    await f.tick();
+    assert.equal(f.calls.length, 1);
+    f.route({ type: "session", sessionID: "root-b" });
+    await f.tick();
+    assert.equal(f.calls.length, 2);
+    assert(!f.calls[0].options.signal.aborted);
+    open = ["root-b"];
+    await f.tick();
+    assert(f.calls[0].options.signal.aborted);
+    assert(!f.calls[1].options.signal.aborted);
+    open.push("root-a");
+    f.route({ type: "session", sessionID: "root-a" });
+    await f.tick();
+    assert.equal(f.calls.length, 3);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a stale aborted request cannot block a replacement or overwrite it with a late error", async () => {
+  const f = Fixture({ type: "home" });
+  let rejectOld;
+  try {
+    f.perform(
+      () => new Promise((_resolve, reject) => {
+        rejectOld = reject;
+      }),
+    );
+    f.route({ type: "session", sessionID: "root-a" });
+    await f.tick();
+    f.event({ type: "server.connected" });
+    f.perform(() => new Promise(() => {}));
+    await f.tick();
+    assert.equal(f.calls.length, 2);
+    assert(f.calls[0].options.signal.aborted);
+    rejectOld({ type: "stopped", message: "outdated" });
+    await Flush();
+    await f.tick();
+    assert.equal(f.toasts.length, 0);
+    assert.equal(f.calls.length, 2);
+    assert(!f.calls[1].options.signal.aborted);
+  } finally {
+    f.dispose();
   }
 });
 
