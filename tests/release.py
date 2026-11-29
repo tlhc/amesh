@@ -80,21 +80,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(release.new_latest("v0.1.100", "v0.1.99"))
         self.assertTrue(release.new_latest("v0.1.12345678901234567890", "v0.1.99"))
 
-    def test_notes_retry_preserves_human_edits(self):
-        body = release.pending("a" * 40, "b" * 40, "- A fix")
-        self.assertEqual(release.retry_part("Intro\n" + body + "\nFooter")[2], "- A fix")
-        self.assertIsNone(release.retry_part(body.replace("A fix", "Edited by hand")))
-
     def test_interrupted_notes_use_the_original_commit_subjects(self):
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test"}), \
              patch.object(release, "run", return_value=f"{'b' * 40}\tfix: restore setup"), \
              patch.object(release.urllib.request, "urlopen", side_effect=IncompleteRead(b"")):
             body = release.notes("a" * 40, "b" * 40)
-        self.assertIn("- fix: restore setup", release.retry_part(body)[2])
+        self.assertEqual(body, "- fix: restore setup")
 
     def test_first_release_summarizes_history_in_separate_languages(self):
         sha = "b" * 40
-        model = json.dumps({"changes": [
+        model = json.dumps({"summary": {
+            "en": "This release makes amesh easier to install and set up.",
+            "zh": "此版本简化了 amesh 的安装和配置。",
+        }, "changes": [
             {"en": "Add binary installation.", "zh": "新增二进制安装。", "commits": [sha]},
             {"en": "Improve setup.", "zh": "改进初始化。", "commits": []},
         ]})
@@ -105,13 +103,15 @@ class ReleaseTests(unittest.TestCase):
         git.assert_called_once_with("git", "log", "--no-merges", "--format=%H%x09%s", sha)
         summarize.assert_called_once()
         self.assertIn(f"{sha}\tfeat: add installer", summarize.call_args.args[0])
-        english, chinese = body.split("\n\n## 简体中文\n\n", 1)
+        english, chinese = body.split("\n\n---\n\n", 1)
+        self.assertTrue(english.startswith("This release makes amesh easier to install and set up.\n\n- "))
+        self.assertTrue(chinese.startswith("此版本简化了 amesh 的安装和配置。\n\n- "))
         link = f"[`{sha[:7]}`](https://github.com/tlhc/amesh/commit/{sha})"
         self.assertIn(f"- Add binary installation. ({link})\n- Improve setup.", english)
         self.assertIn(f"- 新增二进制安装。 ({link})\n- 改进初始化。", chinese)
         self.assertNotIn("First binary release", body)
 
-    def test_first_release_falls_back_and_can_retry_from_the_root(self):
+    def test_first_release_falls_back_to_only_commit_titles(self):
         sha = "b" * 40
         log = f"{sha}\tfeat: add installer\n{'a' * 40}\tfix: restore setup"
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
@@ -119,19 +119,62 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, "deepseek", return_value="") as summarize:
             body = release.release_body([], "v0.1.1", sha)
         summarize.assert_called_once()
-        base, end, fallback, _ = release.retry_part(body)
-        self.assertIsNone(base)
-        self.assertEqual(end, sha)
-        self.assertEqual(fallback, "## Changes\n\n- feat: add installer\n- fix: restore setup")
+        self.assertEqual(body.split("\n\n## Install / 安装", 1)[0],
+                         "- feat: add installer\n- fix: restore setup")
+        self.assertNotIn("<!--", body)
 
     def test_model_cannot_reference_a_commit_outside_the_release(self):
         sha = "b" * 40
-        model = json.dumps({"changes": [{"en": "Fix setup.", "zh": "修复初始化。", "commits": ["c" * 40]}]})
+        model = json.dumps({
+            "summary": {"en": "This release improves setup.", "zh": "此版本改进了初始化。"},
+            "changes": [{"en": "Fix setup.", "zh": "修复初始化。", "commits": ["c" * 40]}],
+        })
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
              patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
              patch.object(release, "deepseek", return_value=model):
             body = release.notes("a" * 40, sha)
-        self.assertIn("- fix: setup", release.retry_part(body)[2])
+        self.assertEqual(body, "- fix: setup")
+
+    def test_model_notes_require_a_commit_citation(self):
+        sha = "b" * 40
+        cases = {
+            "no citations": {
+                "summary": {"en": "Setup is easier.", "zh": "配置更简单了。"},
+                "changes": [{"en": "Fix setup.", "zh": "修复初始化。", "commits": []}],
+            },
+            "echoed prompt": {
+                "summary": {"en": "English summary", "zh": "简体中文摘要"},
+                "changes": [{"en": "English sentence", "zh": "简体中文句子", "commits": []}],
+            },
+        }
+        for case, response in cases.items():
+            with self.subTest(case=case), \
+                 patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+                 patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+                 patch.object(release, "deepseek", return_value=json.dumps(response)):
+                self.assertEqual(release.notes("a" * 40, sha), "- fix: setup")
+
+    def test_model_prose_cannot_add_unverified_references(self):
+        sha = "b" * 40
+        cases = (
+            ("summary", "en", "See [the docs](/other/project)."),
+            ("summary", "zh", "请访问 https://example.com。"),
+            ("item", "zh", "新增安装器 <img src=/image.png>。"),
+            ("item", "en", "Fixed deadbeefcafe1."),
+            ("item", "en", "Fixed #12."),
+            ("item", "en", "Fixed GH-12."),
+        )
+        for field, language, prose in cases:
+            with self.subTest(field=field, prose=prose):
+                summary = {"en": "This release improves setup.", "zh": "此版本改进了初始化。"}
+                item = {"en": "Fix setup.", "zh": "修复初始化。", "commits": [sha]}
+                (summary if field == "summary" else item)[language] = prose
+                model = json.dumps({"summary": summary, "changes": [item]})
+                with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+                     patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+                     patch.object(release, "deepseek", return_value=model):
+                    body = release.notes("a" * 40, sha)
+                self.assertEqual(body, "- fix: setup")
 
     def test_refresh_changes_only_the_existing_published_release_body(self):
         sha = "b" * 40
@@ -141,8 +184,21 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, "release_body", return_value="New notes") as body, \
              patch.object(release, "api", return_value=first) as api:
             release.backfill("v0.1.1")
-        body.assert_called_once_with([first], "v0.1.1", sha)
+        body.assert_called_once_with([first], "v0.1.1", sha, require_summary=True)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
+
+    def test_failed_refresh_preserves_the_published_release_body(self):
+        sha = "b" * 40
+        first = {"id": 7, "tag_name": "v0.1.1", "draft": False, "prerelease": False, "body": "Old notes"}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "releases", return_value=[first]), \
+             patch.object(release, "tag_target", return_value=sha), \
+             patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+             patch.object(release, "deepseek", return_value=""), \
+             patch.object(release, "api", return_value=first) as api:
+            with self.assertRaisesRegex(ValueError, "Could not regenerate release notes"):
+                release.backfill("v0.1.1")
+        api.assert_not_called()
 
     def test_release_links_to_the_same_commit_range_as_its_notes(self):
         base, sha = "a" * 40, "b" * 40
@@ -153,7 +209,7 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, "notes", return_value="Notes") as notes:
             git.return_value.returncode = 0
             body = release.release_body([previous], "v0.1.100", sha)
-        notes.assert_called_once_with(base, sha)
+        notes.assert_called_once_with(base, sha, require_summary=False)
         self.assertTrue(body.endswith(f"[Compare](/tlhc/amesh/compare/{base}...{sha})"))
 
     def test_missing_archive_keeps_release_private(self):

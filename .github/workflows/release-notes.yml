@@ -1,11 +1,10 @@
 name: Release notes
 on:
-  schedule:
-    - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: Published tag to regenerate. Leave blank to retry pending notes.
+        description: Published tag to regenerate.
+        required: true
         type: string
 
 permissions:
@@ -22,7 +21,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - run: python3 scripts/release/publish.py --backfill ${RELEASE_NOTES_TAG:+"$RELEASE_NOTES_TAG"}
+      - run: python3 scripts/release/publish.py --backfill "$RELEASE_NOTES_TAG"
         env:
           RELEASE_NOTES_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
