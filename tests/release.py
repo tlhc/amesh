@@ -1,0 +1,171 @@
+import hashlib
+from http.client import IncompleteRead
+import importlib.util
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import DEFAULT, patch
+
+path = pathlib.Path(__file__).resolve().parents[1] / "scripts/release/publish.py"
+spec = importlib.util.spec_from_file_location("release", path)
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+
+class ReleaseTests(unittest.TestCase):
+    def plan(self, paths, bump=False, diverge=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            git = ["git", "-C", directory]
+            subprocess.run([*git, "init", "-q"], check=True)
+
+            def commit():
+                subprocess.run([*git, "add", "."], check=True)
+                subprocess.run([*git, "-c", "user.name=Release Test", "-c",
+                                "user.email=release@example.invalid", "commit", "-qm", "test"], check=True)
+                return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[package]\nname = "amesh"\nversion = "0.1.9"\n')
+            initial = commit()
+            before = initial
+            if diverge:
+                (root / "base").touch()
+                before = commit()
+                subprocess.run([*git, "checkout", "--detach", "-q", initial], check=True)
+            for path in paths:
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+                commit()
+            if bump:
+                manifest.write_text('[package]\nname = "amesh"\nversion = "0.1.10"\n')
+                commit()
+            sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            previous_directory = pathlib.Path.cwd()
+            try:
+                os.chdir(root)
+                return release.plan_release(before, sha)
+            finally:
+                os.chdir(previous_directory)
+
+    def test_non_product_push_does_not_release(self):
+        for path in ("README.md", "docs/demo.svg", "tests/cli.rs", "src/cli/tests.rs",
+                     "src/hub/tests/delivery.rs", ".github/workflows/release.yml",
+                     "scripts/release/publish.py"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.plan([path]))
+
+    def test_product_push_requires_version_bump(self):
+        for path in ("src/cli/pi_hook.js", "scripts/release/install.sh", "Cargo.lock", "build.rs"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
+                    self.plan([path])
+
+    def test_mixed_push_uses_final_version(self):
+        self.assertEqual(self.plan(["src/main.rs", "README.md"], bump=True), "v0.1.10")
+
+    def test_version_only_push_publishes(self):
+        self.assertEqual(self.plan([], bump=True), "v0.1.10")
+
+    def test_non_fast_forward_push_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not a fast-forward push"):
+            self.plan(["src/main.rs"], bump=True, diverge=True)
+
+    def test_late_release_does_not_take_latest(self):
+        self.assertFalse(release.new_latest("v0.1.99", "v0.1.100"))
+        self.assertTrue(release.new_latest("v0.1.100", "v0.1.99"))
+        self.assertTrue(release.new_latest("v0.1.12345678901234567890", "v0.1.99"))
+
+    def test_notes_retry_preserves_human_edits(self):
+        body = release.pending("a" * 40, "b" * 40, "- A fix")
+        self.assertEqual(release.retry_part("Intro\n" + body + "\nFooter")[2], "- A fix")
+        self.assertIsNone(release.retry_part(body.replace("A fix", "Edited by hand")))
+
+    def test_interrupted_notes_use_the_original_commit_subjects(self):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test"}), \
+             patch.object(release, "subjects", return_value="fix: restore setup"), \
+             patch.object(release.urllib.request, "urlopen", side_effect=IncompleteRead(b"")):
+            body = release.notes("a" * 40, "b" * 40)
+        self.assertIn("- fix: restore setup", release.retry_part(body)[2])
+
+    def test_release_links_to_the_same_commit_range_as_its_notes(self):
+        base, sha = "a" * 40, "b" * 40
+        previous = {"tag_name": "v0.1.99", "draft": False, "prerelease": False}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value=base), \
+             patch.object(release.subprocess, "run") as git, \
+             patch.object(release, "notes", return_value="Notes") as notes:
+            git.return_value.returncode = 0
+            body = release.release_body([previous], "v0.1.100", sha)
+        notes.assert_called_once_with(base, sha)
+        self.assertTrue(body.endswith(f"[Compare](/tlhc/amesh/compare/{base}...{sha})"))
+
+    def test_missing_archive_keeps_release_private(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as output, patch.multiple(
+            release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT
+        ) as github:
+            github["run"].return_value = sha
+            github["tag_target"].return_value = None
+            github["releases"].return_value = []
+            with self.assertRaisesRegex(ValueError, "Missing build artifact"):
+                release.publish("v0.1.99", sha, pathlib.Path(output))
+            github["api"].assert_not_called()
+
+    def test_lower_number_on_a_different_history_cannot_publish(self):
+        previous, sha = "a" * 40, "b" * 40
+        published = {"tag_name": "v0.1.500", "draft": False, "prerelease": False}
+        with patch.object(release, "run", side_effect=[sha, previous]), \
+             patch.object(release, "tag_target", return_value=None), \
+             patch.object(release, "releases", return_value=[published]), \
+             patch.object(release.subprocess, "run") as git, \
+             patch.object(release, "asset_files", side_effect=AssertionError("unexpected asset preparation")) as assets:
+            git.return_value.returncode = 1
+            with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
+                release.publish("v0.1.3", sha, pathlib.Path("."))
+            git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha, previous])
+            assets.assert_not_called()
+
+    def test_publish_resumes_draft_by_id_and_keeps_newer_latest(self):
+        sha = "a" * 40
+        tag = "v0.1.99"
+        draft = {"id": 7, "tag_name": tag, "draft": True, "target_commitish": sha, "assets": []}
+        newer = {"tag_name": "v0.1.100", "draft": False, "prerelease": False}
+        with tempfile.TemporaryDirectory() as output, patch.multiple(
+            release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
+            upload_asset=DEFAULT
+        ) as github:
+            directory = pathlib.Path(output)
+            for os in ("linux", "macos"):
+                for arch in ("x86_64", "arm64"):
+                    (directory / f"amesh-{tag}-{os}-{arch}.tar.gz").write_bytes(b"archive")
+            archive = directory / f"amesh-{tag}-linux-x86_64.tar.gz"
+
+            def asset(path):
+                return {"name": path.name, "state": "uploaded",
+                        "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+
+            draft["assets"].append(asset(archive))
+            github["run"].side_effect = [sha, "b" * 40]
+            github["tag_target"].side_effect = [None, None, sha]
+            github["releases"].return_value = [draft, newer]
+            github["api"].return_value = draft
+            github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(asset(path))
+            with patch.object(release.subprocess, "run") as git:
+                git.return_value.returncode = 0
+                release.publish(tag, sha, directory)
+            self.assertEqual(github["upload_asset"].call_count, 5)
+            github["api"].assert_called_with("releases/7", "PATCH", draft=False, make_latest="false")
+
+    def test_missing_asset_digest_is_checked_from_downloaded_bytes(self):
+        with patch.object(release.subprocess, "check_output", return_value=b"archive") as download:
+            digest = release.asset_digest({"id": 42, "digest": None})
+        self.assertEqual(digest, "sha256:" + hashlib.sha256(b"archive").hexdigest())
+        self.assertTrue(download.call_args.args[0][-1].endswith("/assets/42"))
+
+
+if __name__ == "__main__":
+    unittest.main()

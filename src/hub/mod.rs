@@ -2191,7 +2191,7 @@ async fn snapshot(
 
 async fn health() -> Json<Value> {
     Json(
-        json!({"ok": true, "name": "amesh", "version": env!("CARGO_PKG_VERSION"),
+        json!({"ok": true, "name": "amesh", "version": crate::VERSION,
         "revision": option_env!("AMESH_GIT_REVISION"), "build": own_build()}),
     )
 }
@@ -5714,7 +5714,7 @@ async fn mcp(
     let result = match method {
         "initialize" => json!({
             "protocolVersion": "2024-11-05",
-            "serverInfo": {"name": "amesh", "version": "0.1.0"},
+            "serverInfo": {"name": "amesh", "version": crate::VERSION},
             "capabilities": {"tools": {}}
         }),
         "tools/list" => json!({"tools": mcp_tools()}),

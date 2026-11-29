@@ -19,6 +19,7 @@ use toml_edit::{value, DocumentMut};
 use crate::wire::{Delivery, DeliveryCondition};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+mod setup_update;
 
 pub(crate) const HUB_CONNECT_FAILED: &str = "amesh daemon unreachable";
 pub(crate) const HUB_RESPONSE_INCOMPLETE: &str = "amesh hub response incomplete";
@@ -158,6 +159,10 @@ pub fn run() -> Option<i32> {
 }
 
 fn dispatch(args: &[String]) -> Result<()> {
+    if args == ["--version"] || args == ["-V"] {
+        println!("amesh {}", crate::VERSION);
+        return Ok(());
+    }
     if args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -174,7 +179,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             &args[1..],
             &["home", "apply", "attachments-days"],
         )?)?,
-        "setup" => return setup(&Args::parse(&args[1..], &["home", "peer-id"])?),
+        "setup" => return setup(&Args::parse(&args[1..], &["home", "peer-id", "from"])?),
         "uninstall" => uninstall(&Args::parse(&args[1..], &["home", "apply"])?)?,
         "peer" if args.get(1).is_some_and(|command| command == "asks") => {
             return peer_asks(&args[2..])
@@ -2425,6 +2430,12 @@ fn setup(args: &Args) -> Result<()> {
             "OpenCode does not support --peer-id; select another runtime explicitly".into(),
         );
     }
+    if let Some(from) = args.flags.get("from") {
+        if args.flags.contains_key("peer-id") {
+            return Err("setup --from preserves existing peer IDs".into());
+        }
+        return setup_update::update(args, runtimes, from);
+    }
     let root = home(args)?;
     let opencode_paths = if runtimes.contains(&"opencode") {
         Some(opencode_plugin_paths(
@@ -3201,7 +3212,7 @@ async fn app_open() -> Option<(AppWs, u64)> {
         1,
         "initialize",
         json!({
-            "clientInfo": {"name": "amesh", "title": "amesh", "version": "0.1.0"}
+            "clientInfo": {"name": "amesh", "title": "amesh", "version": crate::VERSION}
         }),
     )
     .await

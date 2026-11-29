@@ -913,7 +913,7 @@ async fn health_reports_the_embedded_revision() {
     let (app, _path) = test_app();
     let (status, body) = json_req(app, "GET", "/health", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["version"], crate::VERSION);
     assert_eq!(
         body.get("revision"),
         Some(&json!(option_env!("AMESH_GIT_REVISION")))

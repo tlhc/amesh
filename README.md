@@ -20,7 +20,13 @@ After `amesh setup`, each runtime calls the hub's tools through MCP (`amesh mcp`
 
 ## Install
 
-Rust + `curl` (the CLI talks to the hub with curl).
+### Install from GitHub Releases
+
+```sh
+curl -fsSL https://github.com/tlhc/amesh/releases/latest/download/install.sh | sh
+```
+
+### Build from source
 
 ```bash
 git clone https://github.com/tlhc/amesh

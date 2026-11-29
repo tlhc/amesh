@@ -14,6 +14,76 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[test]
+fn cli_reports_the_build_version_without_a_hub() {
+    let output = Command::new(env!("CARGO_BIN_EXE_amesh"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let version = if option_env!("AMESH_RELEASE_BUILD") == Some("1") {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        concat!(env!("CARGO_PKG_VERSION"), "-dev")
+    };
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("amesh {version}")
+    );
+}
+
+#[test]
+fn setup_from_refreshes_only_the_installation_being_moved() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let old = root.join("old ' path/amesh");
+    let new = root.join("new/amesh");
+    for path in [&old, &new] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
+    }
+    let run = |binary: &Path, args: &[&str]| {
+        let result = isolate_session_env(&mut Command::new(binary), root)
+            .env("AMESH_BIND", "127.0.0.1:9011")
+            .env("HOME", root)
+            .env("CODEX_HOME", root.join("custom-codex"))
+            .env("CLAUDE_CONFIG_DIR", root.join("custom-claude"))
+            .arg("setup")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    run(&old, &["--peer-id", "pinned-id"]);
+    let foreign = root.join(".claude.json");
+    let raw = fs::read_to_string(&foreign).unwrap();
+    let mut config: Value = serde_json::from_str(&raw).unwrap();
+    config["mcpServers"]["amesh"]["command"] = json!("/other/bin/amesh");
+    fs::write(&foreign, serde_json::to_vec(&config).unwrap()).unwrap();
+    let before = fs::read(&foreign).unwrap();
+    run(&new, &["--from", old.to_str().unwrap()]);
+    assert_eq!(fs::read(&foreign).unwrap(), before);
+    for name in [
+        ".pi/agent/extensions/amesh.ts",
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+        ".config/opencode/plugins/amesh/server.js",
+    ] {
+        let path = root.join(name);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(new.to_str().unwrap()), "{name}");
+        if !name.contains("opencode") {
+            assert!(text.contains("pinned-id"), "{name}");
+        }
+        if name.contains("opencode") || name.ends_with(".toml") {
+            assert!(text.contains("127.0.0.1:9011"), "{name}");
+        }
+        run(&new, &["--from", old.to_str().unwrap()]);
+        assert_eq!(fs::read_to_string(path).unwrap(), text, "{name}");
+    }
+}
+
 #[path = "cli/mcp_identity.rs"]
 mod mcp_identity_tests;
 

@@ -7,6 +7,16 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo::rerun-if-env-changed=AMESH_RELEASE_BUILD");
+    let package = env!("CARGO_PKG_VERSION");
+    let version = if std::env::var("AMESH_RELEASE_BUILD").as_deref() == Ok("1") {
+        package.to_owned()
+    } else {
+        format!("{package}-dev")
+    };
+    println!("cargo::rustc-env=AMESH_VERSION={version}");
+
+    println!("cargo::rerun-if-changed=build.rs");
     if git(&["rev-parse", "--show-prefix"]).as_deref() != Some("") {
         return;
     }

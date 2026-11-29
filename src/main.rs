@@ -4,6 +4,8 @@ mod hub;
 mod tui;
 mod wire;
 
+const VERSION: &str = env!("AMESH_VERSION");
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
