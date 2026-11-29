@@ -4865,6 +4865,12 @@ fn start_codex_drainer_beating(
     codex_home: &Path,
     beat_secs: &str,
 ) -> KillChild {
+    let connected = || snapshot_row(sandbox, worker)["push"] == true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connected() {
+        assert!(Instant::now() < deadline, "previous drainer disconnects");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let child = KillChild(Some(
         sandbox
             .command()
@@ -4876,10 +4882,10 @@ fn start_codex_drainer_beating(
             .unwrap(),
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !peer_is_online(sandbox, worker) && Instant::now() < deadline {
+    while !connected() {
+        assert!(Instant::now() < deadline, "drainer connects");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(peer_is_online(sandbox, worker), "drainer connects");
     child
 }
 
