@@ -315,31 +315,52 @@ impl Sandbox {
     }
 
     fn run_text(&self, args: &[&str], input: &str, env: &[(&str, &str)]) -> Output {
+        /* On macOS a concurrent spawn can inherit a pipe before Rust marks it close-on-exec.
+        A foreground command with finite input and output can use files and still run concurrently. */
+        let streams = self.root.join(format!("stdio-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&streams).unwrap();
+        let stdin = streams.join("stdin");
+        let stdout = streams.join("stdout");
+        let stderr = streams.join("stderr");
+        fs::write(&stdin, input).unwrap();
         let mut child = self
             .command()
             .args(args)
             .envs(env.iter().copied())
+            .stdin(fs::File::open(stdin).unwrap())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
             .unwrap();
         /* only a backstop for a CLI that stopped making progress: the CLI bounds its own waits
         (ensure_daemon 2 s, curl --max-time 5 per hub request, three requests in a hook), so a
         slow but healthy run must finish well inside it; tests assert the outcome, not the time */
         let deadline = Instant::now() + Duration::from_secs(30);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let pid = child.id();
+                child.kill().unwrap();
+                let _ = child.wait();
+                panic!(
+                    "CLI did not exit: {args:?}, pid={pid}, bind={}\nstdout: {}\nstderr: {}\nserve.log: {}",
+                    self.bind,
+                    read_diagnostic_file(&stdout, 8192),
+                    read_diagnostic_file(&stderr, 8192),
+                    read_diagnostic_file(&self.root.join("serve.log"), 8192),
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        if child.try_wait().unwrap().is_none() {
-            child.kill().unwrap();
-            let _ = child.wait();
-            panic!("CLI did not exit: {args:?}");
-        }
-        child.wait_with_output().unwrap()
+        };
+        let output = Output {
+            status,
+            stdout: fs::read(stdout).unwrap(),
+            stderr: fs::read(stderr).unwrap(),
+        };
+        fs::remove_dir_all(streams).unwrap();
+        output
     }
 
     fn json(&self, args: &[&str], input: Option<Value>) -> Value {
@@ -418,25 +439,26 @@ impl Sandbox {
     }
 }
 
-fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: Instant) -> String {
-    let read = |path: &Path, limit: u64| {
-        let mut bytes = Vec::new();
-        match fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes)) {
-            Ok(_) => {
-                if bytes.is_empty() {
-                    return "<empty>".into();
-                }
-                let truncated = bytes.len() > limit as usize;
-                bytes.truncate(limit as usize);
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&bytes),
-                    if truncated { " [truncated]" } else { "" }
-                )
+fn read_diagnostic_file(path: &Path, limit: u64) -> String {
+    let mut bytes = Vec::new();
+    match fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes)) {
+        Ok(_) => {
+            if bytes.is_empty() {
+                return "<empty>".into();
             }
-            Err(error) => format!("unavailable: {error}"),
+            let truncated = bytes.len() > limit as usize;
+            bytes.truncate(limit as usize);
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&bytes),
+                if truncated { " [truncated]" } else { "" }
+            )
         }
-    };
+        Err(error) => format!("unavailable: {error}"),
+    }
+}
+
+fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: Instant) -> String {
     let mut report = format!(
         "elapsed={:?}, pid={}, status={:?}\nlog: {}\n",
         started.elapsed(),
@@ -444,7 +466,7 @@ fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: I
         child.try_wait(),
         log.map_or_else(
             || "unavailable: no log file".into(),
-            |path| read(path, 8192)
+            |path| read_diagnostic_file(path, 8192)
         )
     );
     let port = bind.rsplit(':').next().unwrap_or(bind);
@@ -485,7 +507,7 @@ fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: I
                 for task in tasks.by_ref().take(64) {
                     match task {
                         Ok(task) => {
-                            let status = read(&task.path().join("status"), 4096);
+                            let status = read_diagnostic_file(&task.path().join("status"), 4096);
                             let fields: Vec<_> = status
                                 .lines()
                                 .filter(|line| {
@@ -498,7 +520,7 @@ fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: I
                                 "thread {}: {}, wchan={}\n",
                                 task.file_name().to_string_lossy(),
                                 fields.join("; "),
-                                read(&task.path().join("wchan"), 128).trim()
+                                read_diagnostic_file(&task.path().join("wchan"), 128).trim()
                             ));
                         }
                         Err(error) => report.push_str(&format!("thread unavailable: {error}\n")),
@@ -7997,6 +8019,25 @@ fn lazy_spawn_keeps_persisted_peers() {
     assert_eq!(old_peer["session_id"], "owed-old");
     let asks = sandbox.json(&["peer", "asks", "--peer-id", "old"], None);
     assert_eq!(asks["asks"][0]["text"], "keep-this");
+}
+
+#[test]
+fn run_text_uses_regular_files_for_all_standard_streams() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let program = sandbox.amesh();
+    fs::remove_file(&program).unwrap();
+    fs::write(
+        &program,
+        "#!/bin/sh\nfor fd in 0 1 2; do\n  if [ -f /dev/fd/$fd ]; then echo file; else echo other; fi\ndone\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = sandbox.run_text(&[], "", &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"file\nfile\nfile\n");
 }
 
 #[test]
