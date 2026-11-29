@@ -5031,23 +5031,27 @@ dead, so the daemon never reaches a different verdict than a hand-run gc would. 
 attachment goes attachment_keep_secs after its upload; the state files are never touched
 from here. */
 async fn sweep_runtime_files(app: &App) {
-    let Some(dir) = app.state_path.parent().map(Path::to_path_buf) else {
-        return;
-    };
+    let state = app.state_path.clone();
     let (keep, attachments) = {
         let hub = app.inner.lock().await;
         let keep: HashSet<String> = hub.peers.keys().cloned().collect();
         (keep, hub.config.attachment_keep_secs)
     };
     let targets = tokio::task::spawn_blocking(move || {
-        let targets = crate::cli::gc_candidates(&dir, &keep, true, Some(attachments));
-        crate::cli::cap_runtime_logs(&dir);
+        let targets = crate::cli::gc_candidates(&state, &keep, true, Some(attachments));
+        if let Some(dir) = state.parent() {
+            crate::cli::cap_runtime_logs(dir);
+            let runtime = crate::cli::drainer_dir(&state);
+            if runtime != dir {
+                crate::cli::cap_runtime_logs(&runtime);
+            }
+        }
         targets
     })
     .await
     .unwrap_or_default();
     for path in targets {
-        if let Err(error) = fs::remove_file(&path) {
+        if let Err(error) = crate::cli::remove_gc_candidate(&path) {
             eprintln!("amesh sweep: {}: {error}", path.display());
         }
     }

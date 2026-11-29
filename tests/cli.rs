@@ -280,9 +280,7 @@ impl Sandbox {
         }
     }
 
-    /* amesh finds and retires a drainer by the peer id on its command line, machine-wide,
-    so a peer id a drainer runs under is this sandbox's own; leaked so it fits wherever a
-    literal did */
+    /* The test harness finds leftover drainers by their sandbox's peer ID. */
     fn id(&self, name: &str) -> &'static str {
         Box::leak(format!("{name}-{}", self.tag).into_boxed_str())
     }
@@ -6986,28 +6984,22 @@ fn texts(delivered: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
-/* a PATH whose pgrep fails to answer, ahead of the real one */
-fn blind_pgrep_path(root: &Path) -> String {
-    let blind = root.join("blind");
-    fs::create_dir_all(&blind).unwrap();
-    fs::write(blind.join("pgrep"), "#!/bin/sh\nexit 2\n").unwrap();
-    fs::set_permissions(
-        blind.join("pgrep"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    format!("{}:{}", blind.display(), std::env::var("PATH").unwrap())
-}
-
 /* process A left its drainer injecting into socket A under a pinned name when a hook
 `event` for session B takes the pin from socket A itself (/clear), another process's
 socket, or no socket at all; whether a drainer for the pin was still alive when B's
 registration reached the hub, or None if B never registered */
+#[derive(Clone, Copy, PartialEq)]
+enum PriorDrainer {
+    Responsive,
+    MissingInbox,
+    MissingControl,
+    BlockedIo,
+}
+
 fn drainer_alive_when_the_pin_moves(
     event: &str,
     socket: &str,
-    unstamped: bool,
-    blind_pgrep: bool,
+    prior: PriorDrainer,
 ) -> Option<bool> {
     use axum::{
         extract::ws::{Message as HubMessage, WebSocketUpgrade},
@@ -7024,6 +7016,7 @@ fn drainer_alive_when_the_pin_moves(
     let ((socket_a, _a), (socket_b, _b)) = (inbox("a"), inbox("b"));
     let alive_at_post = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
     let (connected_tx, connected_rx) = std::sync::mpsc::channel::<()>();
+    let (blocked_tx, blocked_rx) = std::sync::mpsc::channel::<()>();
     let hub = {
         let (pin, alive_at_post) = (pin.clone(), alive_at_post.clone());
         Router::new()
@@ -7044,6 +7037,17 @@ fn drainer_alive_when_the_pin_moves(
                 }),
             )
             .route(
+                "/asks/blocked/wait",
+                axum::routing::post(move || {
+                    let blocked_tx = blocked_tx.clone();
+                    async move {
+                        let _ = blocked_tx.send(());
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Json(json!({"open": true}))
+                    }
+                }),
+            )
+            .route(
                 "/ws",
                 get(move |ws: WebSocketUpgrade| {
                     let connected_tx = connected_tx.clone();
@@ -7055,6 +7059,15 @@ fn drainer_alive_when_the_pin_moves(
                                 .send(HubMessage::Text(frame.to_string().into()))
                                 .await;
                             let _ = connected_tx.send(());
+                            if prior == PriorDrainer::BlockedIo {
+                                let frame = json!({
+                                    "type": "ask", "id": "pending", "correlation_id": "blocked",
+                                    "text": "pending ask",
+                                });
+                                let _ = socket
+                                    .send(HubMessage::Text(frame.to_string().into()))
+                                    .await;
+                            }
                             while let Some(Ok(_)) = socket.recv().await {}
                         })
                     }
@@ -7081,8 +7094,21 @@ fn drainer_alive_when_the_pin_moves(
         .expect("A's drainer connects");
     /* the drainer stamps its socket right after it connects; a failed write leaves none */
     std::thread::sleep(Duration::from_millis(300));
-    if unstamped {
+    if prior == PriorDrainer::BlockedIo {
+        blocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("A's drainer is blocked waiting for a Hub response");
+    }
+    if prior == PriorDrainer::MissingInbox {
         fs::remove_file(sandbox.root.join(format!("hook-ws-{pin}.inbox"))).unwrap();
+    }
+    if prior == PriorDrainer::MissingControl {
+        let owner = fs::read_dir(sandbox.root.join("drainers"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "owner"))
+            .expect("the running drainer publishes its control endpoint");
+        fs::remove_file(owner).unwrap();
     }
     let chosen = match socket {
         "own" => Some(&socket_a),
@@ -7090,14 +7116,10 @@ fn drainer_alive_when_the_pin_moves(
         _ => None,
     };
     let chosen = chosen.map(|path| path.to_str().unwrap().to_string());
-    let mut env: Vec<(&str, &str)> = chosen
+    let env: Vec<(&str, &str)> = chosen
         .iter()
         .map(|path| ("CLAUDE_CODE_MESSAGING_SOCKET", path.as_str()))
         .collect();
-    let path = blind_pgrep_path(&sandbox.root);
-    if blind_pgrep {
-        env.push(("PATH", &path));
-    }
     let _ = sandbox.run_text(
         &["hook", event, "--backend", "claude-code", "--peer-id", &pin],
         &json!({"session_id": "B", "cwd": sandbox.root}).to_string(),
@@ -7113,7 +7135,8 @@ fn drainer_alive_when_the_pin_moves(
 #[test]
 fn claude_session_retires_another_processs_drainer_before_taking_its_pin() {
     assert!(
-        drainer_alive_when_the_pin_moves("session", "other", false, false) == Some(false),
+        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::Responsive)
+            == Some(false),
         "a drainer injecting into another process must be gone before the pin moves"
     );
 }
@@ -7121,7 +7144,7 @@ fn claude_session_retires_another_processs_drainer_before_taking_its_pin() {
 #[test]
 fn claude_stop_retires_another_processs_drainer_before_taking_its_pin() {
     assert!(
-        drainer_alive_when_the_pin_moves("stop", "other", false, false) == Some(false),
+        drainer_alive_when_the_pin_moves("stop", "other", PriorDrainer::Responsive) == Some(false),
         "every hook registers the session, so every hook can move the pin"
     );
 }
@@ -7129,7 +7152,8 @@ fn claude_stop_retires_another_processs_drainer_before_taking_its_pin() {
 #[test]
 fn claude_session_without_a_socket_retires_the_drainer_it_takes_the_pin_from() {
     assert!(
-        drainer_alive_when_the_pin_moves("session", "none", false, false) == Some(false),
+        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::Responsive)
+            == Some(false),
         "a session with no socket of its own must not leave the pin drained into another"
     );
 }
@@ -7137,7 +7161,8 @@ fn claude_session_without_a_socket_retires_the_drainer_it_takes_the_pin_from() {
 #[test]
 fn claude_session_without_a_socket_retires_a_drainer_whose_socket_it_cannot_prove() {
     assert!(
-        drainer_alive_when_the_pin_moves("session", "none", true, false) == Some(false),
+        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::MissingInbox)
+            == Some(false),
         "without a stamp nothing proves the drainer injects into this session"
     );
 }
@@ -7194,28 +7219,33 @@ fn claude_session_retires_only_the_drainer_of_its_own_dotted_pin() {
 }
 
 #[test]
-fn claude_session_never_takes_a_pin_while_pgrep_cannot_confirm_the_old_drainer_gone() {
+fn claude_session_never_takes_a_pin_while_the_owner_cannot_be_reached() {
     assert_eq!(
-        drainer_alive_when_the_pin_moves("session", "other", false, true),
+        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::MissingControl),
         None,
-        "an unanswered pgrep proves nothing gone, so the pin must not move"
+        "an unreachable owner still holds the lock, so the pin must not move"
     );
 }
 
 #[test]
-fn claude_hook_spawns_no_drainer_while_pgrep_cannot_answer() {
+fn claude_session_retires_a_drainer_waiting_for_a_hub_response() {
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::BlockedIo),
+        Some(false),
+    );
+}
+
+#[test]
+fn claude_hook_spawns_no_drainer_while_ownership_is_unavailable() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let socket = sandbox.root.join("aq.s");
     let _inbox = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let path = blind_pgrep_path(&sandbox.root);
+    fs::write(sandbox.root.join("drainers"), "not a directory").unwrap();
     let output = sandbox.run_text(
         &["hook", "session", "--backend", "claude-code"],
         &json!({"session_id": "S", "cwd": sandbox.root}).to_string(),
-        &[
-            ("CLAUDE_CODE_MESSAGING_SOCKET", socket.to_str().unwrap()),
-            ("PATH", &path),
-        ],
+        &[("CLAUDE_CODE_MESSAGING_SOCKET", socket.to_str().unwrap())],
     );
     let peers = sandbox.json(&["peer", "list"], None);
     let peer = peers.as_array().unwrap()[0]["peer_id"]
@@ -7232,6 +7262,149 @@ fn claude_hook_spawns_no_drainer_while_pgrep_cannot_answer() {
         !spawned,
         "a drainer that may already run for {peer} gets no second one"
     );
+}
+
+#[test]
+fn drainer_ownership_is_exclusive_within_one_hub_and_independent_between_hubs() {
+    let mut first = Sandbox::new();
+    let mut second = Sandbox::new();
+    first.start();
+    let other_state = first.root.join("other.db");
+    second.start_with(&[("AMESH_STATE", other_state.to_str().unwrap())]);
+    let peer = first.id("shared");
+    let args = ["hook", "ws", "--peer-id", peer, "--backend", "claude-code"];
+    let inbox_a = first.root.join("a.s");
+    let inbox_b = second.root.join("b.s");
+    let _a = std::os::unix::net::UnixListener::bind(&inbox_a).unwrap();
+    let _b = std::os::unix::net::UnixListener::bind(&inbox_b).unwrap();
+    let spawn = |sandbox: &Sandbox, inbox: &Path, state: &Path| {
+        KillChild(Some(
+            sandbox
+                .command()
+                .args(args)
+                .env("AMESH_STATE", state)
+                .env("CLAUDE_CODE_MESSAGING_SOCKET", inbox)
+                .spawn()
+                .unwrap(),
+        ))
+    };
+    let _first = spawn(&first, &inbox_a, &first.root.join("state.db"));
+    wait_for_drainer(peer);
+    let wait_online = |sandbox: &Sandbox| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !peer_is_online(sandbox, peer) {
+            assert!(Instant::now() < deadline, "the drainer must join this hub");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_online(&first);
+    let mut duplicate = spawn(&first, &inbox_a, &first.root.join("state.db"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = duplicate.0.as_mut().unwrap().try_wait().unwrap() {
+            assert!(status.success(), "a duplicate should exit cleanly");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a second drainer retained the same slot"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _second = spawn(&second, &inbox_b, &other_state);
+    wait_online(&second);
+    assert!(peer_is_online(&first, peer));
+}
+
+#[test]
+fn claude_drainers_with_case_distinct_peers_keep_separate_inbox_stamps() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let sockets = [sandbox.root.join("ca.s"), sandbox.root.join("cb.s")];
+    let _inboxes = sockets
+        .each_ref()
+        .map(|socket| std::os::unix::net::UnixListener::bind(socket).unwrap());
+    let _drainers: Vec<_> = [sandbox.id("pinned"), sandbox.id("Pinned")]
+        .into_iter()
+        .zip(&sockets)
+        .map(|(peer, socket)| {
+            KillChild(Some(
+                sandbox
+                    .command()
+                    .args(["hook", "ws", "--peer-id", peer, "--backend", "claude-code"])
+                    .env("CLAUDE_CODE_MESSAGING_SOCKET", socket)
+                    .spawn()
+                    .unwrap(),
+            ))
+        })
+        .collect();
+    let count = || {
+        fs::read_dir(&sandbox.root)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "inbox"))
+            })
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "each case-sensitive peer must have an inbox stamp"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn claude_hook_reuses_a_legacy_drainer_only_for_its_own_socket() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let pin = sandbox.id("legacy");
+    let socket = sandbox.root.join("old.s");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut legacy = KillChild(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+    fs::write(
+        sandbox.root.join(format!("hook-ws-{pin}.inbox")),
+        format!(
+            "{}\n{}\n",
+            socket.display(),
+            legacy.0.as_ref().unwrap().id()
+        ),
+    )
+    .unwrap();
+    let hook = |session, inbox: &Path| {
+        sandbox.run_text(
+            &[
+                "hook",
+                "session",
+                "--backend",
+                "claude-code",
+                "--peer-id",
+                pin,
+            ],
+            &json!({"session_id": session, "cwd": sandbox.root}).to_string(),
+            &[("CLAUDE_CODE_MESSAGING_SOCKET", inbox.to_str().unwrap())],
+        )
+    };
+    let own = hook("A", &socket);
+    assert!(
+        own.status.success(),
+        "existing session can continue: {own:?}"
+    );
+    assert!(
+        !sandbox.root.join("drainers").exists(),
+        "no parallel drainer"
+    );
+    let foreign = hook("B", &sandbox.root.join("new.s"));
+    assert!(
+        !foreign.status.success(),
+        "another session cannot take over yet"
+    );
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains("stop the previous version"));
+    assert!(legacy.0.as_mut().unwrap().try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -7262,7 +7435,7 @@ fn claude_session_never_retires_drainers_for_a_pin_the_hub_would_refuse() {
     ));
     wait_for_drainer(&bystander);
     std::thread::sleep(Duration::from_millis(300));
-    /* as a pgrep pattern this pin matches the bystander's drainer */
+    /* The invalid pin must not be used to identify another drainer. */
     let _ = sandbox.run_text(
         &[
             "hook",
@@ -7276,13 +7449,16 @@ fn claude_session_never_retires_drainers_for_a_pin_the_hub_would_refuse() {
         &[("CLAUDE_CODE_MESSAGING_SOCKET", other.to_str().unwrap())],
     );
     let alive = hook_ws_alive(&bystander);
-    assert!(alive, "a pin the hub refuses must never reach pkill");
+    assert!(
+        alive,
+        "a pin the hub refuses must never retire a different drainer"
+    );
 }
 
 #[test]
 fn claude_clear_keeps_its_own_drainer_through_the_new_session() {
     assert!(
-        drainer_alive_when_the_pin_moves("session", "own", false, false) == Some(true),
+        drainer_alive_when_the_pin_moves("session", "own", PriorDrainer::Responsive) == Some(true),
         "the drainer on this process's own socket carries the new session"
     );
 }

@@ -19,6 +19,7 @@ use toml_edit::{value, DocumentMut};
 use crate::wire::{Delivery, DeliveryCondition};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+mod drainer;
 mod setup_update;
 
 pub(crate) const HUB_CONNECT_FAILED: &str = "amesh daemon unreachable";
@@ -1878,35 +1879,39 @@ fn doctor(args: &Args) -> Result<Value> {
 }
 
 pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
-    let Ok(output) = Command::new("kill")
-        .env("LC_ALL", "C")
-        .args(["-0", &pid.to_string()])
-        .output()
-    else {
-        return false;
-    };
-    if output.status.success() {
-        return false;
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // A positive PID queries one process; signal zero sends nothing.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    String::from_utf8_lossy(&output.stderr).contains("No such process")
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
-/* a peer id may carry `.`, the one character it allows that an extended regex would
-not take literally, so a drainer is never matched under a neighbour's name */
-fn hook_ws_pattern(peer_id: &str) -> String {
-    format!("hook ws --peer-id {}($| )", peer_id.replace('.', "\\."))
+fn hook_ws_absent(peer_id: &str) -> bool {
+    drainer::Slot::new(&drainer_dir(&state_file()), peer_id)
+        .lock(false)
+        .is_ok()
+        && legacy_drainer_socket(peer_id).is_none()
 }
 
-/* only pgrep's "no match" proves a drainer gone; a query that fails proves nothing, so
-nothing is spawned beside or handed over from a drainer that may still run */
-pub(crate) fn hook_ws_absent(peer_id: &str) -> bool {
-    let Ok(output) = Command::new("pgrep")
-        .args(["-f", &hook_ws_pattern(peer_id)])
-        .output()
-    else {
-        return false;
-    };
-    output.status.code() == Some(1)
+fn drainer_file(dir: &Path, peer: &str, extension: &str) -> PathBuf {
+    if peer.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        dir.join(format!(
+            "hook-ws-{peer}~{:x}.{extension}",
+            Sha256::digest(peer)
+        ))
+    } else {
+        dir.join(format!("hook-ws-{peer}.{extension}"))
+    }
 }
 
 fn runtime_file_peer(name: &str) -> Option<&str> {
@@ -1914,6 +1919,7 @@ fn runtime_file_peer(name: &str) -> Option<&str> {
         .and_then(|rest| {
             rest.strip_suffix(".inbox")
                 .or_else(|| rest.strip_suffix(".log"))
+                .map(|peer| peer.split_once('~').map_or(peer, |(peer, _)| peer))
         })
         .or_else(|| {
             name.strip_prefix("ws-")
@@ -1941,22 +1947,32 @@ fn drop_inbox_stamp_path(path: &Path, self_pid: u32) {
 }
 
 fn drop_inbox_stamp(peer_id: &str) {
-    if let Some(path) = inbox_stamp_path(peer_id) {
-        drop_inbox_stamp_path(&path, std::process::id());
-    }
+    drop_inbox_stamp_path(&inbox_stamp_path(peer_id), std::process::id());
 }
 
 pub(crate) fn gc_candidates(
-    dir: &Path,
+    state: &Path,
     keep: &HashSet<String>,
     daemon: bool,
     attachment_secs: Option<u64>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Some(dir) = state.parent() else {
         return out;
     };
-    for entry in entries.flatten() {
+    let runtime = drainer_dir(state);
+    let runtime = if fs::canonicalize(dir).is_ok_and(|real| real == runtime) {
+        dir.to_path_buf()
+    } else {
+        runtime
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten();
+    let scoped = (runtime != dir)
+        .then(|| fs::read_dir(&runtime).ok())
+        .flatten()
+        .into_iter()
+        .flatten();
+    for entry in entries.chain(scoped).flatten() {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -2004,6 +2020,9 @@ pub(crate) fn gc_candidates(
         let Some(peer) = runtime_file_peer(&name) else {
             continue;
         };
+        if path.parent() != Some(runtime.as_path()) {
+            continue;
+        }
         if name.ends_with(".pid") {
             let Some(pid) = fs::read_to_string(&path)
                 .ok()
@@ -2016,7 +2035,10 @@ pub(crate) fn gc_candidates(
             }
             continue;
         }
-        if keep.contains(peer) || !hook_ws_absent(peer) {
+        if keep.contains(peer)
+            || drainer::Slot::new(&runtime, peer).lock(false).is_err()
+            || legacy_stamp_socket(&runtime.join(format!("hook-ws-{peer}.inbox"))).is_some()
+        {
             continue;
         }
         let leftover = peer.starts_with("amesh-cli-");
@@ -2025,6 +2047,32 @@ pub(crate) fn gc_candidates(
         }
     }
     out
+}
+
+pub(crate) fn remove_gc_candidate(path: &Path) -> io::Result<bool> {
+    let mut held = None;
+    if let Some((dir, peer)) = path.parent().zip(
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.ends_with(".pid"))
+            .and_then(runtime_file_peer),
+    ) {
+        match drainer::Slot::new(dir, peer).lock(true) {
+            Ok(lock) => held = lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if legacy_stamp_socket(&dir.join(format!("hook-ws-{peer}.inbox"))).is_some() {
+            return Ok(false);
+        }
+    }
+    let result = fs::remove_file(path);
+    drop(held);
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /* heldSeconds in pi_hook.js: past it, pi gives a held record up. A done row may go with it,
@@ -2153,11 +2201,8 @@ fn active_since(journal: &Path, since: u64) -> io::Result<bool> {
 }
 
 fn sweep_stale_runtime_files() {
-    let Some(dir) = hook_ws_dir() else {
-        return;
-    };
-    for path in gc_candidates(&dir, &HashSet::new(), false, None) {
-        let _ = fs::remove_file(path);
+    for path in gc_candidates(&state_file(), &HashSet::new(), false, None) {
+        let _ = remove_gc_candidate(&path);
     }
 }
 
@@ -2166,13 +2211,13 @@ fn gc(args: &Args) -> Result<Value> {
     let apply = args.bool_flag("apply")?;
     let days = number_flag(args, "attachments-days", 0, u64::MAX)?;
     let home_set = args.flags.contains_key("home");
-    let dir = if home_set {
+    let state_path = if home_set {
         let root = home(args)?;
         let dir = root.join(".amesh");
         fs::create_dir_all(&dir)?;
-        dir
+        dir.join("state.db")
     } else {
-        hook_ws_dir().ok_or("HOME is unset; supply --home")?
+        state_file()
     };
     let mut keep = HashSet::new();
     let mut peers_probed = false;
@@ -2195,7 +2240,7 @@ fn gc(args: &Args) -> Result<Value> {
         }
     };
     let targets = gc_candidates(
-        &dir,
+        &state_path,
         &keep,
         daemon,
         days.map(|days| days.saturating_mul(86400)),
@@ -2203,10 +2248,15 @@ fn gc(args: &Args) -> Result<Value> {
     let mut removed = Vec::new();
     for path in targets {
         let display = path.display().to_string();
-        if apply {
-            let _ = fs::remove_file(&path);
+        match if apply {
+            remove_gc_candidate(&path)
+        } else {
+            Ok(true)
+        } {
+            Ok(true) => removed.push(json!(display)),
+            Ok(false) => {}
+            Err(error) => eprintln!("amesh gc: {display}: {error}"),
         }
-        removed.push(json!(display));
     }
     let state = match (home_set, daemon) {
         (true, _) => json!("not run with --home"),
@@ -3702,6 +3752,26 @@ pub(crate) async fn hook_ws_loop_with(
     backend: String,
     registration: Option<Value>,
 ) -> Result<()> {
+    if !crate::hub::valid_peer_id(&peer_id) {
+        return Err("invalid drainer peer ID".into());
+    }
+    let dir = drainer_dir(&state_file());
+    let slot = drainer::Slot::new(&dir, &peer_id);
+    let _held = match slot.lock(true) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if legacy_drainer_socket(&peer_id).is_some() {
+        return Err("stop the previous amesh drainer before starting this version".into());
+    }
+    let _control = slot.start(claude_backend_socket(&backend)).await?;
+    let result = drain_peer(&peer_id, &backend, registration.as_ref()).await;
+    drop_inbox_stamp(&peer_id);
+    result
+}
+
+async fn drain_peer(peer_id: &str, backend: &str, registration: Option<&Value>) -> Result<()> {
     sweep_stale_runtime_files();
     /* a hub that is down is transient, so the wait grows to the old retry knob as its cap
     and never gives up; only a refused handshake, a displaced name or a gone target ends it */
@@ -3714,13 +3784,13 @@ pub(crate) async fn hook_ws_loop_with(
     let mut delivery = CodexDelivery::default();
     loop {
         match hook_ws_once(
-            &peer_id,
-            &backend,
+            peer_id,
+            backend,
             &mut queued,
             &mut depth_warned,
             &mut accepted,
             (&mut retry, &mut delivery),
-            registration.as_ref(),
+            registration,
         )
         .await
         {
@@ -3732,7 +3802,7 @@ pub(crate) async fn hook_ws_loop_with(
                     eprintln!("amesh hook ws: the hub refused the connection, stopping: {error}");
                     break;
                 }
-                if target_gone(&backend, &peer_id) {
+                if target_gone(backend, peer_id) {
                     eprintln!("amesh hook ws: target session gone, stopping");
                     break;
                 }
@@ -3744,7 +3814,6 @@ pub(crate) async fn hook_ws_loop_with(
         tokio::time::sleep(backoff + Duration::from_millis(u64::from(nanos % 250))).await;
         backoff = (backoff * 2).min(cap);
     }
-    drop_inbox_stamp(&peer_id);
     Ok(())
 }
 
@@ -4007,9 +4076,7 @@ async fn hook_ws_once(
                 if !greeted {
                     continue;
                 }
-                if let Some(dir) = hook_ws_dir() {
-                    cap_log(&dir.join(format!("hook-ws-{peer_id}.log")));
-                }
+                cap_log(&drainer_file(&drainer_dir(&state_file()), peer_id, "log"));
                 if let Some(socket) = claude_backend_socket(backend) {
                     if claude_inbox_path().map(|path| !path.exists()).unwrap_or(true) {
                         eprintln!("amesh hook ws: inbox socket gone, yield");
@@ -4163,24 +4230,48 @@ fn hook_ws_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn inbox_stamp_path(peer_id: &str) -> Option<PathBuf> {
-    Some(hook_ws_dir()?.join(format!("hook-ws-{peer_id}.inbox")))
+pub(crate) fn drainer_dir(state: &Path) -> PathBuf {
+    let real = fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
+    if let Some(name) = real.file_name().filter(|name| *name != "state.db") {
+        let mut name = name.to_os_string();
+        name.push(".drainers");
+        real.with_file_name(name)
+    } else {
+        real.parent().unwrap_or(Path::new(".")).to_path_buf()
+    }
+}
+
+fn inbox_stamp_path(peer_id: &str) -> PathBuf {
+    drainer_file(&drainer_dir(&state_file()), peer_id, "inbox")
 }
 
 fn record_inbox_socket(peer_id: &str) {
     let Some(socket) = claude_inbox_socket() else {
         return;
     };
-    if let Some(path) = inbox_stamp_path(peer_id) {
-        let _ = fs::write(path, format!("{socket}\n{}\n", std::process::id()));
-    }
+    let _ = write_atomic(
+        &inbox_stamp_path(peer_id),
+        format!("{socket}\n{}\nlock\n", std::process::id()).as_bytes(),
+    );
 }
 
-fn stamped_inbox_socket(peer_id: &str) -> Option<String> {
-    let path = inbox_stamp_path(peer_id)?;
+fn legacy_stamp_socket(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
-    let line = raw.lines().next().unwrap_or("").trim();
-    (!line.is_empty()).then(|| line.to_string())
+    let mut lines = raw.lines();
+    let socket = lines.next()?;
+    let pid = lines.next()?.trim().parse().ok()?;
+    (lines.next().is_none()
+        && Path::new(socket.strip_prefix("uds:").unwrap_or(socket)).exists()
+        && !pid_confirmed_dead(pid))
+    .then(|| socket.to_owned())
+}
+
+fn legacy_drainer_socket(peer_id: &str) -> Option<String> {
+    legacy_stamp_socket(
+        &state_file()
+            .parent()?
+            .join(format!("hook-ws-{peer_id}.inbox")),
+    )
 }
 
 fn claude_inbox_path() -> Option<PathBuf> {
@@ -4188,12 +4279,6 @@ fn claude_inbox_path() -> Option<PathBuf> {
     Some(PathBuf::from(
         socket.strip_prefix("uds:").unwrap_or(&socket),
     ))
-}
-
-fn kill_hook_ws(peer_id: &str) {
-    let _ = Command::new("pkill")
-        .args(["-f", &hook_ws_pattern(peer_id)])
-        .status();
 }
 
 pub(crate) fn cap_log(path: &Path) {
@@ -4239,30 +4324,54 @@ fn open_capped_append(path: &Path) -> io::Result<File> {
 }
 
 fn hook_ws_log(peer_id: &str) -> Stdio {
-    let Some(dir) = hook_ws_dir() else {
+    let dir = drainer_dir(&state_file());
+    if fs::create_dir_all(&dir).is_err() {
         return Stdio::null();
-    };
-    open_capped_append(&dir.join(format!("hook-ws-{peer_id}.log")))
+    }
+    open_capped_append(&drainer_file(&dir, peer_id, "log"))
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null())
 }
 
-/* only a drainer stamped with this session's own messaging socket may carry the name on;
-any other takes whatever reaches the name into another process, so it must be known gone,
-not just signalled, before this session takes the name. False until pgrep confirms it */
-fn retire_foreign_claude_drainer(peer_id: &str) -> bool {
+/* A foreign drainer must release ownership before the hook moves the pin. */
+fn retire_foreign_claude_drainer(peer_id: &str) -> Result<bool> {
+    let dir = drainer_dir(&state_file());
+    let slot = drainer::Slot::new(&dir, peer_id);
     let want = claude_inbox_socket();
-    if hook_ws_absent(peer_id) || want.is_some() && stamped_inbox_socket(peer_id) == want {
-        return true;
-    }
-    kill_hook_ws(peer_id);
-    for _ in 0..20 {
-        if hook_ws_absent(peer_id) {
-            return true;
+    let mut stopping = None;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        match slot.lock(false) {
+            Ok(_) => {
+                // Old stamps can identify the inbox, but their PID alone cannot authorize stopping a process.
+                if let Some(socket) = legacy_drainer_socket(peer_id) {
+                    if want.as_deref() != Some(&socket) {
+                        return Err(format!("stop the previous version's amesh drainer for {peer_id} before taking over the peer").into());
+                    }
+                }
+                return Ok(true);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return Ok(false),
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if let Some(owner) = slot.owner() {
+            if stopping.as_ref().is_some_and(|prior| prior != &owner) {
+                return Ok(false);
+            }
+            if want.is_some() && want == owner.inbox {
+                if owner.responds().unwrap_or(false) {
+                    return Ok(true);
+                }
+            } else {
+                let _ = owner.request_stop();
+                stopping = Some(owner);
+            }
+        }
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    false
+    Ok(false)
 }
 
 fn spawn_peer_ws(peer_id: &str, backend: &str) -> Option<Child> {
@@ -4277,8 +4386,8 @@ fn spawn_peer_ws(peer_id: &str, backend: &str) -> Option<Child> {
     /* only a claude-code drainer is bound to a messaging socket, so only it can be stale
     against one; reaping on a backend that never records a stamp would kill a healthy codex
     drainer every time this runs under a Claude session */
-    if backend == "claude-code" {
-        retire_foreign_claude_drainer(peer_id);
+    if backend == "claude-code" && !matches!(retire_foreign_claude_drainer(peer_id), Ok(true)) {
+        return None;
     }
     if !hook_ws_absent(peer_id) {
         return None;
@@ -4634,7 +4743,7 @@ fn hook(raw: &[String]) -> Result<()> {
     let claude = backend == "claude-code";
     /* every event registers the session, so any of them can move the name */
     if let Some(id) = claimed_peer_id(&args).filter(|id| claude && crate::hub::valid_peer_id(id)) {
-        if !retire_foreign_claude_drainer(&id) {
+        if !retire_foreign_claude_drainer(&id)? {
             return Err(
                 format!("cannot confirm the previous Claude drainer for {id} has exited").into(),
             );
