@@ -111,8 +111,10 @@ class InstallReleaseTests(unittest.TestCase):
                          f"amesh {self.version}")
         docs = self.home / ".local/share/doc/amesh"
         self.assertEqual({p.name for p in (docs / "docs").iterdir()},
-                         {"protocol-design.md", "demo.svg", "mesh.svg", "collab.svg"})
-        self.assertIn("(docs/collab.svg)", (docs / "README.md").read_text())
+                         {"protocol-design.md", "demo.svg", "mesh.svg", "collab.svg", "amesh-mark.png"})
+        readme = (docs / "README.md").read_text()
+        self.assertIn('src="docs/amesh-mark.png"', readme)
+        self.assertIn("(docs/collab.svg)", readme)
         self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_unattended_cargo_install_requires_an_action(self):

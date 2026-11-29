@@ -1,4 +1,4 @@
-# amesh
+# amesh <img src="docs/amesh-mark.png" width="28" height="28" alt="">
 
 Local hub that lets `pi`, Codex, Claude Code, and OpenCode sessions on one machine `ask` / `ack` / `notify` one another.
 
