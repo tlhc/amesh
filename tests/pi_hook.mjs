@@ -200,6 +200,7 @@ assert.equal(schemas.amesh_events.properties.cross_circle.type, "boolean");
 assert.equal(schemas.amesh_events.properties.limit.type, "integer");
 assert.equal(schemas.amesh_ack.properties.failed.type, "boolean");
 assert.equal(schemas.amesh_job_create.properties.depends_on.type, "array");
+assert.equal(schemas.amesh_job_create.properties.cross_circle?.type, "boolean");
 assert.equal(schemas.amesh_job_create.properties.request_key.type, "string");
 assert.deepEqual(schemas.amesh_job_history.required, ["job_id"]);
 assert.equal(schemas.amesh_job_update.properties.assigned_peer.type, "string");

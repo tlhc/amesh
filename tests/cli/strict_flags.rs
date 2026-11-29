@@ -88,6 +88,24 @@ rejects!(
     "--cross-circle requires true or false"
 );
 rejects!(
+    job_create_cross_circle,
+    &["jobs", "create", "test", "--cross-circle", "yes"],
+    "--cross-circle requires true or false"
+);
+rejects!(
+    job_update_cross_circle,
+    &[
+        "jobs",
+        "update",
+        "job-1",
+        "--state",
+        "queued",
+        "--cross-circle",
+        "yes"
+    ],
+    "--cross-circle requires true or false"
+);
+rejects!(
     ack_failed,
     &["peer", "ack", "ask-1", "--failed", "tru"],
     "--failed requires true or false"
@@ -162,6 +180,18 @@ async fn boolean_wire_values() {
         ),
         (vec!["peer", "ack", "ask-1"], "--failed", "failed", true),
         (
+            vec!["jobs", "create", "test"],
+            "--cross-circle",
+            "cross_circle",
+            true,
+        ),
+        (
+            vec!["jobs", "update", "job-1", "--state", "queued"],
+            "--cross-circle",
+            "cross_circle",
+            true,
+        ),
+        (
             vec!["schedule", "create", "worker", "q", "--in-seconds", "5"],
             "--cross-circle",
             "cross_circle",
@@ -188,6 +218,23 @@ async fn boolean_wire_values() {
             assert!(body.get("watch").is_none(), "{args:?}: {body}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_circle_job_create_uses_the_environment_peer() {
+    let sandbox = Sandbox::new();
+    let capture = Capture::start(&sandbox.bind).await;
+    let output = sandbox
+        .command()
+        .env("AMESH_PEER_ID", "coordinator")
+        .args(["jobs", "create", "test", "--cross-circle", "true"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        capture.bodies.lock().unwrap()[0]["from_peer"],
+        "coordinator"
+    );
 }
 
 #[test]

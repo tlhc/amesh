@@ -633,6 +633,239 @@ async fn job_dispatch_sends_ask() {
 }
 
 #[tokio::test]
+async fn cross_circle_job_requires_a_coordinator() {
+    let f = team("one", &["boss"]).await;
+    f.peer("remote", "two").await;
+    let mut responses = Vec::new();
+    for caller in [Value::Null, json!("")] {
+        let (status, body) = f
+            .request(
+                "POST",
+                "/jobs",
+                json!({
+                    "title": "test", "assigned_peer": "remote",
+                    "cross_circle": true, "from_peer": caller
+                }),
+            )
+            .await;
+        responses.push((status, body["error"].as_str().unwrap_or("").to_string()));
+    }
+    assert_eq!(
+        responses,
+        vec![
+            (
+                StatusCode::BAD_REQUEST,
+                "cross_circle requires from_peer".into()
+            );
+            2
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cross_circle_job_cannot_reassign_an_anonymous_job() {
+    let f = team("one", &["local"]).await;
+    f.peer("remote", "two").await;
+    let id = f
+        .job(json!({"title": "test", "assigned_peer": "local"}))
+        .await;
+    let (status, body) = f
+        .set_state(
+            &id,
+            json!({"state": "queued", "assigned_peer": "remote", "cross_circle": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "cross-circle assignment requires a job coordinator"
+    );
+}
+
+#[tokio::test]
+async fn cross_circle_job_dispatches_and_unblocks_the_creators_chain() {
+    let f = team("one", &["boss", "local"]).await;
+    f.peer("remote", "two").await;
+    let mut request = json!({
+        "title": "test", "prompt": "Run tests in your checkout.",
+        "assigned_peer": "remote", "from_peer": "boss"
+    });
+    assert_eq!(
+        f.tool("amesh_job_create", request.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    request["cross_circle"] = json!(true);
+    let (status, job) = f.tool("amesh_job_create", request).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let id = job["job_id"].as_str().unwrap();
+    let cid = job["ask_id"].as_str().unwrap();
+    assert_eq!(job["circle"], "one");
+    let ask = f.ask(cid).await;
+    assert_eq!(
+        (ask.from_circle.as_str(), ask.to_circle.as_str()),
+        ("one", "two")
+    );
+    assert!(f
+        .inbox("remote")
+        .await
+        .iter()
+        .any(|e| e["correlation_id"] == cid));
+    let downstream = f
+        .job(json!({
+            "title": "summarize", "assigned_peer": "local", "from_peer": "boss", "depends_on": [id]
+        }))
+        .await;
+    assert_eq!(f.row(&downstream).await.state, "queued");
+    assert_eq!(
+        f.ack(
+            cid,
+            json!({"from_peer": "remote", "message": "tests passed"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    f.advance().await;
+    assert_eq!(f.row(id).await.state, "done");
+    assert_eq!(
+        acks_for(&f.inbox("boss").await, cid)[0]["message"],
+        "tests passed"
+    );
+    assert_eq!(f.row(&downstream).await.state, "running");
+}
+
+#[tokio::test]
+async fn cross_circle_job_reassignment_is_explicit_and_survives_restart() {
+    let f = team("one", &["boss", "local"]).await;
+    f.peer_in_session("remote", "two", "vm-session").await;
+    f.peer("other", "three").await;
+    let id = f
+        .job(json!({"title": "test", "assigned_peer": "local", "from_peer": "boss"}))
+        .await;
+    let mut update = json!({
+        "job_id": id, "from_peer": "boss", "state": "queued", "assigned_peer": "remote"
+    });
+    assert_eq!(
+        f.tool("amesh_job_update", update.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    update["cross_circle"] = json!(true);
+    let (status, job) = f.tool("amesh_job_update", update).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let remote_ask = job["ask_id"].as_str().unwrap();
+    assert_eq!(f.ask(remote_ask).await.to_peer_id, "remote");
+
+    let reopened = Fixture::open(f.0.state_path.clone());
+    let (status, job) = reopened.set_state(&id, json!({"state": "queued"})).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let retry = job["ask_id"].as_str().unwrap();
+    assert_ne!(retry, remote_ask);
+    assert_eq!(reopened.ask(retry).await.to_peer_id, "remote");
+    assert_eq!(
+        reopened
+            .set_state(&id, json!({"state": "queued", "assigned_peer": "other"}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(reopened.ask_id(&id).await, retry);
+
+    reopened
+        .0
+        .inner
+        .lock()
+        .await
+        .peers
+        .get_mut("remote")
+        .unwrap()
+        .circle = "three".into();
+    let (status, job) = reopened.set_state(&id, json!({"state": "queued"})).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    assert_eq!(job["state"], "queued");
+    assert!(job["ask_id"].is_null(), "{job}");
+    {
+        let mut hub = reopened.0.inner.lock().await;
+        let remote = hub.peers.get_mut("remote").unwrap();
+        remote.circle = "two".into();
+        remote.session_id = "replacement-session".into();
+    }
+    reopened.advance().await;
+    assert!(reopened.row(&id).await.ask_id.is_none());
+    let (status, job) = reopened
+        .set_state(
+            &id,
+            json!({
+                "state": "queued", "assigned_peer": "remote", "cross_circle": true
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    assert_eq!(job["state"], "running");
+}
+
+#[tokio::test]
+async fn cross_circle_job_nudge_explains_a_replaced_session() {
+    let f = team("one", &["boss"]).await;
+    f.peer_in_session("remote", "two", "original").await;
+    let id = f
+        .job(json!({
+            "title": "test", "from_peer": "boss", "assigned_peer": "remote", "cross_circle": true
+        }))
+        .await;
+    f.peer_in_session("remote", "two", "replacement").await;
+    f.set_state(&id, json!({"state": "queued"})).await;
+    f.0.inner.lock().await.jobs.get_mut(&id).unwrap().nudge_at = Some(0);
+    f.advance().await;
+    let inbox = f.inbox("boss").await;
+    assert!(
+        inbox
+            .iter()
+            .any(|entry| entry["message"].as_str().is_some_and(|line| {
+                line.contains("remote has a new session") && line.contains("cross_circle=true")
+            })),
+        "{inbox:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_circle_job_assignee_can_read_its_status() {
+    let f = team("one", &["boss"]).await;
+    f.peer("remote", "two").await;
+    f.peer("neighbor", "two").await;
+    let id = f
+        .job(json!({
+            "title": "test", "assigned_peer": "remote", "from_peer": "boss", "cross_circle": true
+        }))
+        .await;
+    let (status, body) = f
+        .tool(
+            "amesh_job_status",
+            json!({"job_id": id, "from_peer": "remote"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job_id"], id);
+    assert_eq!(
+        f.tool(
+            "amesh_job_status",
+            json!({"job_id": id, "from_peer": "neighbor"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.tool(
+            "amesh_job_cancel",
+            json!({"job_id": id, "from_peer": "remote"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn job_create_retry_after_response_loss_reuses_existing_job() {
     let state = temp_state("job-retry");
     let f = Fixture::open(state.to_path_buf());
@@ -680,6 +913,7 @@ async fn job_create_retry_accepts_explicit_defaults() {
     let mut spelled_out = body;
     spelled_out["watch"] = json!(true);
     spelled_out["backend"] = json!("");
+    spelled_out["cross_circle"] = json!(false);
     let (status, retry) = f.request("POST", "/jobs", spelled_out.clone()).await;
     assert_eq!(status, StatusCode::OK, "{retry}");
     assert_eq!(retry["job_id"], id);
@@ -2122,6 +2356,7 @@ fn job_schema_has_new_fields() {
     assert_eq!(schema("amesh_job_update")["prompt"]["type"], "string");
     assert_eq!(schema("amesh_ack")["failed"]["type"], "boolean");
     for name in [
+        "amesh_job_create",
         "amesh_job_status",
         "amesh_job_update",
         "amesh_job_cancel",

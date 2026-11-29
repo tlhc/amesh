@@ -604,8 +604,9 @@ pub(super) fn assess_dispatch(hub: &Hub, job: &Job) -> DispatchAssessment {
     } else if let Some(name) = job.assigned_peer.as_deref().filter(|name| !name.is_empty()) {
         if !job.dispatch {
             DispatchState::Held
-        } else if let Some(peer) = resolve(hub, name) {
-            if !job.circle.is_empty() && peer.circle != job.circle {
+        } else if let Some(peer) = job.assignee(hub) {
+            let circle = job.assignee_circle();
+            if !circle.is_empty() && peer.circle != circle {
                 DispatchState::OtherCircle {
                     peer_id: peer.peer_id.clone(),
                 }

@@ -1192,13 +1192,14 @@ export default function AmeshHooks(pi) {
       },
     );
     const extra = [
-      ["job_create", "Create a job. With assigned_peer, the hub dispatches it inside this call when every depends_on job is done and an assignee in the job's circle is registered, and returns the ask_id; ask_id stays null until every dependency is done, and while there is no assignee, so take the id from job status before amesh_wait or amesh_watch. A registered assignee is dispatched to even when it is offline. The peer's ack completes the job and the reply becomes result_summary. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.", {
+      ["job_create", "Create a job. With assigned_peer, the hub dispatches it inside this call when every depends_on job is done and the assignee is registered, and returns the ask_id; ask_id stays null until every dependency is done, and while there is no assignee, so take the id from job status before amesh_wait or amesh_watch. Use cross_circle=true for an assignee in another circle. A registered assignee is dispatched to even when it is offline. The peer's ack completes the job and the reply becomes result_summary. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.", {
         title: { type: "string" },
         prompt: { type: "string" },
         path: { type: "string" },
         backend: { type: "string", description: "optional runtime label; empty when not given, dispatch does not use it" },
         assigned_peer: { type: "string", description: "Peer id string; omit or use null for an unassigned job. Invalid types return INVALID_ARGUMENT and create no job." },
         depends_on: { type: "array", items: { type: "string" } },
+        cross_circle: { type: "boolean" },
         watch: { type: "boolean" },
         deadline_seconds: { type: "integer" },
         request_key: { type: "string", description: "Reuse the same key and parameters to retry creation from the same session" },
@@ -1210,7 +1211,7 @@ export default function AmeshHooks(pi) {
         state: { type: "string" },
       }, []],
       ["job_status", "Show a job", { job_id: { type: "string" }, cross_circle: { type: "boolean" } }, ["job_id"]],
-      ["job_update", "Update job state. Except for coordinator alone, state is required: queued, running, done, failed or cancelled; other values are rejected. Changing prompt or assigned_peer requires state=queued and re-dispatches the job. state=queued re-sends the job (set assigned_peer to reassign, prompt to rewrite it), retires the old ask_id and dispatches the new attempt inside this call when its dependencies are done and an assignee in the job's circle is registered; the answer carries the new ask_id, or null until every dependency is done, when there is no assignee, or when the assignee is gone from the job's circle. Moving a running job to another state closes its open ask. coordinator alone, without state, hands the job to that peer: later acks of its open ask, its reminders and its next dispatch go there; closed results stay where they were. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.", {
+      ["job_update", "Update job state. Except for coordinator alone, state is required: queued, running, done, failed or cancelled; other values are rejected. Changing prompt or assigned_peer requires state=queued and re-dispatches the job. state=queued re-sends the job (set assigned_peer to reassign, prompt to rewrite it), retires the old ask_id and dispatches the new attempt inside this call when its dependencies are done and the assignee is registered; the answer carries the new ask_id, or null until every dependency is done, when there is no assignee, or when the assignee is unavailable. Use cross_circle=true when changing the assignment to a peer in another circle. Moving a running job to another state closes its open ask. coordinator alone, without state, hands the job to that peer: later acks of its open ask, its reminders and its next dispatch go there; closed results stay where they were. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.", {
         job_id: { type: "string" },
         state: { type: "string" },
         result_summary: { type: "string" },

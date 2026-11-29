@@ -726,6 +726,7 @@ fn job_circle_survives_restart_and_old_schema() {
                 path: String::new(),
                 backend: "pi".into(),
                 assigned_peer: None,
+                remote_assignee: None,
                 state: "queued".into(),
                 result_summary: None,
                 circle: "one".into(),

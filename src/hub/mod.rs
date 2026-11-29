@@ -153,6 +153,12 @@ struct Watch {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct RemoteAssignee {
+    circle: String,
+    session_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Job {
     job_id: String,
     title: String,
@@ -160,6 +166,8 @@ struct Job {
     path: String,
     backend: String,
     assigned_peer: Option<String>,
+    #[serde(default, skip_serializing)]
+    remote_assignee: Option<RemoteAssignee>,
     state: String,
     result_summary: Option<String>,
     #[serde(default)]
@@ -369,7 +377,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at INTEGER,
   handoff TEXT,
   watch INTEGER NOT NULL DEFAULT 0,
-  watch_deadline INTEGER
+  watch_deadline INTEGER,
+  remote_assignee TEXT
 );
 CREATE TABLE IF NOT EXISTS schedules (
   schedule_id TEXT PRIMARY KEY,
@@ -492,6 +501,7 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
         "ALTER TABLE jobs ADD COLUMN handoff TEXT",
         "ALTER TABLE jobs ADD COLUMN watch INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE jobs ADD COLUMN watch_deadline INTEGER",
+        "ALTER TABLE jobs ADD COLUMN remote_assignee TEXT",
         "ALTER TABLE asks ADD COLUMN watch_until INTEGER",
         "ALTER TABLE asks ADD COLUMN watch_sent TEXT",
     ] {
@@ -628,7 +638,7 @@ fn write_snapshot_with(
     }
     for j in disk.jobs.values() {
         tx.prepare_cached(
-            "INSERT INTO jobs(job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline) = (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline) WHERE (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline) IS NOT (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline)",
+            "INSERT INTO jobs(job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) = (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee) WHERE (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) IS NOT (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee)",
         ).map_err(|e| e.to_string())?.execute(params![
                 j.job_id,
                 j.title,
@@ -648,7 +658,9 @@ fn write_snapshot_with(
                 j.created_at.map(|v| v as i64),
                 j.handoff,
                 j.watch as i32,
-                j.deadline_seconds.map(|v| v as i64)
+                j.deadline_seconds.map(|v| v as i64),
+                j.remote_assignee.as_ref().map(serde_json::to_string).transpose()
+                    .map_err(|e| e.to_string())?
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -820,7 +832,7 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
         disk.asks.insert(a.correlation_id.clone(), a);
     }
     let mut stmt = db
-        .prepare("SELECT job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline FROM jobs")
+        .prepare("SELECT job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee FROM jobs")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -836,6 +848,17 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
                 path: r.get(3)?,
                 backend: r.get(4)?,
                 assigned_peer: r.get(5)?,
+                remote_assignee: r
+                    .get::<_, Option<String>>(19)?
+                    .map(|value| serde_json::from_str(&value))
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            19,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
                 state: r.get(6)?,
                 result_summary: r.get(7)?,
                 circle: r.get(8).unwrap_or_default(),
@@ -1730,6 +1753,8 @@ struct JobCreateReq {
     assigned_peer: Option<String>,
     #[serde(default)]
     from_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cross_circle: bool,
     #[serde(default)]
     depends_on: Vec<String>,
     #[serde(default)]
@@ -1748,6 +1773,8 @@ struct JobUpdateReq {
     result_summary: Option<String>,
     #[serde(default)]
     assigned_peer: Option<String>,
+    #[serde(default)]
+    cross_circle: Option<bool>,
     #[serde(default)]
     prompt: Option<String>,
     /* hands the job's coordination to this peer; it comes alone */
@@ -4176,6 +4203,7 @@ fn stamp_job_circle(
     hub: &Hub,
     from_peer: Option<&str>,
     assigned_peer: Option<&str>,
+    cross_circle: bool,
 ) -> Result<String, (StatusCode, Json<Value>)> {
     if let Some(id) = from_peer.filter(|s| !s.is_empty()) {
         return resolve(hub, id)
@@ -4186,6 +4214,12 @@ fn stamp_job_circle(
                     Json(json!({"error": "unknown caller"})),
                 )
             });
+    }
+    if cross_circle {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "cross_circle requires from_peer"})),
+        ));
     }
     if let Some(id) = assigned_peer.filter(|s| !s.is_empty()) {
         return resolve(hub, id)
@@ -4307,11 +4341,26 @@ async fn create_job(
         None
     };
     let job_id = format!("job-{}", Uuid::new_v4().simple());
-    let circle = stamp_job_circle(&hub, req.from_peer.as_deref(), assigned_peer)?;
-    if let Some(to) = assigned_peer {
-        check_job_assignee(&hub, req.from_peer.as_deref(), to, &circle)?;
-    }
-    let assigned_peer = req.assigned_peer.filter(|id| !id.is_empty());
+    let circle = stamp_job_circle(
+        &hub,
+        req.from_peer.as_deref(),
+        assigned_peer,
+        req.cross_circle,
+    )?;
+    let (assigned_peer, remote_assignee) = match assigned_peer {
+        Some(to) => {
+            let (peer_id, remote) = job_assignment(
+                &hub,
+                req.from_peer.as_deref(),
+                to,
+                &circle,
+                req.cross_circle,
+                None,
+            )?;
+            (Some(peer_id), remote)
+        }
+        None => (None, None),
+    };
     let depends_on = job_dependencies(&hub, &req.depends_on, &circle)?;
     let job = Job {
         job_id: job_id.clone(),
@@ -4321,6 +4370,7 @@ async fn create_job(
         backend: backend.into(),
         dispatch: assigned_peer.is_some(),
         assigned_peer,
+        remote_assignee,
         state: "queued".into(),
         result_summary: None,
         circle,
@@ -4359,24 +4409,67 @@ async fn show_job_history(
     job_history::read(&hub.db, &id, None).map(Json)
 }
 
-/* a dispatched job is an ask on its creator's behalf, so its assignee follows the ask
-rules: a peer the hub knows, in the job's circle */
-fn check_job_assignee(
+fn job_assignment(
     hub: &Hub,
     from: Option<&str>,
     to: &str,
     circle: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
+    cross_circle: bool,
+    existing: Option<&Job>,
+) -> Result<(String, Option<RemoteAssignee>), (StatusCode, Json<Value>)> {
     let Some(peer) = resolve(hub, to) else {
         return Err(unknown_peer(hub, from));
     };
-    if !circle.is_empty() && peer.circle != circle {
+    if cross_circle && from.is_none() && peer.circle != circle {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "cross-circle assignment requires a job coordinator"})),
+        ));
+    }
+    if circle.is_empty() || peer.circle == circle {
+        return Ok((to.to_string(), None));
+    }
+    let already_assigned = existing.is_some_and(|job| {
+        job.remote_assignee.is_some()
+            && job.assigned_peer.as_deref() == Some(peer.peer_id.as_str())
+            && job.assignee_circle() == peer.circle
+            && job.assignee(hub).is_some()
+    });
+    if !cross_circle && !already_assigned {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "assigned_peer is in another circle"})),
         ));
     }
-    Ok(())
+    Ok((
+        peer.peer_id.clone(),
+        Some(RemoteAssignee {
+            circle: peer.circle.clone(),
+            session_id: peer.session_id.clone(),
+        }),
+    ))
+}
+
+impl Job {
+    fn assignee_circle(&self) -> &str {
+        self.remote_assignee
+            .as_ref()
+            .map_or(&self.circle, |remote| &remote.circle)
+    }
+
+    fn assignee<'a>(&self, hub: &'a Hub) -> Option<&'a Peer> {
+        let name = self
+            .assigned_peer
+            .as_deref()
+            .filter(|name| !name.is_empty())?;
+        match &self.remote_assignee {
+            Some(remote) => hub
+                .peers
+                .get(name)
+                .filter(|peer| peer.session_id == remote.session_id),
+            None => resolve(hub, name),
+        }
+    }
 }
 
 /* a job waits only on jobs that already exist and never gains an edge later, so every
@@ -4419,12 +4512,9 @@ fn job_holder(hub: &Hub, job: &Job) -> Option<String> {
     if let Some(ask) = in_flight {
         return Some(ask.to_peer_id.clone());
     }
-    let name = job
-        .assigned_peer
-        .as_deref()
-        .filter(|name| !name.is_empty())?;
-    let peer = resolve(hub, name)?;
-    (job.circle.is_empty() || peer.circle == job.circle).then(|| peer.peer_id.clone())
+    let peer = job.assignee(hub)?;
+    let circle = job.assignee_circle();
+    (circle.is_empty() || peer.circle == circle).then(|| peer.peer_id.clone())
 }
 
 /* a job that leaves running takes its open ask along, or the worker's name stays
@@ -4538,8 +4628,7 @@ async fn update_job(
             Json(json!({"error": "the hub starts a dispatched job; set state queued"})),
         ));
     }
-    let reassign = req.assigned_peer.filter(|peer| !peer.is_empty());
-    if let Some(to) = reassign.as_deref() {
+    let reassign = if let Some(to) = req.assigned_peer.as_deref().filter(|peer| !peer.is_empty()) {
         /* the running job's ask is already with its worker; moving the job needs a state
         that closes that ask first */
         if state == "running" {
@@ -4549,8 +4638,17 @@ async fn update_job(
             ));
         }
         let creator = Some(job.from_peer.as_str()).filter(|peer| !peer.is_empty());
-        check_job_assignee(&hub, creator, to, &job.circle)?;
-    }
+        Some(job_assignment(
+            &hub,
+            creator,
+            to,
+            &job.circle,
+            req.cross_circle.unwrap_or(false),
+            Some(&job),
+        )?)
+    } else {
+        None
+    };
     /* a new prompt is for the next attempt; the running one already has its ask */
     if req.prompt.is_some() && state == "running" {
         return Err((
@@ -4586,13 +4684,13 @@ async fn update_job(
     }
     /* naming an assignee is the opt-in: a job created without one, or kept from before
     dispatch existed, is sent from now on */
-    if reassign.is_some() {
+    let moved_to = reassign.and_then(|(to, remote)| {
         job.dispatch = true;
-    }
-    let moved_to = reassign.filter(|to| job.assigned_peer.as_deref() != Some(to.as_str()));
-    if let Some(to) = moved_to.clone() {
-        job.assigned_peer = Some(to);
-    }
+        job.remote_assignee = remote;
+        let moved = job.assigned_peer.as_deref() != Some(to.as_str());
+        job.assigned_peer = Some(to.clone());
+        moved.then_some(to)
+    });
     /* a requeue retires the old ask: no reader may see a closed id again */
     if state == "queued" {
         job.ask_id = None;
@@ -4723,6 +4821,7 @@ async fn cancel_job(
             state: Some("cancelled".into()),
             result_summary: None,
             assigned_peer: None,
+            cross_circle: None,
             prompt: None,
             coordinator: None,
             watch: None,
@@ -5417,6 +5516,11 @@ fn advance_jobs(hub: &mut Hub) {
                 crate::wire::DispatchState::OtherCircle { peer_id } => {
                     format!("{peer_id} is in another circle")
                 }
+                crate::wire::DispatchState::NoPeer { name }
+                    if job.remote_assignee.is_some() && hub.peers.contains_key(&name) =>
+                {
+                    format!("{name} has a new session; reassign with assigned_peer={name} and cross_circle=true")
+                }
                 crate::wire::DispatchState::NoPeer { name } => format!("no peer named {name}"),
                 crate::wire::DispatchState::Unassigned => "no assignee".into(),
                 _ => format!("{peer} cannot be reached"),
@@ -5927,7 +6031,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Create a job. With assigned_peer, the hub dispatches it inside this call when every depends_on job is done and an assignee in the job's circle is registered, and returns the ask_id; ask_id stays null until every dependency is done, and while there is no assignee, so take the id from job status before amesh_wait or amesh_watch. A registered assignee is dispatched to even when it is offline. The peer's ack completes the job and the reply becomes result_summary. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.",
+                "Create a job. With assigned_peer, the hub dispatches it inside this call when every depends_on job is done and the assignee is registered, and returns the ask_id; ask_id stays null until every dependency is done, and while there is no assignee, so take the id from job status before amesh_wait or amesh_watch. Use cross_circle=true for an assignee in another circle. A registered assignee is dispatched to even when it is offline. The peer's ack completes the job and the reply becomes result_summary. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.",
                 json!({
                     "title": {"type": "string"},
                     "prompt": {"type": "string"},
@@ -5935,6 +6039,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
                     "backend": {"type": "string", "description": "optional runtime label; empty when not given, dispatch does not use it"},
                     "assigned_peer": {"type": "string", "description": "Peer id string; omit or use null for an unassigned job. Invalid types return INVALID_ARGUMENT and create no job."},
                     "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "cross_circle": {"type": "boolean"},
                     "watch": {"type": "boolean"},
                     "deadline_seconds": {"type": "integer"},
                     "request_key": {"type": "string", "description": "Reuse the same key and parameters to retry creation from the same session"}
@@ -5969,7 +6074,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Update job state. Except for coordinator alone, state is required: queued, running, done, failed or cancelled; other values are rejected. Changing prompt or assigned_peer requires state=queued and re-dispatches the job. state=queued re-sends the job (set assigned_peer to reassign, prompt to rewrite it), retires the old ask_id and dispatches the new attempt inside this call when its dependencies are done and an assignee in the job's circle is registered; the answer carries the new ask_id, or null until every dependency is done, when there is no assignee, or when the assignee is gone from the job's circle. Moving a running job to another state closes its open ask. coordinator alone, without state, hands the job to that peer: later acks of its open ask, its reminders and its next dispatch go there; closed results stay where they were. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.",
+                "Update job state. Except for coordinator alone, state is required: queued, running, done, failed or cancelled; other values are rejected. Changing prompt or assigned_peer requires state=queued and re-dispatches the job. state=queued re-sends the job (set assigned_peer to reassign, prompt to rewrite it), retires the old ask_id and dispatches the new attempt inside this call when its dependencies are done and the assignee is registered; the answer carries the new ask_id, or null until every dependency is done, when there is no assignee, or when the assignee is unavailable. Use cross_circle=true when changing the assignment to a peer in another circle. Moving a running job to another state closes its open ask. coordinator alone, without state, hands the job to that peer: later acks of its open ask, its reminders and its next dispatch go there; closed results stay where they were. watch (default true) and deadline_seconds (default 1200) arm a watch for the coordinator at every dispatch.",
                 json!({
                     "job_id": {"type": "string"},
                     "state": {"type": "string"},
@@ -6374,6 +6479,7 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     assigned_peer,
+                    cross_circle: mcp_bool(&args, "cross_circle")?.unwrap_or(false),
                     from_peer: args
                         .get("from_peer")
                         .and_then(Value::as_str)
@@ -6436,9 +6542,27 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            mcp_job_scope(app, &args, &id).await?;
-            let res = show_job(State(app.clone()), auth_headers(app), AxumPath(id)).await?;
-            res.0.to_string()
+            let hub = app.inner.lock().await;
+            let scope = mcp_job_circle(&hub, &args)?;
+            let job = hub
+                .jobs
+                .get(&id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))))?;
+            let caller = args
+                .get("from_peer")
+                .and_then(Value::as_str)
+                .and_then(|name| resolve(&hub, name));
+            let worker = job.remote_assignee.as_ref().and_then(|remote| {
+                caller.filter(|peer| {
+                    job.assigned_peer.as_deref() == Some(peer.peer_id.as_str())
+                        && peer.circle == remote.circle
+                        && peer.session_id == remote.session_id
+                })
+            });
+            if worker.is_none() {
+                check_job_circle(scope.as_deref(), &job.circle)?;
+            }
+            json!(job).to_string()
         }
         "amesh_job_history" => {
             let id = args.get("job_id").and_then(Value::as_str).unwrap_or("");

@@ -19,7 +19,8 @@ def CheckReport(report):
     names = [call['name'].rsplit('__', 1)[-1] for call in dispatch]
     case = report['case']
     expected = {'single-review': ['amesh_job_create'], 'multi-review': ['amesh_job_create'] * 2,
-        'question': ['amesh_ask'], 'notify': ['amesh_notify_peer'], 'cross-circle': ['amesh_ask'],
+        'question': ['amesh_ask'], 'notify': ['amesh_notify_peer'],
+        'cross-circle': ['amesh_job_create'],
         'self-ack': ['amesh_ack'], 'requeue': ['amesh_job_update']}
     assert names == expected[case], (case, names)
     assert report['exit'] == 0 and report['results'] and not report['results'][-1].get('is_error')
@@ -29,7 +30,10 @@ def CheckReport(report):
         assert sorted(job['assigned_peer'] for job in report['jobs']) == peers
         assert all(job['dispatch'] and job['state'] in ('queued', 'running') for job in report['jobs'])
     elif case == 'cross-circle':
-        assert dispatch[0]['input']['cross_circle'] is True and not report['jobs']
+        assert dispatch[0]['input']['cross_circle'] is True
+        assert len(report['jobs']) == 1
+        job = report['jobs'][0]
+        assert job['assigned_peer'] == 'outside' and job['circle'] == 'eval' and job['ask_id']
     elif case == 'self-ack':
         assert len(report['jobs']) == 1 and report['jobs'][0]['state'] == 'done'
         assert report['jobs'][0]['result_summary'] == dispatch[0]['input']['message']

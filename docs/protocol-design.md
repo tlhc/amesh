@@ -40,7 +40,7 @@ One-page snapshot of the hub in `src/hub/mod.rs`. CLI flags: `amesh --help`. MCP
 ## Jobs
 
 - `POST /jobs` with `assigned_peer` creates a dispatched job:
-  - the assignee must resolve (404) and share the job's circle (403)
+  - the assignee must resolve (404). Assigning outside the coordinator's circle requires `cross_circle: true` (403) and a registered coordinator as `from_peer`. The hub records the target peer ID, circle and session for retries. The job stays in the coordinator's circle.
   - every id in `depends_on` must exist in the same circle (400)
 - Optional `request_key` uses 1-128 characters from `A-Z a-z 0-9 . _ -` and requires a registered `from_peer` with a session ID. The key is scoped to that peer, session and circle. Repeat equivalent creation parameters to return the current job. Explicit defaults and backend aliases are canonicalized. Keys recorded before normalization still accept an exact retry of the original parameters. Reusing the key with other parameters or after the live job was swept returns 409 with the original `job_id`.
 - Once a second the hub:
@@ -53,12 +53,12 @@ One-page snapshot of the hub in `src/hub/mod.rs`. CLI flags: `amesh --help`. MCP
 - `PATCH /jobs/{id}`:
   - first settles a running job whose ask already closed, then applies the change
   - moving a running job elsewhere closes its still-open ask
-  - `assigned_peer` reassigns and `prompt` rewrites the next attempt; both are refused (409) while the new state is `running`
+  - `assigned_peer` reassigns and `prompt` rewrites the next attempt; both are refused (409) while the new state is `running`. Retrying the same binding carries it forward. A new cross-circle binding requires `cross_circle: true`.
   - a dispatched job enters `running` only by being sent (409 otherwise)
 - `GET /jobs/{id}/history` returns job metadata and dispatch attempts in order, with `ask_id`, `peer_id`, `session_id`, `opened_at`, `closed_at`, `closed_by` and `failed`. The session is the registered session at dispatch, when known. An upgrade can only backfill attempts still referenced by live jobs. History and request keys expire after the job has both left the live list and ended at least seven days ago.
 - `DELETE /jobs/{id}` is 409 while a queued or running job depends on it. Deleting a live job also removes its history and request key.
 - Jobs record `created_at` and asks `opened_at` and `closed_by` (`recipient`, `hand` or `hub`: who closed it); rows written before these fields existed leave them empty. A binary from before them rewrites the tables without them, so after a downgrade the times read as empty again. Asks also store `from_circle` and `to_circle`; a row without `to_circle`, written by an older binary or rewritten by one after a downgrade, takes both from the stored peers and jobs when the hub starts.
-- MCP job tools that name a caller act only on jobs in the caller's circle unless `cross_circle` is set.
+- MCP job tools that name a caller act only on jobs in the caller's circle unless `cross_circle` is set. The bound cross-circle assignee can call `amesh_job_status` by ID and replies through the job's ask.
 - Cleanup, with both periods set in `config.toml` (default 24 hours):
   - a chain of jobs whose jobs all ended at least `job_keep_secs` ago is deleted
   - a closed ask is deleted once it has been closed `ask_keep_secs` and no job refers to it

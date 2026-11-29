@@ -13,15 +13,15 @@ fn check_peer_handoff(backend: &str) {
     .as_str()
     .unwrap();
     let missing: Vec<_> = [
-        "Fan out same-circle work as one job per peer",
-        "Same-circle by default; set cross_circle=true for questions and notifications to another circle",
+        "Fan out work as one job per peer",
+        "Same-circle by default; use cross_circle=true for a job, ask or notification to another circle",
         "including job asks from jobs you created",
         "Requeuing a running job emits a synthetic failed ack for the old ask",
         "Track the replacement ask_id or the job's current state for the new attempt's result",
-        "amesh_job_create(assigned_peer=...) for same-circle work with its own acceptance criteria",
+        "amesh_job_create(assigned_peer=...) for work with its own acceptance criteria",
         "even for one worker with no dependencies",
         "amesh_ask() for questions, clarifications, decisions or status",
-        "Cross-circle work uses amesh_ask(cross_circle=true)",
+        "For a cross-circle job, name the target checkout and revision",
         "depends_on only for real prerequisites",
         "scope or acceptance changes and reassignment use amesh_job_update(state=queued",
         "closes the old ask and dispatches a new one",

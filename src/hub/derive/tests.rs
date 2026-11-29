@@ -83,6 +83,7 @@ fn job() -> Job {
         path: String::new(),
         backend: String::new(),
         assigned_peer: Some("alias".into()),
+        remote_assignee: None,
         state: "running".into(),
         result_summary: None,
         circle: "one".into(),
