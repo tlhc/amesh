@@ -1,6 +1,7 @@
 import hashlib
 from http.client import IncompleteRead
 import importlib.util
+import json
 import os
 import pathlib
 import subprocess
@@ -86,10 +87,62 @@ class ReleaseTests(unittest.TestCase):
 
     def test_interrupted_notes_use_the_original_commit_subjects(self):
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test"}), \
-             patch.object(release, "subjects", return_value="fix: restore setup"), \
+             patch.object(release, "run", return_value=f"{'b' * 40}\tfix: restore setup"), \
              patch.object(release.urllib.request, "urlopen", side_effect=IncompleteRead(b"")):
             body = release.notes("a" * 40, "b" * 40)
         self.assertIn("- fix: restore setup", release.retry_part(body)[2])
+
+    def test_first_release_summarizes_history_in_separate_languages(self):
+        sha = "b" * 40
+        model = json.dumps({"changes": [
+            {"en": "Add binary installation.", "zh": "新增二进制安装。", "commits": [sha]},
+            {"en": "Improve setup.", "zh": "改进初始化。", "commits": []},
+        ]})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value=f"{sha}\tfeat: add installer") as git, \
+             patch.object(release, "deepseek", return_value=model) as summarize:
+            body = release.release_body([], "v0.1.1", sha)
+        git.assert_called_once_with("git", "log", "--no-merges", "--format=%H%x09%s", sha)
+        summarize.assert_called_once()
+        self.assertIn(f"{sha}\tfeat: add installer", summarize.call_args.args[0])
+        english, chinese = body.split("\n\n## 简体中文\n\n", 1)
+        link = f"[`{sha[:7]}`](https://github.com/tlhc/amesh/commit/{sha})"
+        self.assertIn(f"- Add binary installation. ({link})\n- Improve setup.", english)
+        self.assertIn(f"- 新增二进制安装。 ({link})\n- 改进初始化。", chinese)
+        self.assertNotIn("First binary release", body)
+
+    def test_first_release_falls_back_and_can_retry_from_the_root(self):
+        sha = "b" * 40
+        log = f"{sha}\tfeat: add installer\n{'a' * 40}\tfix: restore setup"
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value=log), \
+             patch.object(release, "deepseek", return_value="") as summarize:
+            body = release.release_body([], "v0.1.1", sha)
+        summarize.assert_called_once()
+        base, end, fallback, _ = release.retry_part(body)
+        self.assertIsNone(base)
+        self.assertEqual(end, sha)
+        self.assertEqual(fallback, "## Changes\n\n- feat: add installer\n- fix: restore setup")
+
+    def test_model_cannot_reference_a_commit_outside_the_release(self):
+        sha = "b" * 40
+        model = json.dumps({"changes": [{"en": "Fix setup.", "zh": "修复初始化。", "commits": ["c" * 40]}]})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+             patch.object(release, "deepseek", return_value=model):
+            body = release.notes("a" * 40, sha)
+        self.assertIn("- fix: setup", release.retry_part(body)[2])
+
+    def test_refresh_changes_only_the_existing_published_release_body(self):
+        sha = "b" * 40
+        first = {"id": 7, "tag_name": "v0.1.1", "draft": False, "prerelease": False, "body": "Old notes"}
+        with patch.object(release, "releases", return_value=[first]), \
+             patch.object(release, "tag_target", return_value=sha), \
+             patch.object(release, "release_body", return_value="New notes") as body, \
+             patch.object(release, "api", return_value=first) as api:
+            release.backfill("v0.1.1")
+        body.assert_called_once_with([first], "v0.1.1", sha)
+        api.assert_called_with("releases/7", "PATCH", body="New notes")
 
     def test_release_links_to_the_same_commit_range_as_its_notes(self):
         base, sha = "a" * 40, "b" * 40
