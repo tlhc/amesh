@@ -168,7 +168,7 @@ def release_body(entries, tag, sha, *, require_summary=False):
     )
     command = (
         "```sh\n"
-        f"curl -fsSL https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/install.sh | sh\n"
+        f"curl -fsSL https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/install.sh | sh\n"
         "```"
     )
     base = None

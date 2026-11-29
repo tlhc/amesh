@@ -109,7 +109,7 @@ class ReleaseTests(unittest.TestCase):
         link = f"[`{sha[:7]}`](https://github.com/tlhc/amesh/commit/{sha})"
         self.assertIn(f"- Add binary installation. ({link})\n- Improve setup.", english)
         self.assertIn(f"- 新增二进制安装。 ({link})\n- 改进初始化。", chinese)
-        command = "curl -fsSL https://github.com/tlhc/amesh/releases/download/v0.1.1/install.sh | sh"
+        command = "curl -fsSL https://github.com/tlhc/amesh/releases/latest/download/install.sh | sh"
         for section, label, last_item, details, other_label in (
             (english, "**Install**", "- Improve setup.", "Existing Cargo installs", "**安装**"),
             (chinese, "**安装**", "- 改进初始化。", "已有 Cargo 安装", "**Install**"),
