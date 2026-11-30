@@ -4,7 +4,7 @@ mod hub;
 mod tui;
 mod wire;
 
-const VERSION: &str = env!("AMESH_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() {

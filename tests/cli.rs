@@ -21,14 +21,9 @@ fn cli_reports_the_build_version_without_a_hub() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
-    let version = if option_env!("AMESH_RELEASE_BUILD") == Some("1") {
-        env!("CARGO_PKG_VERSION")
-    } else {
-        concat!(env!("CARGO_PKG_VERSION"), "-dev")
-    };
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        format!("amesh {version}")
+        concat!("amesh ", env!("CARGO_PKG_VERSION"))
     );
 }
 

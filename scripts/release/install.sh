@@ -313,7 +313,7 @@ if "$cargo_at_destination" && [ "$action" != in-place ]; then
 fi
 if [ "$action" = in-place ]; then
     "$forwarded" && die 'Cargo migration already started. Complete it with --migrate.'
-    AMESH_RELEASE_BUILD=1 cargo install --locked --force --git "$repo.git" \
+    cargo install --locked --force --git "$repo.git" \
         --tag "$tag" --root "$root" amesh
     [ "$(version_of "$old")" = "$target_version" ] || die 'Cargo build reported the wrong version'
     if [ -n "$known_hub" ]; then verify_hub "$old"; fi
