@@ -1,0 +1,14 @@
+{
+  "connected": {"type": "connected"},
+  "bound": {"type": "bound"},
+  "ask": {
+    "type": "ask",
+    "id": "evt_contract",
+    "correlation_id": "ask-contract",
+    "from_peer": "boss",
+    "to_peer": "previous-peer-name",
+    "text": "shared websocket ask"
+  },
+  "replaced": {"type": "replaced"},
+  "displaced": {"type": "displaced"}
+}

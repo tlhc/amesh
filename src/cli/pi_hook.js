@@ -567,6 +567,7 @@ export default function AmeshHooks(pi) {
   function UseSession(ctx) {
     const session = ctx.sessionManager.getSessionId();
     if (localSession !== session) {
+      CancelIdle();
       localSession = session;
       inflight = false;
       inflightText = null;

@@ -210,18 +210,18 @@ fn codex_bind_step_lets_a_pin_speak_unregistered_only_without_a_thread() {
 
 #[test]
 fn mesh_primer_names_tools_and_peer_message() {
-    let text = mesh_primer("amesh-pi", "pi", "project-abc123def456");
+    let text = mesh_primer("amesh-pi", Backend::Pi, "project-abc123def456");
     assert!(text.contains("you are amesh-pi in circle project-abc123def456"));
     assert!(text.contains("amesh_ask()"));
     assert!(text.contains("<peer-message>"));
     assert!(!text.contains("telegram"));
-    assert!(mesh_primer("x", "claude-code", "feat-a").contains("SendMessage"));
-    assert!(mesh_primer("x", "claude-code", "feat-a").contains("amesh_watch"));
+    assert!(mesh_primer("x", Backend::ClaudeCode, "feat-a").contains("SendMessage"));
+    assert!(mesh_primer("x", Backend::ClaudeCode, "feat-a").contains("amesh_watch"));
 }
 
 #[test]
 fn mesh_primer_documents_the_folded_watch() {
-    let text = mesh_primer("amesh-pi", "pi", "project-abc123def456");
+    let text = mesh_primer("amesh-pi", Backend::Pi, "project-abc123def456");
     assert!(text.contains(
         "amesh_ask arms a watch by default (deadline 300 s; set deadline_seconds to the time you expect)"
     ));
@@ -229,7 +229,7 @@ fn mesh_primer_documents_the_folded_watch() {
     assert!(text
         .contains("amesh_watch re-arms a watch or registers one late, for example after a resume; without deadline_seconds it uses its own default of 1200 s"));
     assert!(!text.contains("call amesh_watch(correlation_id) once"));
-    let claude = mesh_primer("x", "claude-code", "feat-a");
+    let claude = mesh_primer("x", Backend::ClaudeCode, "feat-a");
     assert!(
         claude.contains("Waiting for acks: end the turn; the pushed messages start your next turn")
     );
@@ -1228,7 +1228,7 @@ fn app_retry_wakes_the_beat_only_for_a_retry_still_ahead() {
 
 #[test]
 fn a_spawned_drainer_is_told_which_process_spawned_it() {
-    let command = drainer_command(Path::new("amesh"), "worker", "codex");
+    let command = drainer_command(Path::new("amesh"), "worker", Backend::Codex);
     let named = command
         .get_envs()
         .find(|(key, _)| *key == DRAINER_PARENT)

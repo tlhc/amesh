@@ -1011,7 +1011,11 @@ async fn codex_pending_report_is_scoped_to_inbox_socket_and_session() {
 fn replay_after_first_beat(
     beat_secs: &str,
     driver: AppDriver,
-    run: impl FnOnce(tokio::sync::mpsc::UnboundedSender<Value>, mpsc::Receiver<String>),
+    run: impl FnOnce(
+        tokio::sync::mpsc::UnboundedSender<Value>,
+        mpsc::Receiver<String>,
+        mpsc::Receiver<Value>,
+    ),
 ) {
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
@@ -1022,11 +1026,18 @@ fn replay_after_first_beat(
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
     let home = sandbox.root.join("replay");
-    let submissions =
-        app_server_capture_driver(&home, &["th1"], Arc::default(), None, None, Some(driver));
+    let submissions = app_server_capture_driver(
+        &home,
+        &["th1", "th2"],
+        Arc::default(),
+        None,
+        None,
+        Some(driver),
+    );
     let (frames, queued) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let queued = Arc::new(Mutex::new(Some(queued)));
     let (ping, first_beat) = mpsc::channel();
+    let (received, receipts) = mpsc::channel();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
         let app = Router::new()
@@ -1035,10 +1046,15 @@ fn replay_after_first_beat(
                 post(move || async move { axum::Json(json!({"peer_id":worker})) }),
             )
             .route(
+                "/asks/ask-contract/wait",
+                post(|| async { axum::Json(json!({"open":true})) }),
+            )
+            .route(
                 "/ws",
                 get(move |ws: WebSocketUpgrade| {
                     let queued = queued.lock().unwrap().take().unwrap();
                     let ping = ping.clone();
+                    let received = received.clone();
                     async move {
                         ws.on_upgrade(move |mut socket| async move {
                             let mut queued = queued;
@@ -1047,7 +1063,9 @@ fn replay_after_first_beat(
                             };
                             let connect: Value = serde_json::from_str(&connect).unwrap();
                             assert_eq!(connect["mark_replay"], true);
-                            let greeting = json!({"type":"connected","session_id":"th1"});
+                            assert_eq!(connect["recv"], true);
+                            let mut greeting = ws_frames()["connected"].clone();
+                            greeting["session_id"] = json!("th1");
                             socket
                                 .send(Message::Text(greeting.to_string().into()))
                                 .await
@@ -1067,11 +1085,16 @@ fn replay_after_first_beat(
                                             break;
                                         }
                                     }
-                                    incoming = socket.recv() => {
-                                        if !matches!(incoming, Some(Ok(_))) {
-                                            break;
+                                    incoming = socket.recv() => match incoming {
+                                        Some(Ok(Message::Text(raw))) => {
+                                            let frame: Value = serde_json::from_str(&raw).unwrap();
+                                            if frame["type"] == "recv" {
+                                                let _ = received.send(frame);
+                                            }
                                         }
-                                    }
+                                        Some(Ok(_)) => {}
+                                        _ => break,
+                                    },
                                 }
                             }
                         })
@@ -1091,8 +1114,64 @@ fn replay_after_first_beat(
             .unwrap(),
     ));
     first_beat.recv_timeout(Duration::from_secs(5)).unwrap();
-    run(frames, submissions);
+    run(frames, submissions, receipts);
     server.abort();
+}
+
+fn ws_frames() -> Value {
+    serde_json::from_str(include_str!("../ws_frames.json")).unwrap()
+}
+
+#[test]
+fn codex_websocket_frame_sequence() {
+    replay_after_first_beat("1", Arc::new(|_| None), |frames, submissions, receipts| {
+        let fixture = ws_frames();
+        let handover = |kind: &str, session: &str| {
+            let mut frame = fixture[kind].clone();
+            frame["session_id"] = json!(session);
+            frames.send(frame).unwrap();
+        };
+        let submitted = |session: &str, id: &str| {
+            let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+            let request: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(request["params"]["threadId"], session);
+            assert_eq!(client_id(&request), format!("amesh:{id}"));
+        };
+        let received = |session: &str, id: &str| {
+            let receipt = receipts.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                receipt,
+                json!({"type":"recv", "session_id":session, "id":id})
+            );
+        };
+        let mut ask = fixture["ask"].clone();
+        let id = ask["id"].as_str().unwrap().to_owned();
+        ask["replay"] = json!(false);
+        handover("bound", "th2");
+        frames.send(ask.clone()).unwrap();
+        submitted("th2", &id);
+        received("th2", &id);
+        ask["replay"] = json!(true);
+        frames.send(ask.clone()).unwrap();
+        received("th2", &id);
+
+        handover("replaced", "th1");
+        ask["id"] = json!("evt_next_owner");
+        ask["replay"] = json!(false);
+        frames.send(ask).unwrap();
+        submitted("th1", "evt_next_owner");
+        received("th1", "evt_next_owner");
+
+        frames.send(fixture["displaced"].clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !frames.is_closed() {
+            assert!(
+                Instant::now() < deadline,
+                "displaced drainer must disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
 }
 
 fn replay_frame(id: &str, replay: bool) -> Value {
@@ -1108,7 +1187,7 @@ fn cold_replay_starts_lookup_after_the_first_beat() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions| {
+    replay_after_first_beat("60", driver, |frames, submissions, _| {
         frames.send(replay_frame("older", true)).unwrap();
         lookup
             .recv_timeout(Duration::from_secs(5))
@@ -1135,7 +1214,7 @@ fn cold_replay_keeps_new_messages_behind_an_incomplete_lookup() {
         }
         None
     });
-    replay_after_first_beat("1", driver, |frames, submissions| {
+    replay_after_first_beat("1", driver, |frames, submissions, _| {
         frames.send(replay_frame("older", true)).unwrap();
         frames.send(replay_frame("newer", false)).unwrap();
         assert!(
@@ -1252,7 +1331,7 @@ fn cold_replay_ignores_a_repeat_of_a_parked_record() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions| {
+    replay_after_first_beat("60", driver, |frames, submissions, _| {
         frames.send(replay_frame("older", true)).unwrap();
         lookups.recv_timeout(Duration::from_secs(5)).unwrap();
         frames.send(replay_frame("older", true)).unwrap();

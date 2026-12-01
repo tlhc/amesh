@@ -176,7 +176,12 @@ fn opencode_setup_cleans_up_its_failed_write() {
         "--home",
         sandbox.root.to_str().unwrap(),
     ];
-    assert!(sandbox.run(&args, None).status.success());
+    let installed = sandbox.run(&args, None);
+    assert!(
+        installed.status.success(),
+        "initial install: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
     let directory = sandbox.root.join(".config/opencode/plugins/amesh");
     let server = directory.join("server.js");
     let chflags = |flags: &str| {
@@ -199,7 +204,12 @@ fn opencode_setup_cleans_up_its_failed_write() {
         2,
         "failed write left a temporary file"
     );
-    assert!(sandbox.run(&args, None).status.success());
+    let retried = sandbox.run(&args, None);
+    assert!(
+        retried.status.success(),
+        "retry after clearing uchg: {}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
     assert_ne!(fs::read_to_string(server).unwrap(), previous);
 }
 

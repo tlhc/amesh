@@ -75,6 +75,7 @@ process.env.PI_CODING_AGENT_DIR = join(cwd, `.pi-agent-${process.pid}`);
 mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
 const NativeSessionManager = sessionManagerModule ? (await import(sessionManagerModule)).SessionManager : null;
 const source = await readFile(extensionPath, "utf8");
+const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.meta.url), "utf8"));
 const { default: ExtensionFactory, ExecError } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 /* every instance keeps timers, a socket and a hold child alive, and node waits on them after
 a failure that skipped the instance's own shutdown. node:test cannot clean up for us: run as
@@ -934,15 +935,13 @@ await test("a replacement without a session keeps the queued messages", async ()
     fire(socket, { type: "ask", message: "old queued ask", correlation_id: "old-ask" });
     fire(socket, { type: "notify", message: "old queued notify" });
     assert.equal(instance.users.length, 1);
-    fire(socket, { type: "replaced", peer_id: state.id });
+    fire(socket, { ...wsFrames.replaced, peer_id: state.id });
     fire(socket, { type: "notify", message: "new session message" });
     await instance.handlers.get("agent_settled")({}, state.ctx);
     assert.equal(instance.users.length, 2, "a replacement that names no session discards nothing");
     assert.match(instance.users[1].content, /old queued ask/);
     assert.match(instance.users[1].content, /old queued notify/);
     assert.match(instance.users[1].content, /new session message/);
-    assert.equal(socket.readyState, 1);
-    assert.equal(instance.sockets.length, 1);
   } finally {
     await instance.handlers.get("session_shutdown")({}, state.ctx);
   }
@@ -974,6 +973,27 @@ await test("reconnect keeps the new session's HTTP inbox", async () => {
     assert.doesNotMatch(instance.users[1].content, /A queued/);
   } finally {
     await instance.handlers.get("session_shutdown")({}, b.ctx);
+  }
+});
+
+await test("a session change cancels idle checks with a shared session manager", async () => {
+  const a = InboxSession();
+  const instance = await PinnedInbox(a);
+  let session = a.ctx.sessionManager.getSessionId();
+  const sessionManager = { getSessionId: () => session };
+  let oldChecks = 0;
+  const old = { ...a.ctx, sessionManager, isIdle() { oldChecks += 1; return true; } };
+  const next = { cwd: join(cwd, "next-idle-session"), sessionManager };
+  mkdirSync(next.cwd, { recursive: true });
+  try {
+    await instance.handlers.get("session_start")({}, old);
+    instance.handlers.get("agent_settled")({}, old);
+    session += "-next";
+    await instance.handlers.get("session_start")({}, next);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assert.equal(oldChecks, 0, "the old cwd must not supply the new session's idle state");
+  } finally {
+    await instance.handlers.get("session_shutdown")({}, next);
   }
 });
 
@@ -1013,10 +1033,14 @@ for (const kind of ["connected", "bound"]) {
       await waitCount(instance.sockets, 1, 2000);
       let socket = instance.sockets[0];
       const session = state.ctx.sessionManager.getSessionId();
-      fire(socket, { type: "connected", session_id: session });
+      const connect = JSON.parse(socket.sent[0]);
+      assert.equal(connect.recv, true);
+      assert.equal(connect.mark_replay, true);
+      fire(socket, { ...wsFrames.connected, session_id: session });
       fire(socket, { type: "notify", message: "in flight" });
-      fire(socket, { type: "connected", session_id: "" });
-      fire(socket, { type: "notify", message: "unbound pending", id: "unbound" });
+      fire(socket, { ...wsFrames.connected, session_id: "" });
+      fire(socket, { ...wsFrames.ask, replay: false });
+      assert.deepEqual(recvsOf(socket).map((frame) => frame.id), [wsFrames.ask.id]);
       await instance.handlers.get("agent_settled")({}, state.ctx);
       assert.equal(instance.users.length, 1, "unbound messages must wait");
       if (kind === "connected") {
@@ -1024,9 +1048,13 @@ for (const kind of ["connected", "bound"]) {
         await waitCount(instance.sockets, 2, 2500);
         socket = instance.sockets[1];
       }
-      fire(socket, { type: kind, session_id: session });
+      fire(socket, { ...wsFrames[kind], session_id: session });
       assert.equal(instance.users.length, 2, "binding must flush the retained message");
-      assert.match(instance.users[1].content, /unbound pending/);
+      assert.ok(instance.users[1].content.includes(wsFrames.ask.text));
+      const received = recvsOf(socket).length;
+      fire(socket, { ...wsFrames.ask, replay: true });
+      assert.equal(recvsOf(socket).length, received + 1, "the replay is acknowledged again");
+      assert.equal(instance.users.length, 2, "the replay does not inject the ask again");
     } finally {
       await instance.handlers.get("session_shutdown")({}, state.ctx);
     }

@@ -12,6 +12,7 @@ if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
 }
 const [pluginPath, executable, cwd] = process.argv.slice(2);
 const source = await readFile(pluginPath, "utf8");
+const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.meta.url), "utf8"));
 const commands = [];
 const originalExecFile = childProcess.execFile;
 let onRegistration, onClose, onLookup;
@@ -745,31 +746,19 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         assert.equal(connect.mark_replay, undefined);
         socket.dispatchEvent(
           new MessageEvent("message", {
-            data: JSON.stringify({ type: "bound", session_id: "opencode:ses_a" }),
+            data: JSON.stringify({ ...wsFrames.bound, session_id: "opencode:ses_a" }),
           }),
         );
         socket.dispatchEvent(
-          new MessageEvent("message", {
-            data: JSON.stringify({
-              type: "notify",
-              id: "evt_oldtarget",
-              to_peer: "previous-peer-name",
-              message: "transferred backlog",
-            }),
-          }),
+          new MessageEvent("message", { data: JSON.stringify(wsFrames.ask) }),
         );
         await Until(
-          () =>
-            admitted.some(
-              (item) => item.metadata.ameshEventID === "evt_oldtarget",
-            ),
-          "backlog with old name admitted",
+          () => socket.frames.some((frame) => frame.type === "recv" && frame.id === wsFrames.ask.id),
+          "backlog receipt",
         );
-        assert(
-          socket.frames.some(
-            (frame) => frame.type === "recv" && frame.id === "evt_oldtarget",
-          ),
-        );
+        assert.ok(admitted.some((item) =>
+          item.metadata.ameshEventID === wsFrames.ask.id && item.text.includes(wsFrames.ask.text),
+        ));
       },
     );
     await t.test(
@@ -912,9 +901,9 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
                 message: "x".repeat(16 * 1024 * 1024),
               }
             : kind === "replaced" || kind === "displaced"
-              ? { type: kind }
+              ? wsFrames[kind]
               : {
-                  type: "connected",
+                  ...wsFrames.connected,
                   peer_id: peer,
                   session_id: "opencode:wrong",
                 };
