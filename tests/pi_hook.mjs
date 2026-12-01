@@ -420,10 +420,13 @@ const catalog = JSON.parse(execFileSync(executable, ["mcp", "--peer-id", peerId]
   input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) + "\n",
   encoding: "utf8",
 })).result.tools;
-/* the extension fills from_peer itself, takes peer_name in place of to_peer, and its
-whoami answers for its own peer */
-const piOmits = { amesh_whoami: ["peer_id"] };
-await test("every pi tool copies the hub catalogue", () => {
+/* Pi supplies its caller. Its direct ask/notify tools address peers by name. */
+const piOmits = {
+  amesh_whoami: ["peer_id"],
+  amesh_ask: ["to_peer"],
+  amesh_notify_peer: ["to_peer"],
+};
+await test("every pi tool exposes the hub catalogue with Pi's caller and address rules", () => {
   const hub = new Map(catalog.map((entry) => [entry.name, entry]));
   for (const name of hub.keys()) {
     assert.ok(defs[name], `R1 ${name}: the hub has it, the pi copy does not`);
@@ -438,27 +441,12 @@ await test("every pi tool copies the hub catalogue", () => {
       entry.description,
       `R2 ${name}: description differs from the hub`,
     );
-    const hubProperties = entry.inputSchema.properties ?? {};
-    const piProperties = schema.properties ?? {};
-    for (const [key, property] of Object.entries(piProperties)) {
-      assert.ok(key in hubProperties, `R3 ${name}.${key}: only the pi copy declares it`);
-      assert.deepEqual(
-        property,
-        hubProperties[key],
-        `R3 ${name}.${key}: differs from the hub`,
-      );
-    }
-    const omitted = new Set(["from_peer", "to_peer", ...(piOmits[name] ?? [])]);
-    for (const key of Object.keys(hubProperties)) {
-      if (omitted.has(key)) continue;
-      assert.ok(key in piProperties, `R4 ${name}.${key}: the hub declares it, the pi copy does not`);
-    }
-    for (const key of entry.inputSchema.required ?? []) {
-      assert.ok(
-        (schema.required ?? []).includes(key),
-        `R5 ${name}.${key}: the hub requires it, the pi copy does not`,
-      );
-    }
+    const properties = { ...entry.inputSchema.properties };
+    for (const key of ["from_peer", ...(piOmits[name] ?? [])]) delete properties[key];
+    assert.deepEqual(schema.properties, properties, `${name}: properties`);
+    const required = new Set(entry.inputSchema.required ?? []);
+    if (name === "amesh_ask" || name === "amesh_notify_peer") required.add("peer_name");
+    assert.deepEqual(new Set(schema.required), required, `${name}: required arguments`);
   }
 });
 await test("the ask tool forwards watch and deadline flags", async () => {
@@ -976,6 +964,8 @@ await test("reconnect keeps the new session's HTTP inbox", async () => {
     });
     SendInbox(a, "notify", "B HTTP inbox");
     await instance.handlers.get("session_start")({}, b.ctx);
+    /* Let A's scheduled idle check run before B receives its socket greeting. */
+    await new Promise((resolve) => setTimeout(resolve, 1100));
     await waitCount(instance.sockets, 2, 2000);
     fire(instance.sockets[1], { type: "connected", session_id: b.ctx.sessionManager.getSessionId() });
     await instance.handlers.get("agent_settled")({}, b.ctx);

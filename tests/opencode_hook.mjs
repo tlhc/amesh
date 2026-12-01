@@ -740,6 +740,14 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
             socket.readyState === 1 &&
             socket.frames.some((frame) => frame.peer_id === a),
         );
+        const connect = socket.frames.find((frame) => frame.type === "connect");
+        assert.equal(connect.recv, true);
+        assert.equal(connect.mark_replay, undefined);
+        socket.dispatchEvent(
+          new MessageEvent("message", {
+            data: JSON.stringify({ type: "bound", session_id: "opencode:ses_a" }),
+          }),
+        );
         socket.dispatchEvent(
           new MessageEvent("message", {
             data: JSON.stringify({
@@ -877,7 +885,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         );
       },
     );
-    for (const kind of ["oversized", "identity", "replaced"]) {
+    for (const kind of ["oversized", "identity", "replaced", "displaced"]) {
       await t.test(`${kind} frame terminates only its root`, async () => {
         const id = "ses_" + kind;
         sessions.set(id, { id, location });
@@ -903,8 +911,8 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
                 id: "evt_oversized",
                 message: "x".repeat(16 * 1024 * 1024),
               }
-            : kind === "replaced"
-              ? { type: "replaced" }
+            : kind === "replaced" || kind === "displaced"
+              ? { type: kind }
               : {
                   type: "connected",
                   peer_id: peer,

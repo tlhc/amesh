@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use toml_edit::{value, DocumentMut};
 
+use crate::backend::Backend;
 use crate::wire::{Delivery, DeliveryCondition};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -560,10 +561,12 @@ fn mcp(raw: &[String]) -> Result<()> {
         .ok()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| "mcp".into());
+    let known_backend = Backend::parse(&backend);
+    let backend = known_backend.map(Backend::as_str).unwrap_or(&backend);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("peer"));
     let claimed = claimed_peer_id(&args);
-    let derived = derived_peer_id(&cwd, &backend);
-    let deferred = backend == "codex";
+    let derived = derived_peer_id(&cwd, backend);
+    let deferred = known_backend == Some(Backend::Codex);
     /* an App Server can name the thread before any tool call; without one, the first tool
     call's _meta names it */
     let probing = Arc::new(AtomicBool::new(
@@ -592,7 +595,7 @@ fn mcp(raw: &[String]) -> Result<()> {
                 &probing,
             );
             if let Some(id) = bound {
-                keep_drainer(&id, "codex", &ws_child, &stop, &wake_rx);
+                keep_drainer(&id, &ws_child, &stop, &wake_rx);
             }
         }))
     } else {
@@ -631,7 +634,7 @@ fn mcp(raw: &[String]) -> Result<()> {
                 .flatten()
                 .or_else(|| {
                     let me = current_peer(&identity).or_else(|| claimed.clone());
-                    forward_mcp(message, me.as_deref(), &derived, &cwd, &backend)
+                    forward_mcp(message, me.as_deref(), &derived, &cwd, backend)
                 }),
             Err(error) => Some(rpc_error(Value::Null, -32700, &error.to_string())),
         };
@@ -657,7 +660,6 @@ fn mcp(raw: &[String]) -> Result<()> {
 
 fn keep_drainer(
     id: &str,
-    backend: &str,
     ws_child: &Mutex<Option<Child>>,
     stop: &AtomicBool,
     wake_rx: &mpsc::Receiver<()>,
@@ -688,7 +690,7 @@ fn keep_drainer(
         if need {
             if let Ok(mut slot) = ws_child.lock() {
                 if !stop.load(Ordering::Relaxed) {
-                    if let Some(child) = spawn_peer_ws(id, backend) {
+                    if let Some(child) = spawn_peer_ws(id, Backend::Codex) {
                         *slot = Some(child);
                     }
                 }
@@ -1729,6 +1731,29 @@ fn home(args: &Args) -> Result<PathBuf> {
     Ok(PathBuf::from(path).canonicalize()?)
 }
 
+fn configured_profile(args: &Args, key: &str) -> Option<PathBuf> {
+    if args.flags.contains_key("home") {
+        return None;
+    }
+    std::env::var_os(key)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn codex_profile(args: &Args, root: &Path) -> PathBuf {
+    configured_profile(args, "CODEX_HOME").unwrap_or_else(|| root.join(".codex"))
+}
+
+fn claude_profile(args: &Args, root: &Path) -> (PathBuf, PathBuf) {
+    match configured_profile(args, "CLAUDE_CONFIG_DIR") {
+        Some(dir) => (dir.join("settings.json"), dir.join(".claude.json")),
+        None => (
+            root.join(".claude/settings.json"),
+            root.join(".claude.json"),
+        ),
+    }
+}
+
 /* pi loads extensions and its MCP config from PI_CODING_AGENT_DIR when set, read the way
 pi-mcp-adapter's getAgentDir reads it; an explicit --home keeps everything under that root */
 fn pi_agent_dir(args: &Args, root: &Path) -> PathBuf {
@@ -1787,25 +1812,27 @@ fn doctor(args: &Args) -> Result<Value> {
         state.set_extension("db");
     }
     output["state"] = json!({"path": state, "ok": state.is_file()});
+    let (claude_hooks, claude_mcp) = claude_profile(args, &root);
+    let codex = codex_profile(args, &root);
     for (backend, binary, path) in [
         (
-            "pi",
+            Backend::Pi,
             "pi",
             pi_agent_dir(args, &root).join("extensions/amesh.ts"),
         ),
-        ("claude-code", "claude", root.join(".claude/settings.json")),
-        ("codex", "codex", root.join(".codex/hooks.json")),
+        (Backend::ClaudeCode, "claude", claude_hooks),
+        (Backend::Codex, "codex", codex.join("hooks.json")),
         (
-            "opencode",
+            Backend::OpenCode,
             "opencode",
             opencode_dir(args, &root)?.join("plugins/amesh/server.js"),
         ),
     ] {
         let installed = fs::read_to_string(&path).is_ok_and(|text| {
-            if backend == "pi" {
+            if backend == Backend::Pi {
                 return text.contains(AMESH_PI_HOOK_MARK);
             }
-            if backend == "opencode" {
+            if backend == Backend::OpenCode {
                 return text.starts_with(AMESH_OPENCODE_HOOK_MARK)
                     && fs::read_to_string(path.with_file_name("tui.js"))
                         .is_ok_and(|source| source.starts_with(AMESH_OPENCODE_HOOK_MARK));
@@ -1825,15 +1852,21 @@ fn doctor(args: &Args) -> Result<Value> {
             })
         });
         let mut runtime = json!({"available": available(binary), "hooks_installed": installed});
-        if backend == "codex" {
-            let mcp = read_optional(&root.join(".codex/config.toml")).is_ok_and(|text| {
-                text.contains("[mcp_servers.amesh]") && text.contains("AMESH_BACKEND")
-            });
+        if backend == Backend::Codex {
+            let mcp = read_optional(&codex.join("config.toml"))
+                .ok()
+                .and_then(|text| text.parse::<DocumentMut>().ok())
+                .is_some_and(|config| {
+                    config
+                        .get("mcp_servers")
+                        .and_then(|servers| servers.get("amesh"))
+                        .is_some_and(toml_amesh_mcp_owned)
+                });
             runtime["mcp_installed"] = json!(mcp);
-        } else if backend == "claude-code" {
-            runtime["mcp_installed"] = json!(claude_mcp_installed(&root));
+        } else if backend == Backend::ClaudeCode {
+            runtime["mcp_installed"] = json!(claude_mcp_installed(&claude_mcp));
         }
-        if backend == "opencode" {
+        if backend == Backend::OpenCode {
             runtime["path"] = json!(path);
             runtime["version"] = (move || -> io::Result<std::process::Output> {
                 let mut child = Command::new("opencode")
@@ -1873,7 +1906,7 @@ fn doctor(args: &Args) -> Result<Value> {
                 json!("unverified: registration alone does not prove current plugin loading");
             runtime["delivery"] = json!("unverified: perform a bidirectional ask/ack");
         }
-        output["runtimes"][backend] = runtime;
+        output["runtimes"][backend.as_str()] = runtime;
     }
     Ok(output)
 }
@@ -2406,10 +2439,7 @@ fn write_opencode_plugin(paths: &[PathBuf; 3], executable: &str, bind: &str) -> 
             &serde_json::to_string(&crate::hub::own_build())?,
         )
         .replace("__AMESH_BIND__", &serde_json::to_string(bind)?)
-        .replace(
-            "__AMESH_CATALOG__",
-            &serde_json::to_string(&crate::hub::mcp_tools())?,
-        );
+        .replace("__AMESH_CATALOG__", crate::hub::mcp_catalog_json());
     let tui = include_str!("opencode_tui.js");
     if read_optional(&paths[2])? != tui {
         write_atomic(&paths[2], tui.as_bytes())?;
@@ -2465,6 +2495,16 @@ pub(crate) fn refresh_opencode_plugin() -> Result<()> {
     Ok(())
 }
 
+fn render_pi_hook(executable: &str, peer_id: Option<&str>) -> Result<String> {
+    let executable = serde_json::to_string(executable)?;
+    let peer_id = serde_json::to_string(&peer_id)?;
+    let build = serde_json::to_string(crate::hub::pi_extension_build())?;
+    let catalog = crate::hub::mcp_catalog_json();
+    Ok(format!(
+        "const executable = {executable};\nconst peerId = {peer_id};\nconst build = {build};\nconst catalog = {catalog};\n\n{PI_HOOK_JS}"
+    ))
+}
+
 fn setup(args: &Args) -> Result<()> {
     args.count(0, 1)?;
     if let Some(id) = args.flags.get("peer-id") {
@@ -2472,20 +2512,17 @@ fn setup(args: &Args) -> Result<()> {
             return Err("--peer-id must be 1-128 characters of [A-Za-z0-9._-]".into());
         }
     }
-    let runtimes: &[&str] = match args.pos.first().map(String::as_str) {
-        None => &["pi", "claude-code", "codex", "opencode"],
-        Some("pi") => &["pi"],
-        Some("claude-code") => &["claude-code"],
-        Some("codex") => &["codex"],
-        Some("opencode") => &["opencode"],
-        _ => return Err("setup supports pi, claude-code, codex and opencode".into()),
-    };
-    if args
+    let selected = args
         .pos
         .first()
-        .is_some_and(|runtime| runtime == "opencode")
-        && args.flags.contains_key("peer-id")
-    {
+        .map(|name| {
+            Backend::parse(name).ok_or("setup supports pi, claude-code, codex and opencode")
+        })
+        .transpose()?;
+    let runtimes = selected
+        .as_ref()
+        .map_or(&Backend::ALL[..], std::slice::from_ref);
+    if selected == Some(Backend::OpenCode) && args.flags.contains_key("peer-id") {
         return Err(
             "OpenCode does not support --peer-id; select another runtime explicitly".into(),
         );
@@ -2497,7 +2534,7 @@ fn setup(args: &Args) -> Result<()> {
         return setup_update::update(args, runtimes, from);
     }
     let root = home(args)?;
-    let opencode_paths = if runtimes.contains(&"opencode") {
+    let opencode_paths = if runtimes.contains(&Backend::OpenCode) {
         Some(opencode_plugin_paths(
             &opencode_dir(args, &root)?.join("plugins"),
         )?)
@@ -2510,50 +2547,41 @@ fn setup(args: &Args) -> Result<()> {
             "amesh setup: configuring {executable} (build-tree binary; cargo clean may remove it)"
         );
     }
-    for backend in runtimes {
-        if *backend == "pi" {
-            let script = PI_HOOK_JS
-                .replace("__AMESH_EXECUTABLE__", &serde_json::to_string(&executable)?)
-                .replace(
-                    "__AMESH_PEER_ID__",
-                    &serde_json::to_string(&args.flags.get("peer-id"))?,
-                )
-                .replace(
-                    "__AMESH_BUILD__",
-                    &serde_json::to_string(crate::hub::pi_extension_build())?,
-                );
-            let pi_dir = pi_agent_dir(args, &root);
-            write_atomic(&pi_dir.join("extensions/amesh.ts"), script.as_bytes())?;
-            disable_pi_mcp(&root, &pi_dir)?;
-        } else if *backend == "opencode" {
-            if args.flags.contains_key("peer-id") {
-                eprintln!("opencode names peers per session; --peer-id not applied");
+    let peer_id = args.flags.get("peer-id").map(String::as_str);
+    for &backend in runtimes {
+        match backend {
+            Backend::Pi => {
+                let pi_dir = pi_agent_dir(args, &root);
+                let script = render_pi_hook(&executable, peer_id)?;
+                write_atomic(&pi_dir.join("extensions/amesh.ts"), script.as_bytes())?;
+                disable_pi_mcp(&root, &pi_dir)?;
+                println!("installed {backend} hooks under {}", pi_dir.display());
             }
-            let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
-            write_opencode_plugin(opencode_paths.as_ref().unwrap(), &executable, &bind)?;
-            println!("OpenCode: run opencode reload to load the plugin; reload rebuilds all locations and may interrupt active work");
-        } else {
-            install_hooks(
-                &root,
-                backend,
-                &executable,
-                args.flags.get("peer-id").map(String::as_str),
-            )?;
-        }
-        if *backend == "claude-code" {
-            install_claude_mcp(
-                &root,
-                &executable,
-                args.flags.get("peer-id").map(String::as_str),
-            )?;
-        }
-        if *backend == "opencode" {
-            println!(
-                "installed opencode plugin at {}",
-                opencode_paths.as_ref().unwrap()[1].display()
-            );
-        } else {
-            println!("installed {backend} hooks under {}", root.display());
+            Backend::OpenCode => {
+                if peer_id.is_some() {
+                    eprintln!("opencode names peers per session; --peer-id not applied");
+                }
+                let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
+                let paths = opencode_paths.as_ref().unwrap();
+                write_opencode_plugin(paths, &executable, &bind)?;
+                println!("OpenCode: run opencode reload to load the plugin; reload rebuilds all locations and may interrupt active work");
+                println!("installed opencode plugin at {}", paths[1].display());
+            }
+            Backend::Codex => {
+                let mut profile = codex_profile(args, &root);
+                if configured_profile(args, "CODEX_HOME").is_some() {
+                    fs::create_dir_all(&profile)?;
+                    profile = profile.canonicalize()?;
+                }
+                install_hooks(&profile.join("hooks.json"), backend, &executable, peer_id)?;
+                println!("installed {backend} hooks under {}", profile.display());
+            }
+            Backend::ClaudeCode => {
+                let (hooks, mcp) = claude_profile(args, &root);
+                install_hooks(&hooks, backend, &executable, peer_id)?;
+                install_claude_mcp(&mcp, &executable, peer_id)?;
+                println!("installed {backend} hooks at {}", hooks.display());
+            }
         }
     }
     Ok(())
@@ -2573,19 +2601,15 @@ fn mcp_server_entry(executable: &str, backend: &str, peer_id: Option<&str>) -> V
     })
 }
 
-fn claude_mcp_installed(root: &Path) -> bool {
-    read_optional(&root.join(".claude.json")).is_ok_and(|text| {
-        serde_json::from_str::<Value>(&text).is_ok_and(|config| {
-            config["mcpServers"]["amesh"]["args"]
-                .as_array()
-                .is_some_and(|args| json_args_are_mcp(args))
-        })
+fn claude_mcp_installed(path: &Path) -> bool {
+    read_optional(path).is_ok_and(|text| {
+        serde_json::from_str::<Value>(&text)
+            .is_ok_and(|config| json_amesh_mcp_owned(&config["mcpServers"]["amesh"]))
     })
 }
 
-fn install_claude_mcp(root: &Path, executable: &str, peer_id: Option<&str>) -> Result<()> {
-    let path = root.join(".claude.json");
-    let text = read_optional(&path)?;
+fn install_claude_mcp(path: &Path, executable: &str, peer_id: Option<&str>) -> Result<()> {
+    let text = read_optional(path)?;
     let mut settings: Value = if text.is_empty() {
         json!({})
     } else {
@@ -2614,7 +2638,7 @@ fn install_claude_mcp(root: &Path, executable: &str, peer_id: Option<&str>) -> R
         }
     }
     servers.insert("amesh".into(), entry);
-    write_atomic(&path, &serde_json::to_vec_pretty(&settings)?)
+    write_atomic(path, &serde_json::to_vec_pretty(&settings)?)
 }
 
 /* pi reaches amesh through its extension. pi-mcp-adapter can also import another
@@ -2669,17 +2693,12 @@ fn disable_pi_mcp(root: &Path, pi_dir: &Path) -> Result<()> {
 }
 
 fn install_hooks(
-    root: &Path,
-    backend: &str,
+    path: &Path,
+    backend: Backend,
     executable: &str,
     peer_id: Option<&str>,
 ) -> Result<()> {
-    let path = root.join(if backend == "codex" {
-        ".codex/hooks.json"
-    } else {
-        ".claude/settings.json"
-    });
-    let text = read_optional(&path)?;
+    let text = read_optional(path)?;
     let mut settings: Value = if text.is_empty() {
         json!({})
     } else {
@@ -2693,8 +2712,8 @@ fn install_hooks(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("hooks must be an object")?;
-    let config_path = root.join(".codex/config.toml");
-    let mut config = if backend == "codex" {
+    let config_path = path.with_file_name("config.toml");
+    let mut config = if backend == Backend::Codex {
         read_optional(&config_path)?
             .parse::<DocumentMut>()
             .map_err(|error| format!("{}: {error}", config_path.display()))?
@@ -2702,7 +2721,7 @@ fn install_hooks(
         DocumentMut::new()
     };
     for &(event, subcommand) in AMESH_HOOK_EVENTS {
-        if matches!(event, "Notification" | "PostToolUse") && backend != "claude-code" {
+        if matches!(event, "Notification" | "PostToolUse") && backend != Backend::ClaudeCode {
             continue;
         }
         let mut command = format!(
@@ -2733,7 +2752,7 @@ fn install_hooks(
             Some("permission_prompt|idle_prompt")
         } else if event == "PostToolUse" {
             Some("*")
-        } else if backend == "codex" && event == "SessionStart" {
+        } else if backend == Backend::Codex && event == "SessionStart" {
             Some("startup|resume|clear")
         } else {
             None
@@ -2747,7 +2766,7 @@ fn install_hooks(
         if event == "PostToolUse" {
             group["hooks"][0]["async"] = json!(true);
         }
-        if backend == "codex" {
+        if backend == Backend::Codex {
             let label = match event {
                 "SessionStart" => "session_start",
                 "Stop" => "stop",
@@ -2769,7 +2788,7 @@ fn install_hooks(
         }
         groups.push(group);
     }
-    if backend == "codex" {
+    if backend == Backend::Codex {
         set_toml(&mut config, &["features", "hooks"], value(true))?;
         set_toml(
             &mut config,
@@ -2803,7 +2822,7 @@ fn install_hooks(
         }
         write_atomic(&config_path, config.to_string().as_bytes())?;
     }
-    write_atomic(&path, &serde_json::to_vec_pretty(&settings)?)
+    write_atomic(path, &serde_json::to_vec_pretty(&settings)?)
 }
 
 fn is_amesh_hook(handler: &Value) -> bool {
@@ -2896,21 +2915,21 @@ fn strip_amesh_hooks(settings: &mut Value) -> Result<bool> {
 fn uninstall(args: &Args) -> Result<Value> {
     args.count(0, 1)?;
     let apply = args.bool_flag("apply")?;
-    let runtimes: &[&str] = match args.pos.first().map(String::as_str) {
-        None => &["pi", "claude-code", "codex", "opencode"],
-        Some("pi") => &["pi"],
-        Some("claude-code") => &["claude-code"],
-        Some("codex") => &["codex"],
-        Some("opencode") => &["opencode"],
-        Some(other) => return Err(format!("unknown runtime {other}").into()),
-    };
+    let selected = args
+        .pos
+        .first()
+        .map(|name| Backend::parse(name).ok_or_else(|| format!("unknown runtime {name}")))
+        .transpose()?;
+    let runtimes = selected
+        .as_ref()
+        .map_or(&Backend::ALL[..], std::slice::from_ref);
     let root = home(args)?;
     let mut would_remove = Vec::new();
     let mut skipped = Vec::new();
     let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<PathBuf> = Vec::new();
 
-    if runtimes.contains(&"opencode") {
+    if runtimes.contains(&Backend::OpenCode) {
         let directory = opencode_dir(args, &root)?.join("plugins");
         for path in [
             directory.join("amesh.js"),
@@ -2928,7 +2947,7 @@ fn uninstall(args: &Args) -> Result<Value> {
             }
         }
     }
-    if runtimes.contains(&"pi") {
+    if runtimes.contains(&Backend::Pi) {
         let path = pi_agent_dir(args, &root).join("extensions/amesh.ts");
         match fs::read_to_string(&path) {
             Ok(text) if text.contains(AMESH_PI_HOOK_MARK) => {
@@ -2944,8 +2963,8 @@ fn uninstall(args: &Args) -> Result<Value> {
         }
     }
 
-    if runtimes.contains(&"claude-code") {
-        let hooks_path = root.join(".claude/settings.json");
+    if runtimes.contains(&Backend::ClaudeCode) {
+        let (hooks_path, mcp_path) = claude_profile(args, &root);
         match fs::read_to_string(&hooks_path) {
             Ok(text) => {
                 let mut settings: Value = serde_json::from_str(&text)
@@ -2961,7 +2980,6 @@ fn uninstall(args: &Args) -> Result<Value> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", hooks_path.display()).into()),
         }
-        let mcp_path = root.join(".claude.json");
         match fs::read_to_string(&mcp_path) {
             Ok(text) => {
                 let mut settings: Value = serde_json::from_str(&text)
@@ -2994,8 +3012,9 @@ fn uninstall(args: &Args) -> Result<Value> {
         }
     }
 
-    if runtimes.contains(&"codex") {
-        let hooks_path = root.join(".codex/hooks.json");
+    if runtimes.contains(&Backend::Codex) {
+        let profile = codex_profile(args, &root);
+        let hooks_path = profile.join("hooks.json");
         match fs::read_to_string(&hooks_path) {
             Ok(text) => {
                 let mut settings: Value = serde_json::from_str(&text)
@@ -3011,7 +3030,7 @@ fn uninstall(args: &Args) -> Result<Value> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", hooks_path.display()).into()),
         }
-        let config_path = root.join(".codex/config.toml");
+        let config_path = profile.join("config.toml");
         match fs::read_to_string(&config_path) {
             Ok(text) => {
                 let mut document: DocumentMut = text
@@ -3053,7 +3072,7 @@ fn uninstall(args: &Args) -> Result<Value> {
         for path in &deletes {
             fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         }
-        if runtimes.contains(&"opencode") {
+        if runtimes.contains(&Backend::OpenCode) {
             let directory = opencode_dir(args, &root)?.join("plugins/amesh");
             match fs::remove_dir(&directory) {
                 Ok(()) => {}
@@ -3152,23 +3171,26 @@ fn claude_inbox_socket() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/* the messaging socket is inherited, so a codex drainer launched under a Claude session
-sees one and would inject there, and a claude-code drainer without one falls through to the
-App Server and injects into codex. the backend the peer registered as, not whatever the
-environment happens to carry, decides which transport it drains to */
-fn claude_backend_socket(backend: &str) -> Option<String> {
-    if backend != "claude-code" {
-        return None;
+pub(crate) enum DrainTarget {
+    ClaudeInbox(String),
+    CodexAppServer,
+}
+
+impl DrainTarget {
+    fn for_backend(backend: Backend) -> Option<Self> {
+        match backend {
+            Backend::ClaudeCode => claude_inbox_socket().map(Self::ClaudeInbox),
+            Backend::Codex => Some(Self::CodexAppServer),
+            Backend::Pi | Backend::OpenCode => None,
+        }
     }
-    claude_inbox_socket()
-}
 
-fn app_server_backend(backend: &str) -> bool {
-    backend == "codex"
-}
-
-fn drainable_backend(backend: &str) -> bool {
-    backend == "claude-code" || backend == "codex"
+    fn backend(&self) -> Backend {
+        match self {
+            Self::ClaudeInbox(_) => Backend::ClaudeCode,
+            Self::CodexAppServer => Backend::Codex,
+        }
+    }
 }
 
 mod codex_delivery;
@@ -3519,23 +3541,20 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     started_parent();
     let args = Args::parse(raw, &["peer-id", "backend"])?;
     args.count(0, 0)?;
-    let backend = args.get("backend", "claude-code");
-    /* the backend picks the transport, so one with neither would still connect with
-    recv:true and acknowledge every message, which retires the hub's durable copy while the
-    text only ever reaches this process's memory. pi needs no drainer: its extension holds
-    its own hub socket */
-    if !drainable_backend(&backend) {
-        eprintln!("amesh hook ws: backend {backend} has no inbound transport; not draining");
+    let raw_backend = args.get("backend", Backend::ClaudeCode.as_str());
+    let backend = Backend::parse(&raw_backend);
+    let Some(target) = backend.and_then(DrainTarget::for_backend) else {
+        if backend == Some(Backend::ClaudeCode) {
+            eprintln!(
+                "amesh hook ws: no CLAUDE_CODE_MESSAGING_SOCKET for claude-code; not draining"
+            );
+        } else {
+            eprintln!(
+                "amesh hook ws: backend {raw_backend} has no inbound transport; not draining"
+            );
+        }
         return Ok(());
-    }
-    /* claude_inbox_socket reads this process's own environment, which never changes once
-    we are running, so a claude-code drainer that starts without one can never gain a
-    target. staying alive only holds the peer online and drains nowhere. the hook itself
-    still registers and returns context over HTTP; this ends the background drainer only */
-    if backend == "claude-code" && claude_inbox_socket().is_none() {
-        eprintln!("amesh hook ws: no CLAUDE_CODE_MESSAGING_SOCKET for claude-code; not draining");
-        return Ok(());
-    }
+    };
     ensure_daemon();
     let peer_id = args
         .flags
@@ -3545,7 +3564,7 @@ fn hook_ws(raw: &[String]) -> Result<()> {
         .filter(|value| !value.is_empty())
         .ok_or("hook ws requires --peer-id or AMESH_PEER_ID")?;
     tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(hook_ws_loop_with(peer_id, backend, None))
+        tokio::runtime::Handle::current().block_on(hook_ws_loop_with(peer_id, target, None))
     })
 }
 
@@ -3749,7 +3768,7 @@ fn remember_hook_inbound(accepted: &mut VecDeque<String>, id: &str) {
 
 pub(crate) async fn hook_ws_loop_with(
     peer_id: String,
-    backend: String,
+    target: DrainTarget,
     registration: Option<Value>,
 ) -> Result<()> {
     if !crate::hub::valid_peer_id(&peer_id) {
@@ -3765,13 +3784,21 @@ pub(crate) async fn hook_ws_loop_with(
     if legacy_drainer_socket(&peer_id).is_some() {
         return Err("stop the previous amesh drainer before starting this version".into());
     }
-    let _control = slot.start(claude_backend_socket(&backend)).await?;
-    let result = drain_peer(&peer_id, &backend, registration.as_ref()).await;
+    let inbox = match &target {
+        DrainTarget::ClaudeInbox(socket) => Some(socket.clone()),
+        DrainTarget::CodexAppServer => None,
+    };
+    let _control = slot.start(inbox).await?;
+    let result = drain_peer(&peer_id, &target, registration.as_ref()).await;
     drop_inbox_stamp(&peer_id);
     result
 }
 
-async fn drain_peer(peer_id: &str, backend: &str, registration: Option<&Value>) -> Result<()> {
+async fn drain_peer(
+    peer_id: &str,
+    target: &DrainTarget,
+    registration: Option<&Value>,
+) -> Result<()> {
     sweep_stale_runtime_files();
     /* a hub that is down is transient, so the wait grows to the old retry knob as its cap
     and never gives up; only a refused handshake, a displaced name or a gone target ends it */
@@ -3785,7 +3812,7 @@ async fn drain_peer(peer_id: &str, backend: &str, registration: Option<&Value>) 
     loop {
         match hook_ws_once(
             peer_id,
-            backend,
+            target,
             &mut queued,
             &mut depth_warned,
             &mut accepted,
@@ -3802,7 +3829,7 @@ async fn drain_peer(peer_id: &str, backend: &str, registration: Option<&Value>) 
                     eprintln!("amesh hook ws: the hub refused the connection, stopping: {error}");
                     break;
                 }
-                if target_gone(backend, peer_id) {
+                if target_gone(target, peer_id) {
                     eprintln!("amesh hook ws: target session gone, stopping");
                     break;
                 }
@@ -3819,18 +3846,13 @@ async fn drain_peer(peer_id: &str, backend: &str, registration: Option<&Value>) 
 
 /* the target the drainer feeds outlives the connection: a hub that cannot be reached
 leaves nobody to report it, so the outer path checks the same liveness the frame path does */
-fn target_gone(backend: &str, peer_id: &str) -> bool {
-    if backend == "claude-code" {
-        return claude_inbox_path()
-            .map(|path| !path.exists())
-            .unwrap_or(true);
-    }
-    if backend == "codex" {
-        return peer_identity(peer_id).is_ok_and(|row| {
+fn target_gone(target: &DrainTarget, peer_id: &str) -> bool {
+    match target {
+        DrainTarget::ClaudeInbox(socket) => !claude_inbox_path(socket).exists(),
+        DrainTarget::CodexAppServer => peer_identity(peer_id).is_ok_and(|row| {
             row["session_id"].as_str().unwrap_or("").is_empty() && codex_thread_env().is_none()
-        });
+        }),
     }
-    false
 }
 
 /* a handshake refused as a bad request, a bad token or an unknown peer is a configuration
@@ -3893,7 +3915,7 @@ async fn hook_ws_recv(
 
 async fn hook_ws_once(
     peer_id: &str,
-    backend: &str,
+    target: &DrainTarget,
     queued: &mut VecDeque<Queued>,
     depth_warned: &mut bool,
     accepted: &mut VecDeque<String>,
@@ -3909,13 +3931,13 @@ async fn hook_ws_once(
     if let Some(body) = registration {
         let _ = request("POST", "/peers", Some(body.clone()));
     } else {
-        let _ = announce_runtime_peer(backend, &cwd, Some(peer_id), None);
+        let _ = announce_runtime_peer(target.backend().as_str(), &cwd, Some(peer_id), None);
     }
     let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
     let url = format!("ws://{bind}/ws");
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await?;
     let mut connect = json!({"type": "connect", "peer_id": peer_id, "recv": true, "build": crate::hub::own_build()});
-    let uses_app_server = app_server_backend(backend);
+    let uses_app_server = matches!(target, DrainTarget::CodexAppServer);
     if uses_app_server {
         connect["mark_replay"] = json!(true);
     }
@@ -3931,8 +3953,8 @@ async fn hook_ws_once(
     {
         return Ok((false, greeted));
     }
-    if backend == "claude-code" {
-        record_inbox_socket(peer_id);
+    if let DrainTarget::ClaudeInbox(socket) = target {
+        record_inbox_socket(peer_id, socket);
     }
     let mut inbox_fail = 0u8;
     /* the session the stream names owns what is queued from here on, and its thread is
@@ -3984,7 +4006,7 @@ async fn hook_ws_once(
                     unloaded_thread = None;
                     retry.owned_by(owner.as_deref(), Instant::now());
                     beat.reset_immediately();
-                    if backend == "claude-code" {
+                    if matches!(target, DrainTarget::ClaudeInbox(_)) {
                         tell_activity_again(owner.as_deref());
                     }
                     continue;
@@ -4044,16 +4066,15 @@ async fn hook_ws_once(
                     replay: event["replay"] != false,
                     ask_id: ask_id.map(str::to_string),
                 };
-                if let Some(socket) = claude_backend_socket(backend) {
-                    let gone = claude_inbox_path().map(|path| !path.exists()).unwrap_or(true);
-                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
-                    if gone {
+                if let DrainTarget::ClaudeInbox(socket) = target {
+                    if !claude_inbox_path(socket).exists() {
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
+                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
                     enqueue_hook_inbound(queued, record, depth_warned);
                     let acked =
-                        flush_claude_inbox(&socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
@@ -4077,14 +4098,14 @@ async fn hook_ws_once(
                     continue;
                 }
                 cap_log(&drainer_file(&drainer_dir(&state_file()), peer_id, "log"));
-                if let Some(socket) = claude_backend_socket(backend) {
-                    if claude_inbox_path().map(|path| !path.exists()).unwrap_or(true) {
+                if let DrainTarget::ClaudeInbox(socket) = target {
+                    if !claude_inbox_path(socket).exists() {
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
                     let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
                     let acked =
-                        flush_claude_inbox(&socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
@@ -4245,10 +4266,7 @@ fn inbox_stamp_path(peer_id: &str) -> PathBuf {
     drainer_file(&drainer_dir(&state_file()), peer_id, "inbox")
 }
 
-fn record_inbox_socket(peer_id: &str) {
-    let Some(socket) = claude_inbox_socket() else {
-        return;
-    };
+fn record_inbox_socket(peer_id: &str, socket: &str) {
     let _ = write_atomic(
         &inbox_stamp_path(peer_id),
         format!("{socket}\n{}\nlock\n", std::process::id()).as_bytes(),
@@ -4274,11 +4292,8 @@ fn legacy_drainer_socket(peer_id: &str) -> Option<String> {
     )
 }
 
-fn claude_inbox_path() -> Option<PathBuf> {
-    let socket = claude_inbox_socket()?;
-    Some(PathBuf::from(
-        socket.strip_prefix("uds:").unwrap_or(&socket),
-    ))
+fn claude_inbox_path(socket: &str) -> &Path {
+    Path::new(socket.strip_prefix("uds:").unwrap_or(socket))
 }
 
 pub(crate) fn cap_log(path: &Path) {
@@ -4374,26 +4389,21 @@ fn retire_foreign_claude_drainer(peer_id: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn spawn_peer_ws(peer_id: &str, backend: &str) -> Option<Child> {
-    /* a drainer that would exit immediately is not worth spawning, and respawning one on
-    every hook would churn a child per event */
-    if !drainable_backend(backend) {
-        return None;
-    }
-    if backend == "claude-code" && claude_inbox_socket().is_none() {
-        return None;
-    }
+fn spawn_peer_ws(peer_id: &str, backend: Backend) -> Option<Child> {
+    let target = DrainTarget::for_backend(backend)?;
     /* only a claude-code drainer is bound to a messaging socket, so only it can be stale
     against one; reaping on a backend that never records a stamp would kill a healthy codex
     drainer every time this runs under a Claude session */
-    if backend == "claude-code" && !matches!(retire_foreign_claude_drainer(peer_id), Ok(true)) {
+    if matches!(target, DrainTarget::ClaudeInbox(_))
+        && !matches!(retire_foreign_claude_drainer(peer_id), Ok(true))
+    {
         return None;
     }
     if !hook_ws_absent(peer_id) {
         return None;
     }
     let executable = std::env::current_exe().ok()?;
-    drainer_command(&executable, peer_id, backend)
+    drainer_command(&executable, peer_id, backend.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(hook_ws_log(peer_id))
@@ -4408,10 +4418,6 @@ fn drainer_command(executable: &Path, peer_id: &str, backend: &str) -> Command {
         .args(["hook", "ws", "--peer-id", peer_id, "--backend", backend])
         .env(DRAINER_PARENT, std::process::id().to_string());
     command
-}
-
-fn ensure_peer_ws(peer_id: &str, backend: &str) {
-    let _ = spawn_peer_ws(peer_id, backend);
 }
 
 const ROSTER_MAX: usize = 30;
@@ -4643,11 +4649,9 @@ fn hook(raw: &[String]) -> Result<()> {
     };
     let args = Args::parse(&raw[1..], &["backend", "peer-id"])?;
     args.count(0, 0)?;
-    let backend = args.get("backend", "claude-code");
-    if !["pi", "claude-code", "codex", "opencode"].contains(&backend.as_str()) {
-        return Err("unsupported hook backend".into());
-    }
-    if backend == "opencode" && matches!(event, "Idle" | "Work" | "Wait") {
+    let backend = Backend::parse(&args.get("backend", Backend::ClaudeCode.as_str()))
+        .ok_or("unsupported hook backend")?;
+    if backend == Backend::OpenCode && matches!(event, "Idle" | "Work" | "Wait") {
         let payload: Value = serde_json::from_reader(io::stdin().take(1024 * 1024))?;
         let session = payload["session_id"]
             .as_str()
@@ -4678,9 +4682,15 @@ fn hook(raw: &[String]) -> Result<()> {
         let found = serde_json::from_reader::<_, Session>(io::stdin().lock());
         if let Some(session) = found.ok().map(|s| s.session_id).filter(|s| !s.is_empty()) {
             let state = if event == "Idle" { "idle" } else { "work" };
-            report_activity(&session, state, &backend, &raw[0], event == "PostToolUse");
+            report_activity(
+                &session,
+                state,
+                backend.as_str(),
+                &raw[0],
+                event == "PostToolUse",
+            );
         }
-        if backend == "pi" {
+        if backend == Backend::Pi {
             println!("{{}}");
         }
         return Ok(());
@@ -4696,8 +4706,8 @@ fn hook(raw: &[String]) -> Result<()> {
     let session = payload["session_id"].as_str().filter(|id| !id.is_empty());
     /* Claude stops for good after a stop the hook already blocked once */
     if event == "Stop" && payload["stop_hook_active"] == true {
-        if let Some(session) = session.filter(|_| backend != "pi") {
-            report_activity(session, "idle", &backend, "stop", false);
+        if let Some(session) = session.filter(|_| backend != Backend::Pi) {
+            report_activity(session, "idle", backend.as_str(), "stop", false);
         }
         return Ok(());
     }
@@ -4714,7 +4724,7 @@ fn hook(raw: &[String]) -> Result<()> {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| project_circle(&path));
     let mut body =
-        json!({"path": path, "backend": backend, "circle": circle, "session_id": session});
+        json!({"path": path, "backend": backend.as_str(), "circle": circle, "session_id": session});
     /* pi's stop is agent_end, which can still have steers queued: pi reports idle when the
     agent settles instead */
     let activity = match (event, payload["notification_type"].as_str()) {
@@ -4730,7 +4740,7 @@ fn hook(raw: &[String]) -> Result<()> {
         _ => None,
     };
     if let Some(activity) = activity {
-        if backend == "claude-code" {
+        if backend == Backend::ClaudeCode {
             remember_activity(session, &activity, false);
         }
         body["activity"] = activity;
@@ -4740,7 +4750,7 @@ fn hook(raw: &[String]) -> Result<()> {
         body["name"] = json!(id);
     }
     ensure_daemon();
-    let claude = backend == "claude-code";
+    let claude = backend == Backend::ClaudeCode;
     /* every event registers the session, so any of them can move the name */
     if let Some(id) = claimed_peer_id(&args).filter(|id| claude && crate::hub::valid_peer_id(id)) {
         if !retire_foreign_claude_drainer(&id)? {
@@ -4754,8 +4764,8 @@ fn hook(raw: &[String]) -> Result<()> {
         agent reads that it may be off the mesh in the context it is handed */
         Err(error)
             if event == "SessionStart"
-                && backend != "pi"
-                && backend != "opencode"
+                && backend != Backend::Pi
+                && backend != Backend::OpenCode
                 && bind_addr().is_ok_and(local_spawn_bind)
                 && is_transport_error(&error.to_string()) =>
         {
@@ -4781,15 +4791,15 @@ fn hook(raw: &[String]) -> Result<()> {
         .as_str()
         .map(str::to_string)
         .unwrap_or(circle);
-    if backend == "opencode" {
+    if backend == Backend::OpenCode {
         println!(
             "{}",
-            json!({"peer_id": peer_id, "circle": circle, "context": mesh_primer(&peer_id, &backend, &circle)})
+            json!({"peer_id": peer_id, "circle": circle, "context": mesh_primer(&peer_id, backend.as_str(), &circle)})
         );
         return Ok(());
     }
     if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
-        ensure_peer_ws(&peer_id, &backend);
+        let _ = spawn_peer_ws(&peer_id, backend);
     }
     let pending = request(
         "GET",
@@ -4802,7 +4812,7 @@ fn hook(raw: &[String]) -> Result<()> {
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
     let mut context = if event == "SessionStart" {
-        let mut text = mesh_primer(&peer_id, &backend, &circle);
+        let mut text = mesh_primer(&peer_id, backend.as_str(), &circle);
         text.push_str(&circle_roster(&peer_id, &circle));
         text
     } else if event == "Stop" {
@@ -4824,7 +4834,7 @@ fn hook(raw: &[String]) -> Result<()> {
             ));
         }
     }
-    if backend == "pi" {
+    if backend == Backend::Pi {
         println!(
             "{}",
             json!({"peer_id": peer_id, "context": context, "pending": asks, "inbox": inbox.cloned().unwrap_or_else(Vec::new), "lease": pending["lease"]})
@@ -4833,7 +4843,7 @@ fn hook(raw: &[String]) -> Result<()> {
         if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
             println!("{}", json!({"decision": "block", "reason": context}));
         } else {
-            report_activity(session, "idle", &backend, "stop", false);
+            report_activity(session, "idle", backend.as_str(), "stop", false);
         }
     } else if event == "Notification" {
         if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
@@ -4849,7 +4859,7 @@ fn hook(raw: &[String]) -> Result<()> {
         );
     }
     /* pi settles in the extension, once its accept log holds every record of the batch */
-    if backend != "pi" {
+    if backend != Backend::Pi {
         io::stdout().flush()?;
         settle_lease(&peer_id, &pending);
     }

@@ -506,23 +506,6 @@ fn readme_states_the_ttl_bounds() {
 }
 
 #[test]
-fn pi_hook_ttl_copy_matches_the_derived_descriptions() {
-    let pi = crate::cli::PI_HOOK_JS;
-    assert!(
-        pi.contains(&crate::hub::knowledge::publish_tool_description()),
-        "pi_hook.js publish description diverged from TTL_DEFAULT"
-    );
-    assert!(
-        pi.contains(&crate::hub::knowledge::ttl_seconds_description()),
-        "pi_hook.js ttl_seconds description diverged from TTL_DEFAULT"
-    );
-    assert!(
-        pi.contains(&format!("maximum: {}", crate::hub::knowledge::TTL_MAX)),
-        "pi_hook.js ttl_seconds maximum diverged from TTL_MAX"
-    );
-}
-
-#[test]
 fn knowledge_mcp_result_bounds_match_the_search_contract() {
     let tools = mcp_tools();
     let search = tools

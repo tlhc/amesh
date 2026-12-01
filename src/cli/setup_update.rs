@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
+pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()> {
     if !Path::new(from).is_absolute() {
         return Err("setup --from requires the previous absolute amesh path".into());
     }
@@ -14,9 +14,9 @@ pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
                     .canonicalize()
                     .is_ok_and(|old| Path::new(path).canonicalize().is_ok_and(|path| path == old)))
     };
-    for backend in runtimes {
-        match *backend {
-            "pi" => {
+    for &backend in runtimes {
+        match backend {
+            Backend::Pi => {
                 let path = pi_agent_dir(args, &root).join("extensions/amesh.ts");
                 let source = read_optional(&path)?;
                 if !source.contains(AMESH_PI_HOOK_MARK) {
@@ -28,19 +28,13 @@ pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
                 if owned(&old) {
                     let peer = setting::<Option<String>>(&source, "const peerId = ")
                         .ok_or("could not read the installed Pi peerId")?;
-                    let script = PI_HOOK_JS
-                        .replace("__AMESH_EXECUTABLE__", &serde_json::to_string(executable)?)
-                        .replace("__AMESH_PEER_ID__", &serde_json::to_string(&peer)?)
-                        .replace(
-                            "__AMESH_BUILD__",
-                            &serde_json::to_string(crate::hub::pi_extension_build())?,
-                        );
+                    let script = render_pi_hook(executable, peer.as_deref())?;
                     if script != source {
                         write_atomic(&path, script.as_bytes())?;
                     }
                 }
             }
-            "opencode" => {
+            Backend::OpenCode => {
                 let directory = opencode_dir(args, &root)?.join("plugins");
                 for path in [
                     directory.join("amesh/server.js"),
@@ -72,8 +66,13 @@ pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
                     }
                 }
             }
-            "codex" => {
-                for codex in config_dirs(args, root.join(".codex"), "CODEX_HOME") {
+            Backend::Codex => {
+                let configured = configured_profile(args, "CODEX_HOME")
+                    .map(|path| path.canonicalize().unwrap_or(path));
+                for codex in config_dirs(root.join(".codex"), configured)
+                    .into_iter()
+                    .rev()
+                {
                     update_hooks(
                         &codex.join("hooks.json"),
                         Some(&codex.join("config.toml")),
@@ -84,8 +83,11 @@ pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
                     )?;
                 }
             }
-            "claude-code" => {
-                let dirs = config_dirs(args, root.join(".claude"), "CLAUDE_CONFIG_DIR");
+            Backend::ClaudeCode => {
+                let dirs = config_dirs(
+                    root.join(".claude"),
+                    configured_profile(args, "CLAUDE_CONFIG_DIR"),
+                );
                 for claude in &dirs {
                     update_hooks(
                         &claude.join("settings.json"),
@@ -114,20 +116,15 @@ pub(super) fn update(args: &Args, runtimes: &[&str], from: &str) -> Result<()> {
                     }
                 }
             }
-            _ => unreachable!(),
         }
     }
     Ok(())
 }
 
-fn config_dirs(args: &Args, default: PathBuf, env: &str) -> Vec<PathBuf> {
+fn config_dirs(default: PathBuf, configured: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = vec![default];
-    if !args.flags.contains_key("home") {
-        if let Some(configured) =
-            std::env::var_os(env).filter(|path| !path.is_empty() && dirs[0] != Path::new(path))
-        {
-            dirs.push(configured.into());
-        }
+    if let Some(configured) = configured.filter(|path| *path != dirs[0]) {
+        dirs.push(configured);
     }
     dirs
 }
@@ -142,7 +139,7 @@ fn setting<T: serde::de::DeserializeOwned>(source: &str, prefix: &str) -> Option
 fn update_hooks(
     path: &Path,
     codex_config: Option<&Path>,
-    backend: &str,
+    backend: Backend,
     from: &str,
     executable: &str,
     owned: &impl Fn(&str) -> bool,
@@ -178,7 +175,7 @@ fn update_hooks(
                 "SessionStart" => "session_start",
                 "UserPromptSubmit" => "user_prompt_submit",
                 "Stop" => "stop",
-                _ if backend == "codex" => continue,
+                _ if backend == Backend::Codex => continue,
                 _ => "",
             };
             let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
@@ -212,7 +209,7 @@ fn update_hooks(
                     if replacement == command {
                         continue;
                     }
-                    if backend == "codex" {
+                    if backend == Backend::Codex {
                         let key =
                             format!("{}:{label}:{group_index}:{handler_index}", path.display());
                         let trust = config

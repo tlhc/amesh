@@ -37,18 +37,31 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
     }
+    std::os::unix::fs::symlink("custom-codex", root.join("codex-link")).unwrap();
     let run = |binary: &Path, args: &[&str]| {
         let result = isolate_session_env(&mut Command::new(binary), root)
             .env("AMESH_BIND", "127.0.0.1:9011")
             .env("HOME", root)
-            .env("CODEX_HOME", root.join("custom-codex"))
+            .env(
+                "CODEX_HOME",
+                if binary == new {
+                    PathBuf::from("codex-link")
+                } else {
+                    root.join("custom-codex")
+                },
+            )
             .env("CLAUDE_CONFIG_DIR", root.join("custom-claude"))
+            .current_dir(root)
             .arg("setup")
             .args(args)
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
     };
+    run(
+        &old,
+        &["--peer-id", "pinned-id", "--home", root.to_str().unwrap()],
+    );
     run(&old, &["--peer-id", "pinned-id"]);
     let foreign = root.join(".claude.json");
     let raw = fs::read_to_string(&foreign).unwrap();
@@ -56,13 +69,37 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     config["mcpServers"]["amesh"]["command"] = json!("/other/bin/amesh");
     fs::write(&foreign, serde_json::to_vec(&config).unwrap()).unwrap();
     let before = fs::read(&foreign).unwrap();
+    let trust_path = root.join("custom-codex/config.toml");
+    let trust_hashes = || {
+        fs::read_to_string(&trust_path)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("trusted_hash"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let old_hashes = trust_hashes();
     run(&new, &["--from", old.to_str().unwrap()]);
     assert_eq!(fs::read(&foreign).unwrap(), before);
+    let new_hashes = trust_hashes();
+    assert_eq!(old_hashes.len(), 3);
+    assert_eq!(new_hashes.len(), old_hashes.len());
+    assert!(
+        old_hashes
+            .iter()
+            .zip(&new_hashes)
+            .all(|(old, new)| old != new),
+        "all three Codex hook trust hashes should follow the migrated commands"
+    );
     for name in [
         ".pi/agent/extensions/amesh.ts",
         ".claude/settings.json",
         ".codex/hooks.json",
         ".codex/config.toml",
+        "custom-claude/settings.json",
+        "custom-claude/.claude.json",
+        "custom-codex/hooks.json",
+        "custom-codex/config.toml",
         ".config/opencode/plugins/amesh/server.js",
     ] {
         let path = root.join(name);
@@ -110,6 +147,7 @@ fn isolate_session_env<'a>(command: &'a mut Command, root: &Path) -> &'a mut Com
         .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
         .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OPENCODE_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")
@@ -1825,6 +1863,156 @@ fn doctor_reports_checks_when_the_daemon_is_down() {
 }
 
 #[test]
+fn configured_profiles_receive_setup() {
+    let sandbox = Sandbox::new();
+    let profile = sandbox.root.join("profile");
+    let mut missing = Vec::new();
+    for (runtime, key, files) in [
+        ("codex", "CODEX_HOME", ["hooks.json", "config.toml"]),
+        (
+            "claude-code",
+            "CLAUDE_CONFIG_DIR",
+            ["settings.json", ".claude.json"],
+        ),
+    ] {
+        let output = sandbox.run_text(&["setup", runtime], "", &[(key, profile.to_str().unwrap())]);
+        assert!(output.status.success(), "{output:?}");
+        for file in files {
+            if !profile.join(file).is_file() {
+                missing.push((runtime, file));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing profile files: {missing:?}");
+}
+
+#[test]
+fn codex_setup_trusts_hooks_at_the_resolved_profile_path() {
+    let sandbox = Sandbox::new();
+    let profile = sandbox.root.join("profile");
+    let mut failed = Vec::new();
+    for configured in ["profile", "codex-link"] {
+        if configured == "codex-link" {
+            std::os::unix::fs::symlink(&profile, sandbox.root.join(configured)).unwrap();
+        }
+        let output = sandbox.run_text(&["setup", "codex"], "", &[("CODEX_HOME", configured)]);
+        assert!(output.status.success(), "{output:?}");
+        let config = fs::read_to_string(profile.join("config.toml")).unwrap();
+        let hooks = profile.canonicalize().unwrap().join("hooks.json");
+        for label in ["session_start", "user_prompt_submit", "stop"] {
+            if !config.contains(&format!("{}:{label}:0:0", hooks.display())) {
+                failed.push((configured, label));
+            }
+        }
+        fs::remove_file(profile.join("config.toml")).unwrap();
+    }
+    assert!(
+        failed.is_empty(),
+        "missing canonical trust keys: {failed:?}"
+    );
+}
+
+#[test]
+fn configured_profiles_are_used_for_doctor_and_uninstall() {
+    let sandbox = Sandbox::new();
+    let profile = sandbox.root.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let home = sandbox.root.to_str().unwrap();
+    let env = [
+        ("CODEX_HOME", profile.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+    ];
+    let output = sandbox.run_text(&["setup", "--home", home], "", &env);
+    assert!(output.status.success(), "{output:?}");
+    for (source, destination) in [
+        (".codex/hooks.json", "hooks.json"),
+        (".codex/config.toml", "config.toml"),
+        (".claude/settings.json", "settings.json"),
+        (".claude.json", ".claude.json"),
+    ] {
+        fs::rename(sandbox.root.join(source), profile.join(destination)).unwrap();
+    }
+    let doctor = sandbox.run_text(&["doctor"], "", &env);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let mut removed = 0;
+    for runtime in ["codex", "claude-code"] {
+        let uninstall = sandbox.run_text(&["uninstall", runtime, "--apply", "true"], "", &env);
+        assert!(uninstall.status.success(), "{uninstall:?}");
+        let removal: Value = serde_json::from_slice(&uninstall.stdout).unwrap();
+        removed += removal["would_remove"].as_array().unwrap().len();
+    }
+    assert_eq!(
+        (
+            &report["runtimes"]["codex"]["hooks_installed"],
+            &report["runtimes"]["codex"]["mcp_installed"],
+            &report["runtimes"]["claude-code"]["hooks_installed"],
+            &report["runtimes"]["claude-code"]["mcp_installed"],
+            removed,
+        ),
+        (&json!(true), &json!(true), &json!(true), &json!(true), 4)
+    );
+    let doctor = sandbox.run_text(&["doctor"], "", &env);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    for runtime in ["codex", "claude-code"] {
+        assert_eq!(report["runtimes"][runtime]["hooks_installed"], false);
+        assert_eq!(report["runtimes"][runtime]["mcp_installed"], false);
+    }
+}
+
+#[test]
+fn doctor_checks_mcp_ownership() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.root.join(".codex")).unwrap();
+    fs::write(
+        sandbox.root.join(".codex/config.toml"),
+        "[mcp_servers.amesh]\ncommand = '/usr/bin/false'\nargs = ['mcp']\n[mcp_servers.other.env]\nAMESH_BACKEND = 'codex'\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.root.join(".claude.json"),
+        r#"{"mcpServers":{"amesh":{"command":"/usr/bin/false","args":["mcp"]}}}"#,
+    )
+    .unwrap();
+    let doctor = sandbox.run(&["doctor"], None);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        (
+            &report["runtimes"]["codex"]["mcp_installed"],
+            &report["runtimes"]["claude-code"]["mcp_installed"],
+        ),
+        (&json!(false), &json!(false)),
+    );
+}
+
+#[test]
+fn claude_setup_accepts_the_backend_alias() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["setup", "claude"], None);
+    assert!(output.status.success(), "{output:?}");
+    let settings = fs::read_to_string(sandbox.root.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("--backend=claude-code"));
+}
+
+#[test]
+fn claude_hook_accepts_the_backend_alias() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let output = sandbox.run(
+        &[
+            "hook",
+            "session",
+            "--backend",
+            "claude",
+            "--peer-id",
+            "alias",
+        ],
+        Some(json!({"session_id":"claude-alias", "cwd": sandbox.root})),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(snapshot_row(&sandbox, "alias")["backend"], "claude-code");
+}
+
+#[test]
 fn doctor_reports_state_db_from_amesh_state_and_home() {
     let mut sandbox = Sandbox::new();
     let home = sandbox.root.to_str().unwrap().to_string();
@@ -1942,11 +2130,18 @@ fn setup_merges_hooks_and_preserves_existing_settings() {
         use sha2::{Digest, Sha256};
         let template =
             fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/src/cli/pi_hook.js")).unwrap();
-        let digest = format!("{:x}", Sha256::digest(&template));
+        let catalog = extension
+            .lines()
+            .find_map(|line| line.strip_prefix("const catalog = ")?.strip_suffix(';'))
+            .expect("the installed extension embeds the Hub catalogue");
+        let mut digest = Sha256::new();
+        digest.update(template);
+        digest.update(catalog.as_bytes());
+        let digest = format!("{:x}", digest.finalize());
         let build = format!("const build = \"pi-{}\";", &digest[..16]);
         assert!(
             extension.contains(&build),
-            "the extension names the template it was rendered from"
+            "the extension names the template and catalogue it was rendered from"
         );
     }
     let doctor = sandbox.run(&["doctor", "--home", root], None);

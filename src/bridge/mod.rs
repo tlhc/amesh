@@ -132,7 +132,12 @@ pub async fn run(args: &[String]) -> Result<()> {
         "peer_id": peer_id, "name": name, "path": path, "backend": "codex",
         "circle": circle, "session_id": thread_id
     });
-    crate::cli::hook_ws_loop_with(peer_id, "codex".to_string(), Some(registration)).await
+    crate::cli::hook_ws_loop_with(
+        peer_id,
+        crate::cli::DrainTarget::CodexAppServer,
+        Some(registration),
+    )
+    .await
 }
 
 #[cfg(test)]

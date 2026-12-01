@@ -321,13 +321,7 @@ fn clean_identity(peer: &Peer, kept: [bool; 3]) -> bool {
 const JOB_STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
 
 fn normalize_backend(raw: &str) -> Option<&'static str> {
-    match raw {
-        "pi" => Some("pi"),
-        "opencode" => Some("opencode"),
-        "codex" => Some("codex"),
-        "claude" | "claude-code" => Some("claude-code"),
-        _ => None,
-    }
+    crate::backend::Backend::parse(raw).map(crate::backend::Backend::as_str)
 }
 
 const SCHEMA: &str = "
@@ -1945,12 +1939,14 @@ pub(crate) fn own_build() -> Option<&'static str> {
         .as_deref()
 }
 
-/* a Pi session runs the extension it loaded, not this binary, so it names the template the
-extension was rendered from: a new binary with the same template leaves it current */
+/* A Pi session identifies the template and tool catalogue its extension was built from. */
 pub(crate) fn pi_extension_build() -> &'static str {
     static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BUILD.get_or_init(|| {
-        let digest = format!("{:x}", Sha256::digest(crate::cli::PI_HOOK_JS));
+        let mut hash = Sha256::new();
+        hash.update(crate::cli::PI_HOOK_JS);
+        hash.update(mcp_catalog_json());
+        let digest = format!("{:x}", hash.finalize());
         format!("pi-{}", &digest[..16])
     })
 }
@@ -5943,6 +5939,11 @@ fn mcp_scope(hub: &Hub, args: &Value) -> Result<Option<String>, (StatusCode, Jso
     Ok(circle
         .map(str::to_string)
         .or_else(|| (!cross).then_some(own)))
+}
+
+pub(crate) fn mcp_catalog_json() -> &'static str {
+    static CATALOG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| Value::Array(mcp_tools()).to_string())
 }
 
 pub(crate) fn mcp_tools() -> Vec<Value> {

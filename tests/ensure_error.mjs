@@ -30,11 +30,17 @@ function freePort() {
   });
 }
 
+function renderHook(executable) {
+  return `const executable = ${JSON.stringify(executable)};
+const peerId = null;
+const build = null;
+const catalog = [];
+
+${rawSrc}`;
+}
+
 async function loadHook(executable) {
-  const src = rawSrc
-    .replaceAll("__AMESH_EXECUTABLE__", JSON.stringify(executable))
-    .replaceAll("__AMESH_PEER_ID__", "null")
-    .replaceAll("__AMESH_BUILD__", "null");
+  const src = renderHook(executable);
   const { default: AmeshHooks } = await import(
     `data:text/javascript;base64,${Buffer.from(src).toString("base64")}`
   );
@@ -51,9 +57,6 @@ function mockPi(handlers, calls) {
     },
     sendUserMessage() {
       calls.push("sendUserMessage");
-    },
-    registerTool() {
-      calls.push("registerTool");
     },
   };
 }
@@ -164,10 +167,7 @@ if (caseName === "A") {
   const stamp = join(stampDir, `from-src-${srcHash.slice(0, 12)}.js`);
   writeFileSync(
     stamp,
-    rawSrc
-      .replaceAll("__AMESH_EXECUTABLE__", JSON.stringify("/nonexistent/amesh-ensure-probe"))
-      .replaceAll("__AMESH_PEER_ID__", "null")
-      .replaceAll("__AMESH_BUILD__", "null"),
+    renderHook("/nonexistent/amesh-ensure-probe"),
   );
   console.log(`input from-src sha256 ${srcHash} file ${stamp}`);
   for (const name of ["A", "B", "try"]) {
