@@ -5,6 +5,7 @@ use std::sync::mpsc;
 struct History {
     status: Option<&'static str>,
     client_ids: Vec<String>,
+    record_accepted: bool,
     hidden_page: bool,
     failed: bool,
     long_history: bool,
@@ -166,7 +167,13 @@ impl Probe {
                             json!({"result":{"data":data,"nextCursor":if history.hidden_page { json!("more") } else { Value::Null }}}),
                         )
                     }
-                    "turn/start" | "turn/steer" => Some(submit(req)),
+                    "turn/start" | "turn/steer" => {
+                        let reply = submit(req);
+                        if history.record_accepted && reply.get("result").is_some() {
+                            history.client_ids.push(client_id(req));
+                        }
+                        Some(reply)
+                    }
                     _ => None,
                 }
             })),
@@ -351,18 +358,19 @@ fn unindexed_thread_receipt_poll_does_not_resubmit_or_start_another_record() {
     );
     assert_eq!(p.queued(), 2);
     assert_eq!(p.connections.load(Ordering::SeqCst), 1);
-    p.history.lock().unwrap().unindexed_items = false;
-    let second = p.next();
-    let second_id = client_id(&second);
+    {
+        let mut h = p.history.lock().unwrap();
+        h.record_accepted = true;
+        h.unindexed_items = false;
+    }
+    let second_id = client_id(&p.next());
     assert_ne!(first_id, second_id);
-    p.history.lock().unwrap().client_ids.push(second_id);
     let retry = p.next();
     assert_eq!(
         client_id(&retry),
         first_id,
         "failed polls do not spend retry allowance"
     );
-    p.history.lock().unwrap().client_ids.push(first_id);
     p.until_queued(0);
 }
 
