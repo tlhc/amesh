@@ -511,6 +511,61 @@ export default function AmeshHooks(pi) {
     Rewrite();
   }
 
+  const hubAgent = new http.Agent({ keepAlive: true });
+
+  function PostHub(path, body, timeout) {
+    const { bind, host, port } = BindParts();
+    const headers = { "Content-Type": "application/json" };
+    const token = process.env.AMESH_TOKEN;
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return new Promise((resolve, reject) => {
+      const family = net.isIP(host);
+      const address = family === 6 ? `[${host}]` : host;
+      if (!family || process.env.AMESH_BIND === "" || !bind.startsWith(`${address}:`) ||
+          !/:\d+$/.test(bind) || port > 65535) {
+        throw new Error(`invalid AMESH_BIND: ${bind}`);
+      }
+      const failed = (error) => {
+        const reason = error.code === "ECONNREFUSED" || error.code === "ENETUNREACH"
+          ? "amesh daemon unreachable"
+          : "amesh hub response incomplete; outcome unknown";
+        reject(new Error(`${reason} at ${bind}: ${error.message}`));
+      };
+      const req = http.request({
+        host, port, path, method: "POST", headers, agent: hubAgent, signal: AbortSignal.timeout(timeout),
+      }, (res) => {
+        let text = "";
+        let bytes = 0;
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          bytes += Buffer.byteLength(chunk);
+          if (bytes > 1024 * 1024) res.destroy(new Error("hub response exceeds 1 MiB"));
+          else text += chunk;
+        });
+        res.on("error", failed);
+        res.on("end", () => {
+          if (res.statusCode >= 400) {
+            reject(new Error(text.trim() || `HTTP ${res.statusCode}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(text));
+          } catch (error) {
+            failed(error);
+          }
+        });
+      });
+      req.on("error", failed);
+      req.on("socket", (socket) => {
+        if (!socket.connecting) return;
+        const timer = setTimeout(() => req.destroy(new Error("connection timed out")), 2000);
+        socket.once("connect", () => clearTimeout(timer));
+        req.once("close", () => clearTimeout(timer));
+      });
+      req.end(JSON.stringify(body));
+    });
+  }
+
   function Cli(args) {
     return new Promise((resolve, reject) => {
       execFile(executable, args, { timeout: 15000 }, (error, stdout, stderr) => {
@@ -585,6 +640,12 @@ export default function AmeshHooks(pi) {
 
   async function Invoke(event, ctx) {
     const session = UseSession(ctx);
+    if (event === "work") {
+      if (!session) return {};
+      return PostHub("/activity", {
+        session_id: session, state: "work", source: "pi-work", ends_wait: false,
+      }, 1000);
+    }
     const payload = JSON.stringify({ session_id: session, cwd: ctx.cwd });
     return new Promise((resolve, reject) => {
       const args = ["hook", event, "--backend=pi"];
@@ -600,6 +661,7 @@ export default function AmeshHooks(pi) {
 
   function Drop() {
     dead = true;
+    hubAgent.destroy();
     clearTimeout(idleCheck);
     clearTimeout(verifyTimer);
     inflight = false;
@@ -1167,11 +1229,12 @@ export default function AmeshHooks(pi) {
     );
     tool(
       "notify_peer",
-      (params) => {
-        const args = ["peer", "notify", ...FromPeer()];
-        if (params.cross_circle) args.push("--cross-circle", "true");
-        return Cli([...args, "--", params.peer_name, params.message]);
-      },
+      async (params) => JSON.stringify(await PostHub("/notify", {
+        from_peer: selfId || process.env.AMESH_PEER_ID || "amesh-cli",
+        to_peer: params.peer_name,
+        message: params.message,
+        cross_circle: !!params.cross_circle,
+      }, 5000)),
     );
     for (const name of [
       "job_create",

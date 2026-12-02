@@ -214,6 +214,26 @@ fn hook_transport_loss_stays_successful() {
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hub.accepted.load(Ordering::SeqCst),
+        1,
+        "no health preflight or replay"
+    );
+}
+
+#[test]
+fn pi_prompt_starts_the_hub_after_a_refused_registration() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.id("cold-prompt");
+    let output = sandbox.run_text(
+        &["hook", "prompt", "--backend", "pi", "--peer-id", session],
+        &json!({"session_id": session, "cwd": sandbox.root}).to_string(),
+        &[],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["peer_id"], session);
+    assert_eq!(reply["inbox"], json!([]));
 }
 
 #[test]

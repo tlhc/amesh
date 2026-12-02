@@ -450,6 +450,51 @@ await test("every pi tool exposes the hub catalogue with Pi's caller and address
     assert.deepEqual(new Set(schema.required), required, `${name}: required arguments`);
   }
 });
+await test("notify and work use the hub directly", async (t) => {
+  const { createServer } = await import("node:http");
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text);
+    requests.push([req.url, req.headers.authorization, body]);
+    if (body.message === "lost") return res.destroy();
+    if (body.message === "denied") res.writeHead(403);
+    res.end(JSON.stringify(body.message === "denied" ? { error: "cross-circle denied" } : { ok: true, id: "n1" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const bind = process.env.AMESH_BIND;
+  t.after(() => {
+    process.env.AMESH_BIND = bind;
+    server.closeAllConnections();
+    server.close();
+  });
+  process.env.AMESH_BIND = `127.0.0.1:${server.address().port}`;
+  const isolated = source.replace(JSON.stringify(executable), JSON.stringify(join(cwd, "no-cli")));
+  const hooks = new Map(), tools = new Map();
+  (await import(`data:text/javascript;base64,${Buffer.from(isolated).toString("base64")}`)).default({
+    on: (name, handler) => hooks.set(name, handler),
+    registerTool: (tool) => tools.set(tool.name, tool),
+  });
+  t.after(() => hooks.get("session_shutdown")({}, context));
+  const notify = (message) => tools.get("amesh_notify_peer").execute("n", { peer_name: "worker", message, cross_circle: true });
+  await t.test("notify preserves its address, identity, authorization and response", async () => {
+    assert.deepEqual(JSON.parse((await notify("--ok")).content[0].text), { ok: true, id: "n1" });
+    const pin = JSON.parse(source.match(/^const peerId = (.+);$/m)[1]);
+    assert.deepEqual(requests.at(-1), ["/notify", `Bearer ${process.env.AMESH_TOKEN}`,
+      { from_peer: pin || process.env.AMESH_PEER_ID || "amesh-cli", to_peer: "worker", message: "--ok", cross_circle: true }]);
+  });
+  await t.test("notify surfaces rejection and never repeats an uncertain write", async () => {
+    await assert.rejects(notify("denied"), /cross-circle denied/);
+    await assert.rejects(notify("lost"), /outcome unknown/);
+    assert.equal(requests.filter(([, , body]) => body.message === "lost").length, 1);
+  });
+  await t.test("work reports the active session directly", async () => {
+    await hooks.get("agent_start")({}, context);
+    assert.deepEqual(requests.at(-1), ["/activity", `Bearer ${process.env.AMESH_TOKEN}`,
+      { session_id: context.sessionManager.getSessionId(), state: "work", source: "pi-work", ends_wait: false }]);
+  });
+});
 await test("the ask tool forwards watch and deadline flags", async () => {
   const ask = JSON.parse(
     (
@@ -1454,24 +1499,21 @@ await test("every connect reports activity again, so an ask to an idle pi reads 
 
 await test("a report that fails on connect is logged, never thrown", async () => {
   const state = InboxSession();
-  const { writeFileSync, chmodSync } = await import("node:fs");
-  const failing = `${cwd}/failing-report-amesh`;
-  writeFileSync(failing, `#!/bin/sh\n[ "$2" = work ] && { echo report-refused >&2; exit 1; }\nexec ${JSON.stringify(executable)} "$@"\n`);
-  chmodSync(failing, 0o755);
-  const text = source.split(JSON.stringify(executable)).join(JSON.stringify(failing));
-  const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);
-  const instance = InboxInstance(state, false, hooks);
+  const instance = InboxInstance(state);
+  const token = process.env.AMESH_TOKEN;
   const busy = { ...state.ctx, isIdle: () => false, hasPendingMessages: () => false };
   const from = ameshLogs.length;
   try {
     await instance.handlers.get("session_start")({}, busy);
     await waitCount(instance.sockets, 1, 2000);
+    process.env.AMESH_TOKEN = "refused-activity";
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     assert.ok(
-      await waitUntil(() => ameshLogs.slice(from).some((line) => line.includes("report-refused")), 5000),
+      await waitUntil(() => ameshLogs.slice(from).some((line) => line.includes("unauthorized")), 5000),
       "the refused work report is logged",
     );
   } finally {
+    process.env.AMESH_TOKEN = token;
     await instance.handlers.get("session_shutdown")({}, busy);
   }
 });

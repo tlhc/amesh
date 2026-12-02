@@ -4750,7 +4750,10 @@ fn hook(raw: &[String]) -> Result<()> {
         body["peer_id"] = json!(id.clone());
         body["name"] = json!(id);
     }
-    ensure_daemon();
+    let pi_prompt = backend == Backend::Pi && event == "UserPromptSubmit";
+    if !pi_prompt {
+        ensure_daemon();
+    }
     let claude = backend == Backend::ClaudeCode;
     /* every event registers the session, so any of them can move the name */
     if let Some(id) = claimed_peer_id(&args).filter(|id| claude && crate::hub::valid_peer_id(id)) {
@@ -4760,7 +4763,16 @@ fn hook(raw: &[String]) -> Result<()> {
             );
         }
     }
-    let registered = match request("POST", "/peers", Some(body)) {
+    let register = || request("POST", "/peers", Some(body.clone()));
+    let registered = match register() {
+        Err(error)
+            if pi_prompt
+                && error.to_string().starts_with(HUB_CONNECT_FAILED)
+                && bind_addr().is_ok_and(local_spawn_bind) =>
+        {
+            ensure_daemon();
+            register()?
+        }
         /* a hub this hook may start that does not answer would leave the session silent; the
         agent reads that it may be off the mesh in the context it is handed */
         Err(error)
