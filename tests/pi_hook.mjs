@@ -1945,40 +1945,49 @@ await test("a held ask past the retention window is closed with a failed ack", a
 
 await test("connect retries back off up to a cap instead of every second", async () => {
   InboxLog(cwd);
+  const probe = `
+export const delays = [];
+let retryPending = false;
+class WebSocket {
+  constructor() {
+    retryPending = true;
+    throw new Error("connect-backoff-probe");
+  }
+}
+function setTimeout(callback, delay, ...args) {
+  if (retryPending) {
+    retryPending = false;
+    delays.push(delay);
+  }
+  return globalThis.setTimeout(callback, delay, ...args);
+}`;
+  const { default: Hooks, delays } = await import(
+    `data:text/javascript;base64,${Buffer.from(source + probe).toString("base64")}`
+  );
+  const handlers = new Map();
+  const previousBase = process.env.AMESH_CONNECT_BACKOFF_MS;
+  const previousCap = process.env.AMESH_CONNECT_BACKOFF_MAX_MS;
   process.env.AMESH_CONNECT_BACKOFF_MS = "40";
   process.env.AMESH_CONNECT_BACKOFF_MAX_MS = "160";
-  const stamps = [];
-  const Native = globalThis.WebSocket;
-  globalThis.WebSocket = class {
-    constructor() {
-      stamps.push(performance.now());
-      throw new Error("connect-backoff-probe");
-    }
-  };
-  const handlers = new Map();
   try {
-    AmeshHooks({
+    Hooks({
       on(event, handler) { handlers.set(event, handler); },
       sendMessage() {},
       sendUserMessage() {},
       registerTool() {},
     });
     await handlers.get("session_start")({}, { ...context, cwd });
-    assert.equal(
-      await waitUntil(() => stamps.length >= 4, 5000),
-      true,
-      "the retry loop keeps trying",
-    );
-    const gaps = stamps.slice(1).map((at, i) => at - stamps[i]);
-    assert.ok(gaps[0] <= 60, `the first retry waits for the backoff base (${gaps.join(",")})`);
-    assert.ok(gaps[1] >= gaps[0] * 0.9, `the second wait grows (${gaps.join(",")})`);
-    assert.ok(gaps.length < 3 || gaps[2] >= gaps[1] * 0.9, `the third wait grows (${gaps.join(",")})`);
-    assert.ok(Math.max(...gaps) <= 200, `the wait stays capped (${gaps.join(",")})`);
-    await handlers.get("session_shutdown")({}, { ...context, cwd });
+    assert.ok(await waitUntil(() => delays.length >= 5, 5000), "five retries were scheduled");
+    for (const [i, nominal] of [40, 80, 160, 160, 160].entries()) {
+      assert.ok(delays[i] >= nominal / 2 && delays[i] <= nominal,
+        `retry ${i + 1} scheduled ${delays[i]} ms, expected ${nominal / 2} to ${nominal} ms`);
+    }
   } finally {
-    globalThis.WebSocket = Native;
-    delete process.env.AMESH_CONNECT_BACKOFF_MS;
-    delete process.env.AMESH_CONNECT_BACKOFF_MAX_MS;
+    if (previousBase === undefined) delete process.env.AMESH_CONNECT_BACKOFF_MS;
+    else process.env.AMESH_CONNECT_BACKOFF_MS = previousBase;
+    if (previousCap === undefined) delete process.env.AMESH_CONNECT_BACKOFF_MAX_MS;
+    else process.env.AMESH_CONNECT_BACKOFF_MAX_MS = previousCap;
+    await handlers.get("session_shutdown")({}, { ...context, cwd });
   }
 });
 
