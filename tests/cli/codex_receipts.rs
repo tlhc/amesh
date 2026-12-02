@@ -1015,6 +1015,7 @@ fn replay_after_first_beat(
         tokio::sync::mpsc::UnboundedSender<Value>,
         mpsc::Receiver<String>,
         mpsc::Receiver<Value>,
+        &mut Child,
     ),
 ) {
     use axum::{
@@ -1104,7 +1105,7 @@ fn replay_after_first_beat(
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }).abort_handle()
     });
-    let _drainer = KillChild(Some(
+    let mut drainer = KillChild(Some(
         sandbox
             .command()
             .args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
@@ -1114,7 +1115,7 @@ fn replay_after_first_beat(
             .unwrap(),
     ));
     first_beat.recv_timeout(Duration::from_secs(5)).unwrap();
-    run(frames, submissions, receipts);
+    run(frames, submissions, receipts, drainer.0.as_mut().unwrap());
     server.abort();
 }
 
@@ -1124,7 +1125,8 @@ fn ws_frames() -> Value {
 
 #[test]
 fn codex_websocket_frame_sequence() {
-    replay_after_first_beat("1", Arc::new(|_| None), |frames, submissions, receipts| {
+    let driver: AppDriver = Arc::new(|_| None);
+    replay_after_first_beat("1", driver, |frames, submissions, receipts, drainer| {
         let fixture = ws_frames();
         let handover = |kind: &str, session: &str| {
             let mut frame = fixture[kind].clone();
@@ -1163,12 +1165,13 @@ fn codex_websocket_frame_sequence() {
         received("th1", "evt_next_owner");
 
         frames.send(fixture["displaced"].clone()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !frames.is_closed() {
-            assert!(
-                Instant::now() < deadline,
-                "displaced drainer must disconnect"
-            );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = drainer.try_wait().unwrap() {
+                assert!(status.success(), "displaced drainer exited with {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "displaced drainer must exit");
             std::thread::sleep(Duration::from_millis(25));
         }
     });
@@ -1187,7 +1190,7 @@ fn cold_replay_starts_lookup_after_the_first_beat() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions, _| {
+    replay_after_first_beat("60", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
         lookup
             .recv_timeout(Duration::from_secs(5))
@@ -1214,7 +1217,7 @@ fn cold_replay_keeps_new_messages_behind_an_incomplete_lookup() {
         }
         None
     });
-    replay_after_first_beat("1", driver, |frames, submissions, _| {
+    replay_after_first_beat("1", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
         frames.send(replay_frame("newer", false)).unwrap();
         assert!(
@@ -1331,7 +1334,7 @@ fn cold_replay_ignores_a_repeat_of_a_parked_record() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions, _| {
+    replay_after_first_beat("60", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
         lookups.recv_timeout(Duration::from_secs(5)).unwrap();
         frames.send(replay_frame("older", true)).unwrap();
