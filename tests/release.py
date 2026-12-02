@@ -221,7 +221,7 @@ class ReleaseTests(unittest.TestCase):
             git.return_value.returncode = 0
             body = release.release_body([previous], "v0.1.100", sha)
         notes.assert_called_once_with(base, sha, require_summary=False)
-        self.assertIn(f"[Compare](/tlhc/amesh/compare/{base}...{sha})\n\n---\n\n", body)
+        self.assertIn(f"[Compare](https://github.com/tlhc/amesh/compare/{base}...{sha})\n\n---\n\n", body)
 
     def test_missing_archive_keeps_release_private(self):
         sha = "a" * 40

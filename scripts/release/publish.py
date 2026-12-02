@@ -185,7 +185,7 @@ def release_body(entries, tag, sha, *, require_summary=False):
         f"Release commit: {commit_link(sha)}"
     )
     if base:
-        english += f"\n\n[Compare](/{os.environ['GITHUB_REPOSITORY']}/compare/{base}...{sha})"
+        english += f"\n\n[Compare](https://github.com/{os.environ['GITHUB_REPOSITORY']}/compare/{base}...{sha})"
     chinese = (
         f"{chinese}\n\n**安装**\n\n{command}\n\n"
         "支持 Linux x86_64 和 arm64（glibc 2.35 基线），以及 macOS 15 及以上版本的 x86_64 和 arm64。\n\n"
