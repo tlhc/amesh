@@ -2255,6 +2255,154 @@ async fn mcp_job_create_rejects_malformed_dependencies() {
 }
 
 #[tokio::test]
+async fn job_acks_dispatch_dependents_before_the_periodic_tick() {
+    let f = team("one", &["boss", "w"]).await;
+    let first = f
+        .job(json!({"title":"first","assigned_peer":"w","from_peer":"boss"}))
+        .await;
+    let second = f
+        .job(json!({"title":"second","assigned_peer":"w","from_peer":"boss"}))
+        .await;
+    let child = f.job(json!({"title":"child","assigned_peer":"w","from_peer":"boss","depends_on":[first, second]})).await;
+    let scheduler = run_scheduler(f.0.clone(), Duration::from_secs(60), || {});
+    tokio::pin!(scheduler);
+
+    // Both ACKs arrive before the scheduler starts waiting.
+    for (id, reply) in [(&first, "one result"), (&second, "another result")] {
+        assert_eq!(
+            f.ack(
+                &f.ask_id(id).await,
+                json!({"from_peer":"w","message":reply})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(f.row(&first).await.state, "done");
+    assert_eq!(f.row(&second).await.state, "done");
+    let cid = f.ask_id(&child).await;
+    let sent = f.ask(&cid).await;
+    assert!(sent.text.contains("one result") && sent.text.contains("another result"));
+    assert_eq!(
+        f.inbox("w")
+            .await
+            .iter()
+            .filter(|event| event["correlation_id"] == cid)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn only_committed_job_acks_wake_the_scheduler() {
+    let f = team("one", &["boss", "w"]).await;
+    let wakes = f.0.inner.lock().await.job_acks.clone();
+    let ordinary = f.open_ask("boss", "w").await;
+    assert_eq!(
+        f.ack(&ordinary, json!({"from_peer":"w"})).await.0,
+        StatusCode::OK
+    );
+    assert!(futures_util::poll!(std::pin::pin!(wakes.notified())).is_pending());
+
+    let parent = f
+        .job(json!({"title":"parent","assigned_peer":"w","from_peer":"boss"}))
+        .await;
+    let child = f
+        .job(json!({"title":"child","assigned_peer":"w","from_peer":"boss","depends_on":[parent]}))
+        .await;
+    let cid = f.ask_id(&parent).await;
+    let answer = json!({"from_peer":"w","message":"cannot finish","failed":true});
+    {
+        let hub = f.0.inner.lock().await;
+        hub.db.execute_batch("CREATE TEMP TRIGGER reject_ack BEFORE UPDATE OF open ON asks WHEN OLD.open = 1 AND NEW.open = 0 BEGIN SELECT RAISE(ABORT,'ack failed'); END;").unwrap();
+    }
+    assert_eq!(
+        f.ack(&cid, answer.clone()).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(f.ask(&cid).await.open);
+    assert!(futures_util::poll!(std::pin::pin!(wakes.notified())).is_pending());
+    f.0.inner
+        .lock()
+        .await
+        .db
+        .execute_batch("DROP TRIGGER reject_ack")
+        .unwrap();
+
+    let scheduler = run_scheduler(f.0.clone(), Duration::from_secs(60), || {});
+    tokio::pin!(scheduler);
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(f.ack(&cid, answer.clone()).await.0, StatusCode::OK);
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(f.row(&parent).await.state, "failed");
+    assert!(f.row(&child).await.ask_id.is_none());
+    assert_eq!(f.ack(&cid, answer).await.0, StatusCode::OK);
+    assert!(futures_util::poll!(std::pin::pin!(wakes.notified())).is_pending());
+}
+
+#[tokio::test]
+async fn job_ack_wakeups_leave_the_periodic_tick_armed() {
+    let f = Fixture::new();
+    let wakes = f.0.inner.lock().await.job_acks.clone();
+    let ticks = Notify::new();
+    let scheduler = run_scheduler(f.0.clone(), Duration::from_millis(50), || {
+        ticks.notify_one()
+    });
+    let burst = async {
+        loop {
+            wakes.notify_one();
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = scheduler => panic!("scheduler stopped"),
+        _ = burst => unreachable!(),
+        tick = tokio::time::timeout(Duration::from_secs(5), ticks.notified()) => tick.expect("ACKs starved the periodic tick"),
+    }
+}
+
+#[tokio::test]
+async fn periodic_pass_recovers_a_committed_job_ack_after_restart() {
+    let path = TempState::new("committed-job-ack");
+    let f = Fixture::open(path.to_path_buf());
+    f.peer("boss", "one").await;
+    f.peer("w", "one").await;
+    let a = f
+        .job(json!({"title":"parent","assigned_peer":"w","from_peer":"boss"}))
+        .await;
+    let b = f
+        .job(json!({"title":"child","assigned_peer":"w","from_peer":"boss","depends_on":[a]}))
+        .await;
+    assert_eq!(
+        f.ack(
+            &f.ask_id(&a).await,
+            json!({"from_peer":"w","message":"saved"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    drop(f);
+    let f = Fixture::open(path.to_path_buf());
+    let wakes = f.0.inner.lock().await.job_acks.clone();
+    assert!(futures_util::poll!(std::pin::pin!(wakes.notified())).is_pending());
+    assert!(f.row(&b).await.ask_id.is_none());
+    let ticks = Notify::new();
+    let scheduler = run_scheduler(f.0.clone(), Duration::from_millis(5), || ticks.notify_one());
+    tokio::pin!(scheduler);
+    tokio::select! {
+        _ = &mut scheduler => panic!("scheduler stopped"),
+        tick = tokio::time::timeout(Duration::from_secs(5), ticks.notified()) => tick.expect("periodic recovery"),
+    }
+    let cid = f.ask_id(&b).await;
+    assert!(f.ask(&cid).await.text.contains("saved"));
+    f.advance().await;
+    assert_eq!(f.ask_id(&b).await, cid);
+}
+
+#[tokio::test]
 async fn running_job_survives_restart() {
     let path = TempState::new("jobs-restart");
     let (a, cid) = {

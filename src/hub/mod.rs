@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -81,6 +81,7 @@ struct Hub {
     waiter subscribes while it holds the lock and wakes on the next one, one that lands
     before it starts waiting included */
     changes: watch::Sender<u64>,
+    job_acks: Arc<Notify>,
     /* what each runtime last said it is doing, by peer_id. Memory only: after a restart
     nobody knows until the runtime reports again, and unknown is the honest answer */
     activity: HashMap<String, Activity>,
@@ -1177,6 +1178,7 @@ impl Hub {
             config: load_config(path),
             epoch: Uuid::new_v4().simple().to_string(),
             changes: watch::channel(0).0,
+            job_acks: Default::default(),
             activity: HashMap::new(),
             mcp_servers: disk.mcp_servers,
         })
@@ -1885,14 +1887,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = crate::cli::refresh_opencode_plugin() {
         eprintln!("amesh: could not refresh OpenCode plugin: {error}");
     }
-    let sched_app = app.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            tick_schedules(&sched_app).await;
-            let mut hub = sched_app.inner.lock().await;
-            advance_jobs(&mut hub);
-            advance_asks(&mut hub, now_unix());
+    tokio::spawn(run_scheduler(
+        app.clone(),
+        Duration::from_secs(1),
+        move || {
             #[cfg(unix)]
             if let Some((seen, path)) = &mut binary {
                 if let Some(now) = binary_identity(path).filter(|now| now != seen) {
@@ -1900,8 +1898,8 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     restart_on(path);
                 }
             }
-        }
-    });
+        },
+    ));
     if let Some(dir) = crate::cli::pi_inbox_dir(&app.state_path) {
         let _ = PI_INBOX.set(dir);
     }
@@ -2882,6 +2880,11 @@ async fn ack_ask(
         "failed": req.failed,
     });
     persist_then_deliver(&mut hub, &ask.from_peer, event, now)?;
+    if hub.jobs.values().any(|job| {
+        job.dispatch && job.state == "running" && job.ask_id.as_deref() == Some(&req.correlation_id)
+    }) {
+        hub.job_acks.notify_one();
+    }
     Ok(Json(
         json!({"ok": true, "correlation_id": req.correlation_id}),
     ))
@@ -5447,6 +5450,27 @@ fn dispatch_job(hub: &mut Hub, id: &str, now: u64, events: &mut Vec<Value>) -> O
         job.nudge_at = Some(nudge_at);
     }
     Some(())
+}
+
+async fn run_scheduler(app: App, period: Duration, mut after_tick: impl FnMut()) {
+    let job_acks = app.inner.lock().await.job_acks.clone();
+    loop {
+        // A burst of ACKs must not postpone the regular schedule and watch checks.
+        let tick = tokio::time::sleep(period);
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut tick => break,
+                _ = job_acks.notified() => advance_jobs(&mut *app.inner.lock().await),
+            }
+        }
+        tick_schedules(&app).await;
+        let mut hub = app.inner.lock().await;
+        advance_jobs(&mut hub);
+        advance_asks(&mut hub, now_unix());
+        after_tick();
+    }
 }
 
 /* Jobs move here, in one pass under one lock. Settling comes first, so a job whose

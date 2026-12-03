@@ -26,6 +26,7 @@ fn hub() -> Hub {
         config: Config::default(),
         epoch: String::new(),
         changes: tokio::sync::watch::channel(0).0,
+        job_acks: Default::default(),
         activity: HashMap::new(),
     }
 }
