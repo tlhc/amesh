@@ -1,6 +1,8 @@
 /* amesh-plugin:opencode:v1 */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import http from "node:http";
+import net from "node:net";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as Delay } from "node:timers/promises";
@@ -60,6 +62,9 @@ export default {
     env.AMESH_BACKEND = "opencode";
     env.AMESH_BIND = env.AMESH_BIND || configuredBind;
     if (env.AMESH_STATE) env.AMESH_STATE = resolve(env.AMESH_STATE);
+    /* activity reports ride one kept-alive socket to the hub instead of a CLI run per
+    event; the agent lives for the plugin's lifetime and Cleanup closes it */
+    const hubAgent = new http.Agent({ keepAlive: true });
     const location = await realpath(ctx.location.directory);
     const Log = (error) => {
       if (stop.signal.aborted) return;
@@ -205,6 +210,92 @@ export default {
       });
     }
 
+    function BindParts() {
+      /* one anchored form, [v6]:port or v4:port with nothing extra around it; the port
+      stays its decimal string, so a 0 can never become node:http's default 80 */
+      const match = /^(?:\[([^\]]+)\]|([^:\[\]]+)):(\d+)$/.exec(
+        env.AMESH_BIND,
+      );
+      if (!match) return;
+      const host = match[1] ?? match[2];
+      if (match[1] ? !net.isIPv6(host) : !net.isIPv4(host)) return;
+      if (!(+match[3] >= 1 && +match[3] <= 65535)) return;
+      return { bind: env.AMESH_BIND, host, port: match[3] };
+    }
+
+    function PostHub(root, path, body, timeout, signal) {
+      const parts = BindParts();
+      const headers = { "Content-Type": "application/json" };
+      if (env.AMESH_TOKEN) headers.Authorization = `Bearer ${env.AMESH_TOKEN}`;
+      return new Promise((resolve, reject) => {
+        /* the bind must name a literal IP and port exactly, so neither the body nor the
+        token can travel anywhere but the address the hub was configured on */
+        const { bind, host, port } = parts ?? {};
+        if (!parts) {
+          reject(new Error(`invalid AMESH_BIND: ${env.AMESH_BIND}`));
+          return;
+        }
+        const failed = (error) => {
+          const diagnosis =
+            error.code === "ECONNREFUSED" || error.code === "ENETUNREACH"
+              ? "amesh daemon unreachable"
+              : "amesh hub response incomplete; outcome unknown";
+          reject(
+            new Error(`${diagnosis} at ${bind}: ${error.message}`, { cause: error }),
+          );
+        };
+        const payload = JSON.stringify(body);
+        const limit = path === "/mcp" ? 16 * 1024 * 1024 : 1024 * 1024;
+        if (path === "/mcp" && Buffer.byteLength(payload) + 1 > limit) {
+          reject(new Error("MCP input exceeds 16 MiB"));
+          return;
+        }
+        const request = http.request(
+          {
+            host,
+            port,
+            path,
+            method: "POST",
+            headers,
+            agent: hubAgent,
+            signal: AbortSignal.any([
+              stop.signal,
+              root.stop.signal,
+              AbortSignal.timeout(timeout),
+              ...(signal ? [signal] : []),
+            ]),
+          },
+          (response) => {
+            let text = "";
+            let bytes = 0;
+            response.setEncoding("utf8");
+            response.on("data", (chunk) => {
+              bytes += Buffer.byteLength(chunk);
+              if (bytes > limit)
+                response.destroy(new Error("hub response exceeds size limit"));
+              else text += chunk;
+            });
+            response.on("error", failed);
+            response.on("end", () => {
+              if (response.statusCode >= 400) {
+                reject(
+                  new Error(text.trim() || `HTTP ${response.statusCode}`),
+                );
+                return;
+              }
+              try {
+                resolve(JSON.parse(text));
+              } catch (error) {
+                failed(error);
+              }
+            });
+          },
+        );
+        request.on("error", failed);
+        request.end(payload);
+      });
+    }
+
     function Activity(root, state, reason, check = false) {
       if (!check) root.last = { state, reason };
       root.activity = root.activity
@@ -212,12 +303,13 @@ export default {
         .then(async () => {
           if (stop.signal.aborted || root.stop.signal.aborted || !root.peerID)
             return;
-          await Exec(
-            root,
-            ["hook", state, "--backend=opencode"],
-            { session_id: `opencode:${root.id}`, reason, check },
-            12000,
-          );
+          await PostHub(root, "/activity", {
+            session_id: `opencode:${root.id}`,
+            state,
+            source: "opencode-event",
+            reason: reason ?? null,
+            check,
+          }, 1000);
         })
         .catch(Log);
       return root.activity;
@@ -564,6 +656,7 @@ export default {
             }),
         );
         stop.abort();
+        hubAgent.destroy();
         for (const root of roots.values()) Terminate(root, "plugin cleanup");
         for (const child of children) child.kill();
         await Promise.race([
@@ -648,28 +741,36 @@ export default {
               async execute(input, context) {
                 const root = Root(await Resolve(context.sessionID));
                 await Join(root, !root.peerID);
-                const output = await Exec(
-                  root,
-                  ["mcp", "--peer-id", root.peerID],
-                  {
-                    jsonrpc: "2.0",
-                    id: 1,
-                    method: "tools/call",
-                    params: { name: definition.name, arguments: input },
-                  },
-                  definition.name === "amesh_wait" ? 65000 : 15000,
-                  context.signal,
-                );
+                if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input)))
+                  throw new Error("tool arguments must be an object");
+                const name = definition.name;
+                const args = { ...input, from_peer: root.peerID };
+                if (name === "amesh_whoami") args.peer_id = root.peerID;
+                const call = {
+                  jsonrpc: "2.0", id: 1, method: "tools/call",
+                  params: { name, arguments: args },
+                };
+                const secs = args.timeout_seconds;
+                const timeout = name === "amesh_wait"
+                  ? (10 + Math.min(Number.isInteger(secs) && secs >= 0 ? secs : 45, 50)) * 1000
+                  : 5000;
                 let reply;
                 try {
-                  reply = JSON.parse(output.split("\n").at(-1));
-                  if (!reply || typeof reply !== "object")
-                    throw new Error("invalid reply");
-                } catch {
-                  throw new Error(
-                    "amesh tool returned invalid JSON; committed outcome may be unknown",
-                  );
+                  reply = await PostHub(root, "/mcp", call, timeout, context.signal);
+                } catch (error) {
+                  // Connection refusal precedes delivery. The CLI can start a missing local hub.
+                  if (error.cause?.code !== "ECONNREFUSED" || error.cause.syscall !== "connect")
+                    throw error;
+                  const output = await Exec(root, ["mcp", "--peer-id", root.peerID], call,
+                    name === "amesh_wait" ? 65000 : 15000, context.signal);
+                  try {
+                    reply = JSON.parse(output);
+                  } catch {
+                    throw new Error("amesh tool returned invalid JSON; committed outcome may be unknown");
+                  }
                 }
+                if (reply?.jsonrpc !== "2.0" || reply.id !== call.id)
+                  throw new Error("invalid MCP response; committed outcome may be unknown");
                 if (reply.error || reply.result?.isError)
                   throw new Error(
                     reply.error?.message ??

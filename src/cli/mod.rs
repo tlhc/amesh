@@ -477,9 +477,9 @@ fn mcp(raw: &[String]) -> Result<()> {
         None
     };
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let mut wait: Option<McpWait> = None;
     let mut line = String::new();
-    let result = (|| loop {
+    let result: Result<()> = (|| loop {
         line.clear();
         let bytes = (&mut input)
             .take(16 * 1024 * 1024 + 1)
@@ -492,6 +492,9 @@ fn mcp(raw: &[String]) -> Result<()> {
         }
         if line.trim().is_empty() {
             continue;
+        }
+        if wait.as_ref().is_some_and(McpWait::finished) {
+            wait.take().unwrap().join()?;
         }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(message) => deferred
@@ -508,15 +511,19 @@ fn mcp(raw: &[String]) -> Result<()> {
                 .flatten()
                 .or_else(|| {
                     let me = current_peer(&identity).or_else(|| claimed.clone());
-                    forward_mcp(message, me.as_deref(), &derived, &cwd, backend)
+                    forward_mcp(message, me.as_deref(), &derived, &cwd, backend, &mut wait)
                 }),
             Err(error) => Some(rpc_error(Value::Null, -32700, &error.to_string())),
         };
         if let Some(response) = response {
-            writeln!(output, "{response}")?;
-            output.flush()?;
+            write_mcp_response(&response)?;
         }
     })();
+    // A one-shot client closes stdin before reading its reply. A cancelled wait owes none.
+    let waited = wait
+        .filter(|wait| result.is_ok() && !wait.cancelled())
+        .map(McpWait::join)
+        .transpose();
     stop.store(true, Ordering::Relaxed);
     let _ = wake_tx.send(());
     if let Ok(mut slot) = ws_child.lock() {
@@ -529,7 +536,9 @@ fn mcp(raw: &[String]) -> Result<()> {
         let _ = thread.join();
     }
     drop(wake_tx);
-    result
+    result?;
+    waited?;
+    Ok(())
 }
 
 fn keep_drainer(
@@ -778,12 +787,75 @@ fn resolve_registered_peer(derived: &str, cwd: &Path, backend: &str) -> String {
     }
 }
 
+fn write_mcp_response(response: &Value) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    writeln!(output, "{response}")?;
+    output.flush()
+}
+
+enum WaitReply {
+    Pending,
+    Cancelled,
+    Finished,
+}
+
+struct McpWait {
+    id: Value,
+    reply: Arc<Mutex<WaitReply>>,
+    thread: std::thread::JoinHandle<io::Result<()>>,
+}
+
+impl McpWait {
+    fn start(id: Value, message: Value) -> io::Result<Self> {
+        let reply = Arc::new(Mutex::new(WaitReply::Pending));
+        let state = reply.clone();
+        let thread = std::thread::Builder::new()
+            .name("mcp-wait".into())
+            .spawn(move || {
+                let response = send_mcp(message);
+                let mut state = state.lock().unwrap();
+                let send = matches!(*state, WaitReply::Pending);
+                *state = WaitReply::Finished;
+                drop(state);
+                if let Some(response) = response.filter(|_| send) {
+                    write_mcp_response(&response)?;
+                }
+                Ok(())
+            })?;
+        Ok(Self { id, reply, thread })
+    }
+
+    fn finished(&self) -> bool {
+        matches!(*self.reply.lock().unwrap(), WaitReply::Finished)
+    }
+
+    fn cancelled(&self) -> bool {
+        matches!(*self.reply.lock().unwrap(), WaitReply::Cancelled)
+    }
+
+    fn cancel(&self, id: &Value) {
+        if *id == self.id {
+            let mut state = self.reply.lock().unwrap();
+            if matches!(*state, WaitReply::Pending) {
+                *state = WaitReply::Cancelled;
+            }
+        }
+    }
+
+    fn join(self) -> io::Result<()> {
+        self.thread
+            .join()
+            .map_err(|_| io::Error::other("MCP wait worker panicked"))?
+    }
+}
+
 fn forward_mcp(
     mut message: Value,
     claimed: Option<&str>,
     derived: &str,
     cwd: &Path,
     backend: &str,
+    wait: &mut Option<McpWait>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
     if message["jsonrpc"] != "2.0"
@@ -794,6 +866,12 @@ fn forward_mcp(
     {
         return Some(rpc_error(Value::Null, -32600, "Invalid JSON-RPC request"));
     }
+    if id.is_none() && message["method"] == "notifications/cancelled" {
+        if let Some(active) = wait {
+            active.cancel(&message["params"]["requestId"]);
+        }
+        return None;
+    }
     if message["method"] == "tools/call" {
         let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) else {
             return id.map(|id| rpc_error(id, -32602, "tools/call requires object params"));
@@ -802,6 +880,7 @@ fn forward_mcp(
             return id.map(|id| rpc_error(id, -32602, "tools/call requires a tool name"));
         };
         let whoami = name == "amesh_whoami";
+        let long_wait = name == "amesh_wait";
         let Some(arguments) = params
             .entry("arguments")
             .or_insert_with(|| json!({}))
@@ -816,7 +895,29 @@ fn forward_mcp(
         if whoami {
             arguments.insert("peer_id".into(), json!(peer_id));
         }
+        if long_wait {
+            let id = id?;
+            if wait.is_some() {
+                return Some(rpc_error(
+                    id,
+                    -32000,
+                    "another amesh_wait is in progress; use amesh_watch for additional asks",
+                ));
+            }
+            return match McpWait::start(id.clone(), message) {
+                Ok(active) => {
+                    *wait = Some(active);
+                    None
+                }
+                Err(err) => Some(rpc_error(id, -32000, &err.to_string())),
+            };
+        }
     }
+    send_mcp(message)
+}
+
+fn send_mcp(message: Value) -> Option<Value> {
+    let id = message.get("id").cloned();
     match request("POST", "/mcp", Some(message)) {
         Ok(response) => id.map(|_| response),
         Err(error) => {
@@ -3841,10 +3942,12 @@ async fn hook_ws_once(
     let mut warned = false;
     let mut drive = false;
     let mut check_idle = false;
+    let mut early_receipt = false;
     let mut last_ping = Value::Null;
     let mut beat = tokio::time::interval(Duration::from_secs(env_secs("AMESH_WS_BEAT_SECS", 10)));
     loop {
         let wake = retry.wake_at(Instant::now());
+        let early_at = delivery.early_check_at();
         tokio::select! {
             msg = ws.next() => {
                 let Some(msg) = msg else { return Ok((false, greeted)); };
@@ -3967,6 +4070,18 @@ async fn hook_ws_once(
             } => {
                 beat.reset_immediately();
             }
+            _ = async {
+                match early_at {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                delivery.consume_early_deadline();
+                if uses_app_server {
+                    drive = true;
+                    early_receipt = true;
+                }
+            }
             _ = beat.tick() => {
                 if !greeted {
                     continue;
@@ -3994,6 +4109,7 @@ async fn hook_ws_once(
             _ = std::future::ready(()), if drive && greeted => {
                 drive = false;
                 let check_idle = std::mem::take(&mut check_idle);
+                let early = std::mem::take(&mut early_receipt) && !check_idle;
                 if app.is_none() && retry.due(Instant::now()) {
                     app = app_connect(peer_id, owner.as_deref(), &mut unloaded_thread).await;
                     if app.is_none() {
@@ -4007,7 +4123,7 @@ async fn hook_ws_once(
                     if delivery.bind(&sink.thread_id) {
                         accepted.clear();
                     }
-                    let (state, acked, more) = delivery.flush(sink, queued, check_idle).await;
+                    let (state, acked, more) = delivery.flush(sink, queued, check_idle, early).await;
                     drive = more;
                     if !acked.is_empty() {
                         retry.landed();

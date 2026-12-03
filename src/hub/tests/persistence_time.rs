@@ -490,3 +490,165 @@ fn legacy_json_beside_an_existing_database_keeps_its_jobs_without_peers() {
     );
     assert!(!hub.jobs.contains_key("old"), "ignore the old JSON");
 }
+
+fn recv_rows(hub: &Hub, id: &str) -> i64 {
+    hub.db
+        .query_row(
+            "SELECT COUNT(*) FROM recv_peers WHERE peer_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_proven_live_readers_pending_read_writes_nothing() {
+    let (app, hub, _path) = test_app_with_hub();
+    let _rx = recv_peer(&mut *hub.lock().await, "w");
+    let (status, _) = json_req(
+        app.clone(),
+        "POST",
+        "/peers",
+        json!({"name": "boss", "peer_id": "boss", "backend": "pi", "circle": "default"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "w", "text": "q"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ask}");
+    let held = hub.lock().await;
+    held.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    let before = *held.changes.borrow();
+    drop(held);
+    let (status, read) = json_req(app, "GET", "/asks/pending?peer_id=w", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "the read needs no write: {read}");
+    assert_eq!(read["asks"][0]["correlation_id"], ask["correlation_id"]);
+    assert_eq!(read["inbox"], json!([]));
+    assert_eq!(read["lease"], Value::Null);
+    let hub = hub.lock().await;
+    assert_eq!(
+        *hub.changes.borrow(),
+        before,
+        "a read that changes nothing wakes no waiter"
+    );
+    assert_eq!(hub.inbox.count("w"), 1, "the socket copy stays owed");
+}
+
+#[tokio::test]
+async fn a_live_reader_with_an_unproven_backlog_still_writes_its_read() {
+    let (app, hub, _path) = test_app_with_hub();
+    let _rx = {
+        let mut hub = hub.lock().await;
+        let rx = recv_peer(&mut hub, "w");
+        hub.owed.insert(
+            "w".into(),
+            Owed {
+                since: now_unix(),
+                owner: "A".into(),
+            },
+        );
+        persist(&mut hub).unwrap();
+        hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+        rx
+    };
+    let (status, _) = json_req(app, "GET", "/asks/pending?peer_id=w", json!({})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn a_failed_write_makes_a_live_readers_pending_read_repair_the_disk() {
+    let (app, hub, path) = test_app_with_hub();
+    let _rx = {
+        let mut hub = hub.lock().await;
+        let rx = recv_peer(&mut hub, "w");
+        /* the row predates this connection's promise to acknowledge; a rollback puts the live
+        receiver back into memory only */
+        hub.recv_known.remove("w");
+        persist(&mut hub).unwrap();
+        hub.recv_known.insert("w".into());
+        hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(persist_ok(&mut hub).is_err());
+        assert!(hub.recv_known.contains("w"));
+        assert_eq!(recv_rows(&hub, "w"), 0);
+        rx
+    };
+    for attempt in 1..=2 {
+        let (status, _) = json_req(app.clone(), "GET", "/asks/pending?peer_id=w", json!({})).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "read {attempt} retries the write"
+        );
+    }
+    let held = hub.lock().await;
+    held.db.execute_batch("PRAGMA query_only = OFF").unwrap();
+    let before = *held.changes.borrow();
+    drop(held);
+    let (status, _) = json_req(app.clone(), "GET", "/asks/pending?peer_id=w", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*hub.lock().await.changes.borrow(), before + 1);
+    assert_eq!(recv_rows(&*hub.lock().await, "w"), 1);
+    let (status, _) = json_req(app, "GET", "/asks/pending?peer_id=w", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        *hub.lock().await.changes.borrow(),
+        before + 1,
+        "once the disk is repaired the read needs no write"
+    );
+    assert!(Hub::open(&path).unwrap().recv_known.contains("w"));
+}
+
+#[tokio::test]
+async fn a_failed_close_keeps_its_record_until_a_live_readers_read_writes_it() {
+    let (mut hub, path) = undelivered_hub();
+    let _rx = recv_peer(&mut hub, "w");
+    persist(&mut hub).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    hub.sockets.insert("worker".into(), (1, tx));
+    hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    let record = QueuedRecord::new(json!({"type":"notify"}), 17);
+    let state = App {
+        inner: Arc::new(Mutex::new(hub)),
+        token: None,
+        state_path: path.to_path_buf(),
+    };
+    close_connection(
+        &state,
+        "worker",
+        1,
+        false,
+        rx,
+        vec![Outbound::Record(record.clone())],
+    )
+    .await;
+    assert!(state.inner.lock().await.unwritten.is_some());
+    let app = router(state.clone());
+    for attempt in 1..=2 {
+        let (status, _) = json_req(app.clone(), "GET", "/asks/pending?peer_id=w", json!({})).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "read {attempt} retries the unwritten change"
+        );
+        assert_eq!(
+            state.inner.lock().await.inbox.records("worker"),
+            std::slice::from_ref(&record)
+        );
+    }
+    state
+        .inner
+        .lock()
+        .await
+        .db
+        .execute_batch("PRAGMA query_only = OFF")
+        .unwrap();
+    let (status, _) = json_req(app, "GET", "/asks/pending?peer_id=w", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.inner.lock().await.unwritten.is_none());
+    assert_eq!(Hub::open(&path).unwrap().inbox.records("worker"), &[record]);
+}

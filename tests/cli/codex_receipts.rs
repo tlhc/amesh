@@ -6,6 +6,8 @@ struct History {
     status: Option<&'static str>,
     client_ids: Vec<String>,
     record_accepted: bool,
+    index_delay: Option<Duration>,
+    indexing: Vec<(Instant, String)>,
     hidden_page: bool,
     failed: bool,
     long_history: bool,
@@ -115,6 +117,15 @@ impl Probe {
                                 json!({"error":{"code":-32603,"message":"history temporarily unavailable"}}),
                             );
                         }
+                        let now = Instant::now();
+                        let history = &mut *history;
+                        history.indexing.retain(|(at, id)| {
+                            if *at > now {
+                                return true;
+                            }
+                            history.client_ids.push(id.clone());
+                            false
+                        });
                         let params = &req["params"];
                         let scoped_replay =
                             params["sortDirection"] == "desc" && params["turnId"].is_string();
@@ -170,7 +181,13 @@ impl Probe {
                     "turn/start" | "turn/steer" => {
                         let reply = submit(req);
                         if history.record_accepted && reply.get("result").is_some() {
-                            history.client_ids.push(client_id(req));
+                            if let Some(delay) = history.index_delay {
+                                history
+                                    .indexing
+                                    .push((Instant::now() + delay, client_id(req)));
+                            } else {
+                                history.client_ids.push(client_id(req));
+                            }
                         }
                         Some(reply)
                     }
@@ -1526,5 +1543,170 @@ fn parked_replay_continues_a_partial_scan_on_the_next_beat() {
         reads[4],
         reads[0] + 1,
         "partial scan resumes on the next beat"
+    );
+}
+
+fn slow_beat_probe_with(mut probe: Probe) -> Probe {
+    probe._drainer.stop();
+    probe._drainer = start_codex_drainer_beating(
+        &probe.sandbox,
+        probe.sandbox.id("worker"),
+        &probe.home,
+        "60",
+    );
+    probe
+}
+
+fn wait_for_scoped_reads(probe: &Probe, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let reads = probe
+            .history
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|r| r["method"] == "thread/items/list" && r["params"]["turnId"] == "user-turn")
+            .count();
+        if reads >= count {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the receipt lookup must reach the index"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn slow_beat_probe() -> Probe {
+    slow_beat_probe_with(Probe::new(accepted))
+}
+
+#[test]
+fn fresh_submit_confirms_from_the_index_before_the_next_beat() {
+    let probe = slow_beat_probe();
+    probe.history.lock().unwrap().record_accepted = true;
+    probe.send("notify", "index after submit, do not wait for the beat");
+    let _start = probe.next();
+    probe.until_queued(0);
+    let history = probe.history.lock().unwrap();
+    assert!(
+        !history
+            .calls
+            .iter()
+            .any(|call| call["method"] == "thread/turns/list" && call["params"]["limit"] == 8),
+        "the accepted turn ID is sufficient for a positive early receipt"
+    );
+    drop(history);
+    probe.quiet();
+}
+
+#[test]
+fn early_index_miss_does_not_resubmit_or_recv_before_the_beat() {
+    let probe = slow_beat_probe();
+    probe.send("notify", "not in the item index yet");
+    let start = probe.next();
+    wait_for_scoped_reads(&probe, 1);
+    assert_eq!(probe.queued(), 1, "a miss must stay in the hub inbox");
+    assert!(
+        probe.requests.try_recv().is_err(),
+        "a miss must not resubmit before the beat"
+    );
+    probe
+        .history
+        .lock()
+        .unwrap()
+        .client_ids
+        .push(client_id(&start));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        probe.queued(),
+        1,
+        "a spent early miss must wait for the beat even after the item appears"
+    );
+}
+
+#[test]
+fn a_second_submit_is_not_starved_and_shares_early_confirmation() {
+    let probe = slow_beat_probe();
+    probe.history.lock().unwrap().record_accepted = true;
+    probe.send("notify", "first of a burst");
+    let _first = probe.next();
+    probe.send("notify", "second of a burst");
+    let _second = probe.next();
+    probe.until_queued(0);
+}
+
+#[test]
+fn terminal_turn_empty_then_indexed_is_confirmed_on_the_beat_without_another_start() {
+    let probe = Probe::new(accepted);
+    probe.history.lock().unwrap().status = Some("completed");
+    probe.send("notify", "terminal turn, index empty at first");
+    let start = probe.next();
+    wait_for_scoped_reads(&probe, 1);
+    assert_eq!(
+        probe.queued(),
+        1,
+        "early Found-only miss must leave the record queued"
+    );
+    assert!(
+        probe.requests.try_recv().is_err(),
+        "early miss must not start another turn"
+    );
+    probe
+        .history
+        .lock()
+        .unwrap()
+        .client_ids
+        .push(client_id(&start));
+    probe.until_queued(0);
+    assert!(
+        probe.requests.try_recv().is_err(),
+        "the beat must recv without another turn/start"
+    );
+}
+
+#[test]
+fn early_checks_do_not_spend_new_submissions_budget_on_an_earlier_miss() {
+    let probe = slow_beat_probe();
+    for i in 0..2 {
+        probe.send("notify", &format!("index miss {i}"));
+        probe.next();
+    }
+    wait_for_scoped_reads(&probe, 2);
+    probe.history.lock().unwrap().record_accepted = true;
+    probe.send("notify", "visible immediately after two earlier misses");
+    probe.next();
+    probe.until_queued(2);
+}
+
+#[test]
+fn a_slow_second_submit_gets_its_own_indexing_delay() {
+    let probe = slow_beat_probe_with(Probe::with_history(
+        History {
+            record_accepted: true,
+            index_delay: Some(Duration::from_millis(35)),
+            ..Default::default()
+        },
+        |req| {
+            if req["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("slow second")
+            {
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            accepted(req)
+        },
+    ));
+    probe.send("notify", "first");
+    probe.next();
+    probe.send("notify", "slow second");
+    probe.next();
+    probe.until_queued(0);
+    assert!(
+        probe.requests.try_recv().is_err(),
+        "no duplicate submission"
     );
 }

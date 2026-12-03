@@ -48,6 +48,9 @@ struct Hub {
     link that dropped and the frames it handed back. A failed request rolls back to it
     instead of to the disk; the next write that lands clears it */
     unwritten: Option<DiskState>,
+    /* A rollback can restore a live receiver's promise from memory. Let the next
+    pending read retry the write before treating the snapshot as clean. */
+    last_write_failed: bool,
     peers: HashMap<String, Peer>,
     asks: HashMap<String, Ask>,
     jobs: HashMap<String, Job>,
@@ -1158,6 +1161,7 @@ impl Hub {
         Ok(Hub {
             db,
             unwritten: None,
+            last_write_failed: false,
             peers,
             asks: disk.asks,
             jobs: disk.jobs,
@@ -1211,7 +1215,9 @@ fn persist_with(
     finish: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
 ) -> Result<(), String> {
     let disk = disk_state(hub);
-    write_snapshot_with(&mut hub.db, &disk, true, finish)?;
+    let write = write_snapshot_with(&mut hub.db, &disk, true, finish);
+    hub.last_write_failed = write.is_err();
+    write?;
     hub.unwritten = None;
     hub.changes.send_modify(|count| *count += 1);
     Ok(())
@@ -3030,9 +3036,10 @@ async fn pending_asks(
     Only the peer's recv retires those. With nobody attached the hook is the delivery. */
     /* an unsettled backlog is held the same way: the hook must not leak it to whoever holds
     the name before a session has proved it is the owner */
-    let attached = hub.recv_live.contains(&peer_id) || hub.owed.contains_key(&peer_id);
+    let live = hub.recv_live.contains(&peer_id);
+    let reserved = hub.owed.contains_key(&peer_id);
     let mut lease = None;
-    let inbox: Vec<Value> = if attached {
+    let inbox: Vec<Value> = if live || reserved {
         Vec::new()
     } else {
         let now = Instant::now();
@@ -3068,7 +3075,9 @@ async fn pending_asks(
         }
         inbox
     };
-    persist_ok(&mut hub)?;
+    if !live || reserved || hub.last_write_failed {
+        persist_ok(&mut hub)?;
+    }
     /* held back only once the read is written: a read that fails hands nothing out */
     let lease = lease.map(|(id, ids, until)| {
         hub.inbox.lease(&peer_id, &id, ids, until);

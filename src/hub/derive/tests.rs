@@ -5,6 +5,7 @@ fn hub() -> Hub {
     Hub {
         db: rusqlite::Connection::open_in_memory().unwrap(),
         unwritten: None,
+        last_write_failed: false,
         peers: HashMap::new(),
         asks: HashMap::new(),
         jobs: HashMap::new(),

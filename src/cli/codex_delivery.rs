@@ -15,6 +15,8 @@ const PARKED_RECHECK_CAP: Duration = Duration::from_secs(600);
 const RECENT_TURNS: usize = 8;
 const PAGE_BUDGET: usize = 4;
 const SEND_BUDGET: usize = 8;
+const EARLY_RECEIPT_DELAY: Duration = Duration::from_millis(100);
+const EARLY_PAGE_BUDGET: usize = 2;
 
 #[derive(Default)]
 pub(super) struct CodexDelivery {
@@ -26,6 +28,7 @@ pub(super) struct CodexDelivery {
     retries: HashMap<String, u8>,
     sequence: u64,
     last_polled: Option<u64>,
+    early_at: Option<Instant>,
 }
 
 struct ReplayLookup {
@@ -59,7 +62,7 @@ impl ParkedReplay {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Anchor {
     turn: Option<String>,
     item: Option<String>,
@@ -69,17 +72,18 @@ struct Pending {
     sequence: u64,
     record: Queued,
     scan: ReceiptScan,
+    check_after: Option<Instant>,
     exhausted: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ReceiptScan {
     anchor: Option<Anchor>,
     turn: Option<String>,
     progress: HashMap<String, Progress>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Progress {
     cursor: Option<Value>,
     closed: bool,
@@ -104,7 +108,16 @@ impl CodexDelivery {
         self.retries.clear();
         self.sequence = 0;
         self.last_polled = None;
+        self.early_at = None;
         true
+    }
+
+    pub(super) fn early_check_at(&self) -> Option<Instant> {
+        self.early_at.filter(|_| !self.pending.is_empty())
+    }
+
+    pub(super) fn consume_early_deadline(&mut self) {
+        self.early_at = None;
     }
 
     pub(super) fn holds(&self, owner: Option<&str>, id: &str) -> bool {
@@ -143,6 +156,8 @@ impl CodexDelivery {
         record.replay = false;
         self.replay = None;
         self.sequence += 1;
+        let check_after = Instant::now() + EARLY_RECEIPT_DELAY;
+        self.early_at.get_or_insert(check_after);
         self.pending.insert(
             id,
             Pending {
@@ -153,6 +168,7 @@ impl CodexDelivery {
                     turn,
                     ..ReceiptScan::default()
                 },
+                check_after: Some(check_after),
                 exhausted: false,
             },
         );
@@ -164,10 +180,13 @@ impl CodexDelivery {
         queued: &mut VecDeque<Queued>,
         acked: &mut Vec<String>,
         budget: &mut usize,
+        found_only: bool,
     ) -> Result<bool> {
+        let now = Instant::now();
         let mut ids: Vec<_> = self
             .pending
             .iter()
+            .filter(|(_, item)| !found_only || item.check_after.is_some_and(|at| at <= now))
             .map(|(id, item)| (item.sequence, id.clone()))
             .collect();
         if ids.is_empty() || *budget == 0 {
@@ -178,10 +197,22 @@ impl CodexDelivery {
             let first = ids.partition_point(|(sequence, _)| *sequence <= last) % ids.len();
             ids.rotate_left(first);
         }
-        let snapshot = sink.recent_turns(RECENT_TURNS).await?;
-        let (turns, next) = page(&snapshot)?;
+        /* A known submission turn can prove a receipt directly. A miss still goes
+        through the regular multi-turn lookup on the heartbeat. */
+        let snapshot;
+        let (turns, complete) = if found_only
+            && ids
+                .iter()
+                .all(|(_, id)| self.pending[id].scan.turn.is_some())
+        {
+            (&[][..], false)
+        } else {
+            snapshot = sink.recent_turns(RECENT_TURNS).await?;
+            let (turns, next) = page(&snapshot)?;
+            (turns, next.is_none())
+        };
         let latest = turns.first().and_then(turn_id);
-        if latest != sink.active_turn.as_deref() {
+        if !found_only && latest != sink.active_turn.as_deref() {
             sink.active_turn = None;
         }
         let can_be_idle = turns.iter().all(terminal_turn);
@@ -190,13 +221,23 @@ impl CodexDelivery {
             if *budget == 0 {
                 break;
             }
-            self.last_polled = Some(sequence);
+            if !found_only {
+                self.last_polled = Some(sequence);
+            }
             let item = self.pending.get_mut(&id).unwrap();
+            if item.check_after.is_some_and(|at| at <= now) {
+                item.check_after = None;
+            }
             let mut remaining = *budget;
-            let result = item
-                .scan
-                .receipt(sink, &id, turns, next.is_none(), &mut remaining)
-                .await;
+            let result = if found_only {
+                let mut scan = item.scan.clone();
+                scan.receipt(sink, &id, turns, complete, &mut remaining)
+                    .await
+            } else {
+                item.scan
+                    .receipt(sink, &id, turns, complete, &mut remaining)
+                    .await
+            };
             *budget = remaining.min(*budget - 1);
             match result? {
                 Receipt::Found => {
@@ -204,7 +245,7 @@ impl CodexDelivery {
                     self.retries.remove(&id);
                     acked.push(id);
                 }
-                Receipt::Missing if !item.exhausted => {
+                Receipt::Missing if !found_only && !item.exhausted => {
                     let interrupted = item.scan.turn.as_deref().is_some_and(|id| {
                         turns.iter().any(|turn| {
                             turn_id(turn) == Some(id)
@@ -525,6 +566,7 @@ impl CodexDelivery {
         sink: &mut AppSink,
         queued: &mut VecDeque<Queued>,
         poll: bool,
+        early: bool,
     ) -> (SinkState, Vec<String>, bool) {
         self.bind(&sink.thread_id);
         queued.retain(|record| {
@@ -565,8 +607,25 @@ impl CodexDelivery {
             }
         };
         let mut ready = false;
-        if poll {
-            match self.receipts(sink, queued, &mut acked, &mut budget).await {
+        if poll || early {
+            if !poll {
+                budget = budget.min(EARLY_PAGE_BUDGET);
+            }
+            let checked_at = Instant::now();
+            let result = self
+                .receipts(sink, queued, &mut acked, &mut budget, !poll)
+                .await;
+            /* One shared wake for outstanding deadlines. Leave at least one batch
+            interval after this pass, including when its page budget ran out. */
+            let next_batch = Instant::now() + EARLY_RECEIPT_DELAY;
+            self.early_at = self
+                .pending
+                .values()
+                .filter_map(|item| item.check_after)
+                .filter(|&at| result.is_ok() || at > checked_at)
+                .min()
+                .map(|at| at.max(next_batch));
+            match result {
                 Ok(requeued) => ready = requeued,
                 Err(error) => {
                     eprintln!("amesh hook ws: Codex receipt check failed: {error}");
@@ -575,7 +634,7 @@ impl CodexDelivery {
                     }
                 }
             }
-            if queued.is_empty() {
+            if poll && queued.is_empty() {
                 if let Err(error) = self.recheck_parked(sink, &mut acked, &mut budget).await {
                     if !error.is::<AppRejected>() {
                         return (failure(error.as_ref()), acked, false);

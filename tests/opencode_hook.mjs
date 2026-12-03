@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
+import http from "node:http";
+import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
@@ -16,11 +19,13 @@ const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.me
 const commands = [];
 const originalExecFile = childProcess.execFile;
 let onRegistration, onClose, onLookup;
-/* a report is only visible in the hub after its child exits, so the barriers below wait
-for both the handled event and the children it started */
 let running = 0;
+let registrationBind;
 childProcess.execFile = (...args) => {
   commands.push(args[1]);
+  if (registrationBind && args[1][0] === "hook" && args[1][1] === "session") {
+    args[2] = { ...args[2], env: { ...args[2].env, AMESH_BIND: registrationBind } };
+  }
   running += 1;
   const child = originalExecFile(...args);
   if (onRegistration && args[1][0] === "hook" && args[1][1] === "session") {
@@ -39,6 +44,45 @@ childProcess.execFile = (...args) => {
   child.once("close", settle);
   child.once("error", settle);
   return child;
+};
+/* activity reports now go through the host process's own http stack, so the harness
+watches that layer the way it watched spawned children: bodies, headers and the socket
+each report used, plus fault injection for the failure boundaries */
+const activityRequests = [];
+let activityBusy = 0;
+/* a fault redirects one /activity request to a real loopback boundary: a port nothing
+answers, a server that never replies, or one that cuts the connection; the request
+itself stays real */
+let activityFault;
+const originalRequest = http.request;
+http.request = (options, callback) => {
+  const isActivity = options?.path === "/activity";
+  const fault = isActivity ? activityFault : undefined;
+  if (fault) activityFault = undefined;
+  const request = originalRequest(
+    fault ? { ...options, port: fault.port } : options,
+    callback,
+  );
+  if (!isActivity) return request;
+  const record = { headers: options.headers };
+  activityRequests.push(record);
+  activityBusy += 1;
+  request.once("close", () => {
+    activityBusy -= 1;
+  });
+  request.once("socket", (socket) => {
+    const note = () => {
+      record.localPort = socket.localPort;
+    };
+    if (socket.connecting) socket.once("connect", note);
+    else note();
+  });
+  const end = request.end.bind(request);
+  request.end = (body) => {
+    if (typeof body === "string") record.body = JSON.parse(body);
+    return end(body);
+  };
+  return request;
 };
 syncBuiltinESMExports();
 const plugin = (
@@ -285,6 +329,14 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         );
       },
     );
+    await t.test("bound tools use HTTP and stamp the root identity", async () => {
+      const before = commands.length;
+      assert.equal(
+        Text(await Invoke("amesh_whoami", "ses_child", { from_peer: b, peer_id: b })),
+        a,
+      );
+      assert.equal(commands.slice(before).filter(args => args[0] === "mcp").length, 0);
+    });
     await t.test("baked catalog matches current MCP definitions", () => {
       const reply = Cli(["mcp", "--peer-id", a], {
         jsonrpc: "2.0",
@@ -334,8 +386,9 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         assert.equal(peer.activity.state, "idle");
         assert.equal(peer.stale, false, "the plugin names the build the hub runs");
         const reports = () =>
-          commands.filter((args) => args[0] === "hook" && args[1] === "idle")
-            .length;
+          activityRequests.filter(
+            (request) => request.body?.state === "idle",
+          ).length;
         /* the enrol's own activity report has to land before the refresh count is taken */
         await Until(() => reports() >= 1, "the opening activity report must land");
         const beforeRefresh = reports();
@@ -391,6 +444,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
           const socketStart = sockets.length;
           await Invoke("amesh_notify_peer", "ses_b", {
             peer_name: a,
+            from_peer: a,
             message: "retry-admission",
           });
           const reconnected = () =>
@@ -424,6 +478,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
             "admission must retry",
           );
           assert.equal(admitted[0].sessionID, "ses_a");
+          assert.equal(admitted[0].description, `amesh notify from @${b}`);
           assert.equal(admitted[0].delivery, "steer");
           assert.equal(
             admitted[0].description,
@@ -498,7 +553,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
           data: { sessionID: "ses_child", requestID: "per_1" },
         });
         await Until(
-          () => Processed() >= asked + 3 && running === 0,
+          () => Processed() >= asked + 3 && running === 0 && activityBusy === 0,
           "all three approval events must be handled and reported",
         );
         assert.equal(
@@ -518,6 +573,122 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         );
       },
     );
+    await t.test(
+      "activity reports go in-process over a kept-alive socket",
+      async () => {
+        const before = activityRequests.length;
+        const commandsBefore = commands.length;
+        const window = await OpenWindow("ses_direct");
+        await Until(
+          () => activityRequests.length - before >= 2,
+          "the enrol and its connected refresh both report",
+        );
+        assert(
+          commands
+            .slice(commandsBefore)
+            .every(
+              (args) =>
+                !(
+                  args[0] === "hook" &&
+                  ["work", "idle", "wait"].includes(args[1])
+                ),
+            ),
+          "activity must not spawn the CLI",
+        );
+        const last = activityRequests.slice(-2);
+        for (const request of last) {
+          assert.deepEqual(request.body, {
+            session_id: "opencode:ses_direct",
+            state: "idle",
+            source: "opencode-event",
+            reason: "session opened",
+            check: true,
+          });
+          assert.equal(request.headers.Authorization, "Bearer cli-test-token");
+        }
+        assert(last[0].localPort, "the first report connected a socket");
+        assert.equal(last[0].localPort, last[1].localPort, "activity reuses the hub socket");
+        window.close();
+        await window.ended;
+      },
+    );
+    await t.test("activity failures classify without retry", async () => {
+      const window = await OpenWindow("ses_fault");
+      await Until(() =>
+        activityRequests.filter(r => r.body?.session_id === "opencode:ses_fault").length >= 2 &&
+        activityBusy === 0, "both opening reports settled");
+      const before = activityRequests.length;
+      /* real loopback boundaries: a dead port refuses, a silent server never answers
+      (the one-second budget must abandon it), a cutting server loses the response
+      after the request landed */
+      const silent = net.createServer((socket) => socket.resume());
+      silent.listen(0, "127.0.0.1");
+      await once(silent, "listening");
+      const cutting = net.createServer((socket) => {
+        socket.on("data", () => socket.destroy());
+      });
+      cutting.listen(0, "127.0.0.1");
+      await once(cutting, "listening");
+      /* a port freshly closed answers nothing: the connection is refused for real */
+      const gone = net.createServer();
+      gone.listen(0, "127.0.0.1");
+      await once(gone, "listening");
+      const dead = gone.address().port;
+      await new Promise((done) => gone.close(done));
+      try {
+        const cases = [
+          { port: dead, match: "amesh daemon unreachable" },
+          { port: silent.address().port, match: "outcome unknown" },
+          { port: cutting.address().port, match: "outcome unknown" },
+        ];
+        for (const [index, fault] of cases.entries()) {
+          const beforeLogs = logs.length;
+          activityFault = fault;
+          Emit({
+            type: "session.execution.started",
+            data: { sessionID: "ses_fault" },
+          });
+          await Until(
+            () =>
+              logs.slice(beforeLogs).some((line) => line.includes(fault.match)),
+            "failure " + index + " logs its diagnosis",
+          );
+          assert.equal(
+            activityRequests.length,
+            before + index + 1,
+            "failure " + index + " is not retried",
+          );
+        }
+        activityFault = undefined;
+        Emit({
+          type: "permission.replied",
+          data: { sessionID: "ses_fault", requestID: "nothing" },
+        });
+        await Until(
+          () => activityRequests.length === before + cases.length + 1,
+          "a later event reports again",
+        );
+        await Until(
+          async () => {
+            const activity = (
+              await Details()
+            ).find((peer) => peer.peer_id === window.socket.frames[0].peer_id)
+              ?.activity;
+            return (
+              activity?.state === "work" &&
+              activity?.reason === "permission resolved"
+            );
+          },
+          "the recovered report reaches the hub",
+        );
+      } finally {
+        activityFault = undefined;
+        silent.close();
+        cutting.close();
+        window.close();
+        await window.ended;
+      }
+    });
     await t.test("foreign and missing session events are silent", async () => {
       const before = logs.length;
       /* five events are emitted below and the plugin drops each for a different reason, so
@@ -544,7 +715,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         data: { sessionID: "ses_child" },
       });
       await Until(
-        () => Processed() >= silent + 5 && running === 0,
+        () => Processed() >= silent + 5 && running === 0 && activityBusy === 0,
         "the silent events must be handled with no report in flight",
       );
       assert.equal(logs.length, before);
@@ -916,7 +1087,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       });
     }
     await t.test(
-      "subprocess cancellation rejects an in-flight wait",
+      "tool cancellation rejects an in-flight wait",
       async () => {
         const ask = JSON.parse(
           Text(
@@ -996,6 +1167,9 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         const id = "ses_" + type.replaceAll(".", "_");
         sessions.set(id, { id, location });
         const peer = Text(await Invoke("amesh_whoami", id));
+        await Until(() => sockets.some(socket =>
+          socket.frames.some(frame => frame.type === "connect" && frame.peer_id === peer)
+        ), "the root has sent its connect frame");
         if (type === "Session.NotFoundError") {
           admissionError = Object.assign(new Error(""), {
             _tag: type,
@@ -1111,7 +1285,10 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         await previousPrompt;
         const handled = Processed();
         Emit({ type: "session.execution.started", data: { sessionID: id } });
-        await Until(() => Processed() > handled && running === 0, "old activity settled");
+        await Until(
+          () => Processed() > handled && running === 0 && activityBusy === 0,
+          "old activity settled",
+        );
         await assert.rejects(Invoke("amesh_whoami", id), /offline|closed/i);
         assert.equal(sockets.length, start, "old work must not reconnect");
         await hooks.get("prompt")({ sessionID: id });
@@ -1361,4 +1538,34 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       }
     },
   );
+  await t.test("a zero port never becomes the http default", async () => {
+    const savedBind = process.env.AMESH_BIND;
+    sessions.set("ses_bad", { id: "ses_bad", location });
+    const before = activityRequests.length;
+    const beforeLogs = logs.length;
+    // The registration goes to the sandbox hub. The plugin keeps its original bind.
+    registrationBind = savedBind;
+    process.env.AMESH_BIND = "127.0.0.1:0";
+    let cleanup;
+    try {
+      cleanup = await plugin.setup(ctx);
+      await hooks.get("prompt")({ sessionID: "ses_bad" });
+      await Until(
+        () =>
+          logs.slice(beforeLogs).some((line) =>
+            line.includes("invalid AMESH_BIND: 127.0.0.1:0"),
+          ),
+        "the zero port refuses before any request",
+      );
+      assert.equal(
+        activityRequests.length,
+        before,
+        "no request left the host process",
+      );
+    } finally {
+      registrationBind = undefined;
+      process.env.AMESH_BIND = savedBind;
+      await cleanup?.();
+    }
+  });
 });

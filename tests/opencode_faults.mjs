@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { readFile, writeFile, mkdir, chmod } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { test } from "node:test";
@@ -8,7 +9,7 @@ const original = await readFile(pluginPath, "utf8");
 /* the fixture runs the plugin with short windows; pinning the production values keeps
 this a measurement of the shipped timeouts instead of a fixture that quietly drifts */
 const production = {
-  timeouts: 'definition.name === "amesh_wait" ? 65000 : 15000',
+  timeouts: "AbortSignal.timeout(timeout)",
   disposer: "Delay(4000, undefined, { ref: false })",
 };
 for (const expression of Object.values(production))
@@ -17,7 +18,7 @@ for (const expression of Object.values(production))
     1,
     expression + " must appear exactly once in the hook source",
   );
-const short = { wait: 1250, tool: 750, disposer: 200 };
+const short = { disposer: 200 };
 class Socket extends EventTarget {
   readyState = 0;
   constructor() {
@@ -54,7 +55,7 @@ async function Until(predicate) {
     if (await predicate()) return;
     await new Promise((done) => setTimeout(done, 20));
   }
-  assert.fail("fixture did not reach subprocess boundary");
+  assert.fail("fixture did not reach transport boundary");
 }
 async function Fixture(name, mode, dispose = () => {}, shipped = false) {
   const path = resolve(directory, name);
@@ -78,9 +79,7 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   }
   return;
  }
- fs.writeFileSync(${JSON.stringify(started)},String(process.pid));
- if(mode==="hang"){setTimeout(()=>{},120000);return;}
- if(mode==="lost"){fs.appendFileSync(${JSON.stringify(committed)},"created\\n");return;}
+ fs.appendFileSync(${JSON.stringify(committed)}, "cli\\n");
  console.log(JSON.stringify({jsonrpc:"2.0",id:1,result:{content:[{type:"text",text:"fault-peer"}]}}));
 });
 `,
@@ -89,12 +88,39 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   /* only the cases that measure a deadline run the copy with short ones: the others
   answer as soon as their child reports, and a short deadline would turn a slow machine
   into a false timeout */
-  const shortTimeouts = `definition.name === "amesh_wait" ? ${short.wait} : ${short.tool}`;
+  const shortTimeouts = "AbortSignal.timeout(Math.ceil(timeout / 20))";
+  let requests = 0, connectionsClosed = 0;
+  const server = http.createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    if (req.url === "/activity") { res.end("{}"); return; }
+    assert.equal(req.url, "/mcp");
+    const call = JSON.parse(text);
+    ++requests;
+    res.once("close", () => ++connectionsClosed);
+    switch (await readFile(control, "utf8")) {
+      case "lost":
+        await writeFile(committed, "created\n", { flag: "a" });
+        req.socket.destroy();
+        return;
+      case "hang":
+        await writeFile(started, "waiting");
+        return;
+      case "malformed-reply":
+        res.end("{");
+        return;
+      default:
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: call.id, result: {
+          content: [{ type: "text", text: call.params.arguments.from_peer }],
+        } }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const shortDisposer = `Delay(${short.disposer}, undefined, { ref: false })`;
   const withExecutable = original.replace(
     /const executable = [\s\S]*?;\n/,
     `const executable = ${JSON.stringify(executable)};\n`,
-  );
+  ).replace("env.AMESH_BIND || configuredBind", JSON.stringify("127.0.0.1:" + server.address().port));
   const source = shipped
     ? withExecutable
     : withExecutable
@@ -163,6 +189,11 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   });
   return {
     cleanup,
+    stopServer: () => {
+      if (server.listening) { server.closeAllConnections(); server.close(); }
+    },
+    requests: () => requests,
+    closed: () => connectionsClosed,
     started,
     committed,
     mode: (next) => writeFile(control, next),
@@ -175,6 +206,30 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
         ),
   };
 }
+test("a refused connection uses the CLI cold-start path once", async () => {
+  const fixture = await Fixture("refused", "ok", undefined, true);
+  try {
+    fixture.stopServer();
+    assert.equal((await fixture.invoke("amesh_whoami")).content[0].text, "fault-peer");
+    assert.equal(await readFile(fixture.committed, "utf8"), "cli\n");
+  } finally {
+    await fixture.cleanup();
+    fixture.stopServer();
+  }
+});
+
+test("a malformed HTTP reply never falls back to the CLI", async () => {
+  const fixture = await Fixture("bad-reply", "malformed-reply", undefined, true);
+  try {
+    await assert.rejects(fixture.invoke("amesh_job_create"), /outcome unknown/);
+    assert.equal(fixture.requests(), 1);
+    await assert.rejects(readFile(fixture.committed), { code: "ENOENT" });
+  } finally {
+    await fixture.cleanup();
+    fixture.stopServer();
+  }
+});
+
 for (const mode of ["empty", "malformed"]) {
   test(
     `registration ${mode} output fails and recovers`,
@@ -193,6 +248,7 @@ for (const mode of ["empty", "malformed"]) {
         );
       } finally {
         await fixture.cleanup();
+        fixture.stopServer();
       }
     },
   );
@@ -203,20 +259,22 @@ test(
   async () => {
     const fixture = await Fixture("lost", "lost", undefined, true);
     try {
-      /* a timeout ends the call with the same tail, so the matcher names the lost reply */
+      /* The server records the creation before dropping its reply. */
       await assert.rejects(
         fixture.invoke("amesh_job_create"),
-        /returned invalid JSON; committed outcome may be unknown/,
+        /response incomplete; outcome unknown/,
       );
       await new Promise((done) => setTimeout(done, 100));
       assert.equal(await readFile(fixture.committed, "utf8"), "created\n");
+      assert.equal(fixture.requests(), 1);
     } finally {
       await fixture.cleanup();
+      fixture.stopServer();
     }
   },
 );
 test(
-  "cleanup kills an in-flight tool subprocess",
+  "cleanup aborts an in-flight tool request",
   { concurrency: true },
   async () => {
     const fixture = await Fixture("cleanup", "hang", undefined, true);
@@ -233,21 +291,21 @@ test(
           return false;
         }
       });
-      const pid = Number(await readFile(fixture.started, "utf8"));
       await fixture.cleanup();
       await operation;
-      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      await Until(() => fixture.closed() === 1);
     } finally {
       await fixture.cleanup();
+      fixture.stopServer();
     }
   },
 );
 for (const [name, timeout] of [
-  ["amesh_whoami", short.tool],
-  ["amesh_wait", short.wait],
+  ["amesh_whoami", 250],
+  ["amesh_wait", 2750],
 ]) {
   test(
-    `${name} timeout kills the subprocess after ${timeout}ms`,
+    `${name} timeout closes its request after ${timeout}ms`,
     { concurrency: true },
     async () => {
       const fixture = await Fixture(name, "hang");
@@ -255,14 +313,15 @@ for (const [name, timeout] of [
         const before = performance.now();
         await assert.rejects(
           fixture.invoke(name),
-          new RegExp(`timeout ${timeout}ms.*outcome may be unknown`),
+          /response incomplete; outcome unknown/,
         );
         const elapsed = performance.now() - before;
         assert(elapsed >= timeout && elapsed < timeout + 5000);
-        const pid = Number(await readFile(fixture.started, "utf8"));
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+        assert.equal(fixture.requests(), 1);
+        await Until(() => fixture.closed() === 1);
       } finally {
         await fixture.cleanup();
+        fixture.stopServer();
       }
     },
   );
@@ -292,6 +351,7 @@ test(
       assert(performance.now() - before < 5000);
     } finally {
       clearTimeout(timer);
+      fixture.stopServer();
     }
   },
 );
