@@ -1,4 +1,6 @@
 use super::*;
+use crate::cli::http::HubError;
+use crate::tui::snapshot_error;
 
 fn s5() -> Snapshot {
     let mut jobs = vec![job("scope", "done", &[], 100)];
@@ -710,13 +712,18 @@ fn errors_say_what_went_wrong() {
     });
     app.home = false;
     app.apply(Err(format!(
-        "GET /snapshot?circle=project-404abc: {}",
+        "{} at /snapshot?circle=project-404abc",
         crate::cli::HUB_CONNECT_FAILED
     )));
     assert_eq!(app.error.as_deref(), Some("hub unreachable"));
-    app.apply(Err(
-        "GET /snapshot: curl: (22) The requested URL returned error: 404".into(),
-    ));
+    let status = |code, body: &str| {
+        snapshot_error(Box::new(HubError::Status {
+            code,
+            request: "GET /snapshot".into(),
+            body: body.into(),
+        }))
+    };
+    app.apply(Err(status(404, "")));
     assert!(app.error.as_deref().unwrap().contains("no /snapshot"));
     let text = screen_text(&mut app, 46, 20).join("\n");
     assert!(
@@ -727,16 +734,12 @@ fn errors_say_what_went_wrong() {
         !text.contains("jobs appear"),
         "no empty-hub hint for an old hub:\n{text}"
     );
-    app.apply(Err(
-        "GET /snapshot: curl: (22) The requested URL returned error: 401 {\"error\":\"unauthorized\"}".into(),
-    ));
+    app.apply(Err(status(401, r#"{"error":"unauthorized"}"#)));
     assert_eq!(
         app.error.as_deref(),
         Some("the hub refused the token; check AMESH_TOKEN")
     );
-    app.apply(Err(
-        "GET /snapshot: curl: (22) The requested URL returned error: 500".into(),
-    ));
+    app.apply(Err(status(500, "")));
     assert!(
         app.error.as_deref().unwrap().contains("500"),
         "other failures are shown as they are"

@@ -26,6 +26,8 @@ After `amesh setup`, each runtime calls the hub's tools through MCP (`amesh mcp`
 curl -fsSL https://github.com/tlhc/amesh/releases/latest/download/install.sh | sh
 ```
 
+The release installer uses `curl`. Once installed, amesh connects directly to the Hub.
+
 ### Build from source
 
 ```bash
@@ -43,7 +45,7 @@ amesh serve
 
 # terminal 2
 amesh setup pi          # bare `amesh setup` installs all four runtimes
-curl -s http://127.0.0.1:8378/health
+amesh status
 amesh doctor
 ```
 

@@ -82,7 +82,7 @@ fn home_calm() -> (Snapshot, Vec<model::Event>) {
 fn home_stale() -> App {
     let mut app = home_app(home_busy());
     app.take_events(Err(format!(
-        "GET /events?since=11: {}: connection refused",
+        "{} at /events?since=11: connection refused",
         crate::cli::HUB_CONNECT_FAILED
     )));
     app.last_ok = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(11_500));

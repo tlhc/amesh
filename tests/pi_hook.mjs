@@ -611,7 +611,6 @@ await test("a settled agent reports idle when pi still says so a second later", 
     const snapshot = await response.json();
     return snapshot.peers.find((peer) => peer.peer_id === peerId)?.activity?.state;
   };
-  /* a loaded machine can take seconds to spawn the hook and its curl */
   const reaches = async (want) => {
     for (let i = 0; i < 300 && (await activity()) !== want; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -646,6 +645,8 @@ await test("a settled agent reports idle when pi still says so a second later", 
   const busy = { ...context, isIdle: () => false, hasPendingMessages: () => false };
   const done = { ...context, isIdle: () => true, hasPendingMessages: () => false };
   const waiting = { ...context, isIdle: () => true, hasPendingMessages: () => true };
+  /* The previous test armed an idle report for this same session. */
+  await handlers.get("before_agent_start")({}, busy);
   const { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } = await import("node:fs");
   const real = JSON.stringify(executable);
   const wrapper = (name, body) => {

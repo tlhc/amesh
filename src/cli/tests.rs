@@ -1,3 +1,4 @@
+use super::http::request_timeout;
 use super::*;
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
@@ -1130,20 +1131,29 @@ mod thread_routing {
 }
 
 #[test]
-fn curl_budget_follows_the_requested_wait() {
+fn http_budget_follows_the_requested_wait() {
     let short = json!({"timeout_seconds": 7});
     let long = json!({"timeout_seconds": 500});
-    assert_eq!(curl_max_time("/asks/ask-1/wait", Some(&short)), "17");
-    assert_eq!(curl_max_time("/asks/ask-1/wait", Some(&long)), "60");
-    assert_eq!(curl_max_time("/asks/ask-1/wait", None), "55");
+    assert_eq!(
+        request_timeout("/asks/ask-1/wait", Some(&short)),
+        Duration::from_secs(17)
+    );
+    assert_eq!(
+        request_timeout("/asks/ask-1/wait", Some(&long)),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        request_timeout("/asks/ask-1/wait", None),
+        Duration::from_secs(55)
+    );
     let mcp = json!({"params": {"name": "amesh_wait", "arguments": {"timeout_seconds": 7}}});
-    assert_eq!(curl_max_time("/mcp", Some(&mcp)), "17");
+    assert_eq!(request_timeout("/mcp", Some(&mcp)), Duration::from_secs(17));
 }
 
 #[test]
 fn an_activity_report_gets_a_one_second_budget() {
-    assert_eq!(curl_max_time("/activity", None), "1");
-    assert_eq!(curl_max_time("/peers", None), "5");
+    assert_eq!(request_timeout("/activity", None), Duration::from_secs(1));
+    assert_eq!(request_timeout("/peers", None), Duration::from_secs(5));
 }
 
 #[test]

@@ -8,6 +8,7 @@ mod model;
 mod tests;
 mod theme;
 
+use crate::cli::http::HubError;
 use input::{Act, Input, Mode, HINT_KEYS};
 use layout::{Cell, Fit, Grid, Row, Tone, View, SPACER};
 use model::{Chain, Numbers, Snapshot};
@@ -124,11 +125,25 @@ impl Block {
     }
 }
 
-fn hub_trouble(error: &str) -> &'static str {
-    if error.contains(crate::cli::HUB_RESPONSE_INCOMPLETE) {
-        "hub response incomplete"
+fn hub_trouble(error: &str) -> Option<&'static str> {
+    if error.starts_with(crate::cli::HUB_RESPONSE_INCOMPLETE) {
+        Some("hub response incomplete")
+    } else if error.starts_with(crate::cli::HUB_CONNECT_FAILED) {
+        Some("hub unreachable")
     } else {
-        "hub unreachable"
+        None
+    }
+}
+
+fn snapshot_error(error: Box<dyn std::error::Error>) -> String {
+    match error.downcast_ref::<HubError>() {
+        Some(HubError::Status { code: 404, .. }) => {
+            "this hub has no /snapshot; restart it on the current amesh".into()
+        }
+        Some(HubError::Status { code: 401, .. }) => {
+            "the hub refused the token; check AMESH_TOKEN".into()
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -244,17 +259,9 @@ impl App {
                 self.error = None;
                 self.last_ok = Some(Instant::now());
             }
-            Err(error) if error.contains("returned error: 404") => {
-                self.error =
-                    Some("this hub has no /snapshot; restart it on the current amesh".into());
+            Err(error) => {
+                self.error = Some(hub_trouble(&error).map(str::to_owned).unwrap_or(error))
             }
-            Err(error) if error.contains("returned error: 401") => {
-                self.error = Some("the hub refused the token; check AMESH_TOKEN".into())
-            }
-            Err(error) if crate::cli::is_transport_error(&error) => {
-                self.error = Some(hub_trouble(&error).into())
-            }
-            Err(error) => self.error = Some(error),
         }
     }
 
@@ -1658,11 +1665,7 @@ impl App {
         /* what went wrong with the data on a row of its own: the snapshot read, else the events */
         let trouble = self.error_lead().map(|(text, _)| text).or_else(|| {
             let error = self.ev_error.as_deref()?;
-            Some(if crate::cli::is_transport_error(error) {
-                format!("! events: {}", hub_trouble(error))
-            } else {
-                format!("! events: {error}")
-            })
+            Some(format!("! events: {}", hub_trouble(error).unwrap_or(error)))
         });
         if let Some(text) = &trouble {
             g.put(peer_rows, 0, &layout::fit(text, cols), Tone::Dim);
@@ -2464,7 +2467,14 @@ fn read_knowledge_detail(
         Ok(value) => serde_json::from_value(value)
             .map(Some)
             .map_err(|error| error.to_string()),
-        Err(error) if error.to_string().contains("returned error: 404") => Ok(None),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<HubError>(),
+                Some(HubError::Status { code: 404, .. })
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.to_string()),
     }
 }
@@ -2505,7 +2515,7 @@ fn fetch(
                 format!("/snapshot?{}", query.join("&"))
             };
             let got = crate::cli::request("GET", &path, None)
-                .map_err(|e| e.to_string())
+                .map_err(snapshot_error)
                 .and_then(decoded);
             if tx.send(Got::Snap(Box::new(got))).is_err() {
                 return;

@@ -6,12 +6,14 @@ enum ResponseLoss {
     Timeout,
     Truncated,
     TruncatedThenReply,
+    Redirect,
 }
 
 struct LostResponse {
     bind: String,
     accepted: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
+    redirects: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -23,10 +25,13 @@ impl LostResponse {
         listener.set_nonblocking(true).unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let writes = Arc::new(AtomicUsize::new(0));
+        let redirects = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
+            let advertised = bind.clone();
             let accepted = accepted.clone();
             let writes = writes.clone();
+            let redirects = redirects.clone();
             let stop = stop.clone();
             move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -74,24 +79,39 @@ impl LostResponse {
                             body
                         )
                         .unwrap();
-                    } else {
-                        let count = writes.fetch_add(1, Ordering::SeqCst) + 1;
-                        match loss {
-                            ResponseLoss::Timeout => {
-                                while !stop.load(Ordering::SeqCst) {
-                                    std::thread::sleep(Duration::from_millis(10));
-                                }
+                        continue;
+                    }
+                    if first.contains(" /replay ") {
+                        redirects.fetch_add(1, Ordering::SeqCst);
+                        write!(
+                            reader.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                    let count = writes.fetch_add(1, Ordering::SeqCst) + 1;
+                    match loss {
+                        ResponseLoss::Timeout => {
+                            while !stop.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
                             }
-                            ResponseLoss::TruncatedThenReply if count > 1 => {
-                                let body =
-                                    r#"{"correlation_id":"ask-1","open":false,"reply":"pong"}"#;
-                                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-                            }
-                            ResponseLoss::Truncated | ResponseLoss::TruncatedThenReply => {
-                                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{}}").unwrap();
-                            }
-                            ResponseLoss::Empty => {}
                         }
+                        ResponseLoss::TruncatedThenReply if count > 1 => {
+                            let body = r#"{"correlation_id":"ask-1","open":false,"reply":"pong"}"#;
+                            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        }
+                        ResponseLoss::Truncated | ResponseLoss::TruncatedThenReply => {
+                            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                        }
+                        ResponseLoss::Redirect => {
+                            write!(
+                                reader.get_mut(),
+                                "HTTP/1.1 302 Found\r\nLocation: http://{advertised}/replay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .unwrap();
+                        }
+                        ResponseLoss::Empty => {}
                     }
                 }
             }
@@ -100,6 +120,7 @@ impl LostResponse {
             bind,
             accepted,
             writes,
+            redirects,
             stop,
             thread: Some(thread),
         }
@@ -114,6 +135,39 @@ impl Drop for LostResponse {
             }
         }
     }
+}
+
+fn closed_loopback() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    bind
+}
+
+fn unknown_ack(stderr: &str, bind: &str) {
+    assert!(stderr.contains("amesh hub response incomplete"), "{stderr}");
+    assert!(stderr.contains("outcome unknown"), "{stderr}");
+    assert!(stderr.contains("check state before retrying"), "{stderr}");
+    assert!(stderr.contains("POST /ack"), "{stderr}");
+    assert!(stderr.contains(bind), "{stderr}");
+}
+
+fn lost_ack(loss: ResponseLoss) {
+    let sandbox = Sandbox::new();
+    let hub = LostResponse::start(loss);
+    let output = sandbox.run_text(
+        &["peer", "ack", "ask-1", "--message", "answer"],
+        "",
+        &[("AMESH_BIND", &hub.bind)],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    unknown_ack(&error, &hub.bind);
+    assert_eq!(
+        hub.writes.load(Ordering::SeqCst),
+        1,
+        "write is never automatically retried"
+    );
 }
 
 #[test]
@@ -148,6 +202,7 @@ fn lost_response_reports_worker_failure_and_preserves_an_existing_panic() {
                 bind: String::new(),
                 accepted: Arc::new(AtomicUsize::new(0)),
                 writes: Arc::new(AtomicUsize::new(0)),
+                redirects: Arc::new(AtomicUsize::new(0)),
                 stop: Arc::new(AtomicBool::new(false)),
                 thread: Some(std::thread::spawn(|| panic!("injected worker failure"))),
             };
@@ -166,41 +221,35 @@ fn lost_response_reports_worker_failure_and_preserves_an_existing_panic() {
     }
 }
 
-fn lost_ack(loss: ResponseLoss) {
-    let sandbox = Sandbox::new();
-    let hub = LostResponse::start(loss);
-    let output = sandbox.run_text(
-        &["peer", "ack", "ask-1", "--message", "answer"],
-        "",
-        &[("AMESH_BIND", &hub.bind)],
-    );
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(error.contains("amesh hub response incomplete"), "{error}");
-    assert!(error.contains("outcome unknown"), "{error}");
-    assert!(error.contains("check state before retrying"), "{error}");
-    assert!(error.contains("POST /ack"), "{error}");
-    assert!(
-        error.contains(match loss {
-            ResponseLoss::Empty => "curl: (52)",
-            ResponseLoss::Timeout => "curl: (28)",
-            _ => "curl: (18)",
-        }),
-        "{error}"
-    );
-    assert_eq!(
-        hub.writes.load(Ordering::SeqCst),
-        1,
-        "write is never automatically retried"
-    );
-}
 #[test]
 fn completed_write_with_lost_response_is_unknown() {
     lost_ack(ResponseLoss::Empty);
 }
+
 #[test]
 fn completed_write_with_timeout_is_unknown() {
     lost_ack(ResponseLoss::Timeout);
+}
+
+#[test]
+fn completed_write_with_truncated_response_is_unknown() {
+    lost_ack(ResponseLoss::Truncated);
+}
+
+#[test]
+fn refused_connect_keeps_connect_diagnostic() {
+    let sandbox = Sandbox::new();
+    let bind = closed_loopback();
+    let output = sandbox.run_text(
+        &["peer", "ack", "ask-1", "--message", "answer"],
+        "",
+        &[("AMESH_BIND", &bind)],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(error.contains("amesh daemon unreachable"), "{error}");
+    assert!(error.contains("amesh doctor"), "{error}");
+    assert!(!error.contains("outcome unknown"), "{error}");
 }
 
 #[test]
@@ -219,6 +268,19 @@ fn hook_transport_loss_stays_successful() {
         1,
         "no health preflight or replay"
     );
+}
+
+#[test]
+fn hook_truncated_response_stays_successful() {
+    let sandbox = Sandbox::new();
+    let hub = LostResponse::start(ResponseLoss::Truncated);
+    let output = sandbox.run_text(
+        &["hook", "prompt", "--backend", "pi"],
+        &json!({"session_id":"test-session", "cwd":sandbox.root}).to_string(),
+        &[("AMESH_BIND", &hub.bind)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -255,87 +317,6 @@ fn session_registration_lost_response_explains_unknown_outcome() {
     assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
 }
 
-macro_rules! curl_exit_case {
-    ($name:ident, $code:literal, $prefix:literal) => {
-        #[test]
-        fn $name() {
-            use std::os::unix::fs::PermissionsExt;
-            let sandbox = Sandbox::new();
-            let curl = sandbox.root.join("curl");
-            fs::write(
-                &curl,
-                format!(
-                    "#!/bin/sh\nwhile IFS= read -r line; do :; done\nprintf 'curl: ({}) injected detail\\n' >&2\nexit {}\n",
-                    $code, $code
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-            let output = sandbox.run_text(
-                &["peer", "ack", "ask-1", "--message", "answer"],
-                "",
-                &[("PATH", sandbox.root.to_str().unwrap())],
-            );
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success());
-            assert!(error.contains($prefix), "{error}");
-            assert!(
-                error.contains(&format!("curl: ({}) injected detail", $code)),
-                "{error}"
-            );
-            assert!(error.contains("POST /ack"), "{error}");
-            if matches!($code, 6 | 7) {
-                assert!(error.contains("amesh doctor"), "{error}");
-                assert!(!error.contains("outcome unknown"), "{error}");
-            }
-        }
-    };
-}
-curl_exit_case!(
-    curl_dns_failure_keeps_connect_diagnostic,
-    6,
-    "amesh daemon unreachable"
-);
-curl_exit_case!(
-    curl_refusal_keeps_connect_diagnostic,
-    7,
-    "amesh daemon unreachable"
-);
-curl_exit_case!(curl_timeout_is_unknown, 28, "amesh hub response incomplete");
-curl_exit_case!(
-    curl_empty_response_is_unknown,
-    52,
-    "amesh hub response incomplete"
-);
-curl_exit_case!(
-    curl_send_failure_is_unknown,
-    55,
-    "amesh hub response incomplete"
-);
-curl_exit_case!(
-    curl_receive_failure_is_unknown,
-    56,
-    "amesh hub response incomplete"
-);
-
-#[test]
-fn completed_write_with_truncated_response_is_unknown() {
-    lost_ack(ResponseLoss::Truncated);
-}
-
-#[test]
-fn hook_truncated_response_stays_successful() {
-    let sandbox = Sandbox::new();
-    let hub = LostResponse::start(ResponseLoss::Truncated);
-    let output = sandbox.run_text(
-        &["hook", "prompt", "--backend", "pi"],
-        &json!({"session_id":"test-session", "cwd":sandbox.root}).to_string(),
-        &[("AMESH_BIND", &hub.bind)],
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
-}
-
 #[test]
 fn wait_recovers_after_truncated_response() {
     let sandbox = Sandbox::new();
@@ -355,8 +336,159 @@ fn wait_recovers_after_truncated_response() {
     );
 }
 
-curl_exit_case!(
-    curl_partial_response_is_unknown,
-    18,
-    "amesh hub response incomplete"
-);
+#[test]
+fn request_reaches_the_hub_without_curl_on_path() {
+    let sandbox = Sandbox::new();
+    let empty = sandbox.root.join("empty-path");
+    fs::create_dir(&empty).unwrap();
+    let hub = LostResponse::start(ResponseLoss::Empty);
+    let output = sandbox.run_text(
+        &["peer", "ack", "ask-1", "--message", "answer"],
+        "",
+        &[
+            ("AMESH_BIND", hub.bind.as_str()),
+            ("PATH", empty.to_str().unwrap()),
+        ],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    unknown_ack(&error, &hub.bind);
+    assert!(
+        !error.to_ascii_lowercase().contains("curl"),
+        "runtime must not invoke curl: {error}"
+    );
+    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn http_proxy_env_does_not_divert_loopback() {
+    let sandbox = Sandbox::new();
+    let hub = LostResponse::start(ResponseLoss::Empty);
+    let proxy = LostResponse::start(ResponseLoss::Empty);
+    let proxy_url = format!("http://{}", proxy.bind);
+    let output = sandbox.run_text(
+        &["peer", "ack", "ask-1", "--message", "answer"],
+        "",
+        &[
+            ("AMESH_BIND", hub.bind.as_str()),
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("https_proxy", proxy_url.as_str()),
+            ("ALL_PROXY", proxy_url.as_str()),
+            ("all_proxy", proxy_url.as_str()),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    unknown_ack(&error, &hub.bind);
+    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        proxy.accepted.load(Ordering::SeqCst),
+        0,
+        "HTTP_PROXY must not intercept AMESH_BIND"
+    );
+}
+
+#[test]
+fn post_ack_does_not_follow_a_redirect() {
+    let sandbox = Sandbox::new();
+    let hub = LostResponse::start(ResponseLoss::Redirect);
+    let output = sandbox.run_text(
+        &["peer", "ack", "ask-1", "--message", "answer"],
+        "",
+        &[("AMESH_BIND", &hub.bind)],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hub.redirects.load(Ordering::SeqCst),
+        0,
+        "POST /ack must not be replayed onto Location"
+    );
+}
+
+#[test]
+fn mcp_stdio_does_not_replay_a_lost_post() {
+    let sandbox = Sandbox::new();
+    let hub = LostResponse::start(ResponseLoss::Empty);
+    let output = sandbox.run_text(
+        &["mcp", "--peer-id", "caller"],
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"amesh_whoami","arguments":{}}}).to_string(),
+        &[("AMESH_BIND", &hub.bind)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["code"], -32000);
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("outcome unknown"), "{message}");
+    assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consecutive_mcp_calls_reuse_the_connection() {
+    use axum::extract::{ConnectInfo, Json};
+    use axum::routing::{get, post};
+    use std::net::SocketAddr;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    let (connections, seen) = std::sync::mpsc::channel();
+    let app = axum::Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"name":"amesh", "ok":true})) }),
+        )
+        .route(
+            "/mcp",
+            post(
+                move |ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(rpc): Json<Value>| {
+                    let connections = connections.clone();
+                    async move {
+                        connections.send(addr).unwrap();
+                        Json(json!({"jsonrpc": "2.0", "id": rpc["id"], "result": {}}))
+                    }
+                },
+            ),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let sandbox = Sandbox::new();
+    let input = [1, 2]
+        .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}).to_string())
+        .join("\n");
+    let output = sandbox.run_text(
+        &["mcp", "--peer-id", "caller"],
+        &input,
+        &[("AMESH_BIND", &bind)],
+    );
+    server.abort();
+    assert!(output.status.success(), "{output:?}");
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+    for (reply, id) in replies.iter().zip([1, 2]) {
+        assert_eq!(reply, &json!({"jsonrpc":"2.0", "id":id, "result":{}}));
+    }
+    let ports: Vec<_> = seen.try_iter().collect();
+    assert_eq!(ports.len(), 2);
+    assert_eq!(
+        ports[0], ports[1],
+        "both MCP calls should use one TCP connection"
+    );
+}

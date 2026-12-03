@@ -364,7 +364,7 @@ impl Sandbox {
             .spawn()
             .unwrap();
         /* only a backstop for a CLI that stopped making progress: the CLI bounds its own waits
-        (ensure_daemon 2 s, curl --max-time 5 per hub request, three requests in a hook), so a
+        (ensure_daemon 2 s, 5 s per hub request, three requests in a hook), so a
         slow but healthy run must finish well inside it; tests assert the outcome, not the time */
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
@@ -742,24 +742,33 @@ fn stop_log_holders(root: &PathBuf) {
     }
 }
 
+/* one request on a connection of its own, read until the hub closes it, so the tests reach the
+hub whatever client the CLI uses; None when no complete response came back within the budget */
+fn hub_http(
+    bind: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    budget: Duration,
+) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(&bind.parse().ok()?, budget).ok()?;
+    stream.set_read_timeout(Some(budget)).ok()?;
+    stream.set_write_timeout(Some(budget)).ok()?;
+    let body = body.map(Value::to_string).unwrap_or_default();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer cli-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
 fn health_name(bind: &str) -> Option<String> {
-    let output = Command::new("curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--fail-with-body",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "0.5",
-            &format!("http://{bind}/health"),
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let (status, body) = hub_http(bind, "GET", "/health", None, Duration::from_millis(500))?;
+    if status >= 400 {
         return None;
     }
-    let body: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let body: Value = serde_json::from_str(&body).ok()?;
     if body["ok"] == true {
         body["name"].as_str().map(str::to_string)
     } else {
@@ -3685,18 +3694,9 @@ fn codex_stop_blocks_when_ask_is_open() {
 /* the pending read alone, never settled: what a reader whose answer or settle was lost
 leaves behind */
 fn pending_read(sandbox: &Sandbox, peer: &str) -> Value {
-    let output = Command::new("curl")
-        .args([
-            "--silent",
-            "--noproxy",
-            "*",
-            "--header",
-            "Authorization: Bearer cli-test-token",
-            &format!("http://{}/asks/pending?peer_id={peer}", sandbox.bind),
-        ])
-        .output()
-        .unwrap();
-    serde_json::from_slice(&output.stdout).unwrap()
+    let path = format!("/asks/pending?peer_id={peer}");
+    let (_, body) = hub_http(&sandbox.bind, "GET", &path, None, Duration::from_secs(5)).unwrap();
+    serde_json::from_str(&body).unwrap()
 }
 
 /* a peer with no socket, so what it is sent waits in the hub's inbox */
@@ -3793,6 +3793,101 @@ fn a_hook_settles_the_inbox_it_showed() {
     );
 }
 
+/* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
+read whole, framed by Content-Length, so the settle is told by its exact path before any byte
+of it is forwarded, whether the client opens a connection per request or keeps one open */
+struct SettleCutter {
+    bind: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SettleCutter {
+    fn start(upstream: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut relays = Vec::new();
+            for client in listener.incoming() {
+                if halt.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (Ok(client), Ok(server)) = (client, TcpStream::connect(&upstream)) else {
+                    continue;
+                };
+                let ends = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                relays.push((
+                    ends,
+                    std::thread::spawn(move || cut_settle(&client, &server)),
+                ));
+            }
+            for ((client, server), relay) in relays {
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                let _ = server.shutdown(std::net::Shutdown::Both);
+                let _ = relay.join();
+            }
+        });
+        Self {
+            bind,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for SettleCutter {
+    /* woken like AcceptCounter; joining proves the listener and every relayed connection are
+    closed */
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(&self.bind);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn cut_settle(client: &TcpStream, server: &TcpStream) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = std::io::copy(&mut &*server, &mut &*client);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        });
+        let mut requests = BufReader::new(client);
+        let mut to_hub = server;
+        loop {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                if matches!(requests.read_until(b'\n', &mut head), Ok(0) | Err(_)) {
+                    let _ = server.shutdown(std::net::Shutdown::Write);
+                    return;
+                }
+            }
+            let text = String::from_utf8_lossy(&head);
+            if text.split(' ').nth(1) == Some("/asks/pending/settle") {
+                break;
+            }
+            let length = text
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            if requests.read_exact(&mut body).is_err()
+                || to_hub.write_all(&head).is_err()
+                || to_hub.write_all(&body).is_err()
+            {
+                break;
+            }
+        }
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = server.shutdown(std::net::Shutdown::Both);
+    });
+}
+
 #[test]
 fn a_hook_whose_settle_cannot_reach_the_hub_leaves_the_inbox_to_come_back() {
     let mut sandbox = Sandbox::new();
@@ -3800,23 +3895,15 @@ fn a_hook_whose_settle_cannot_reach_the_hub_leaves_the_inbox_to_come_back() {
     let payload = json!({"session_id": "lease-lost", "cwd": sandbox.root});
     let peer_id = codex_hook_peer(&sandbox, &payload);
     sandbox.json(&["peer", "notify", &peer_id, "comes-back"], None);
-    /* a curl that reaches the hub for everything but the settle, which it sends to a socket
-    nobody listens on */
-    let bin = sandbox.root.join("lost-settle");
-    fs::create_dir(&bin).unwrap();
-    let curl = bin.join("curl");
-    fs::write(
-        &curl,
-        "#!/bin/sh\ncase \"$*\" in *asks/pending/settle*) set -- --unix-socket \"$0.sock\" \"$@\" ;; esac\nPATH=${PATH#*:} exec curl \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let proxy = SettleCutter::start(sandbox.bind.clone());
     let lost = sandbox.run_text(
         &["hook", "prompt", "--backend", "codex"],
         &payload.to_string(),
-        &[("PATH", &path)],
+        &[("AMESH_BIND", &proxy.bind)],
     );
+    let bind = proxy.bind.clone();
+    drop(proxy);
+    assert!(listen_pids(&bind).is_empty(), "the proxy stops listening");
     let stderr = String::from_utf8_lossy(&lost.stderr);
     assert!(lost.status.success(), "{stderr}");
     hook_shows(&lost, "comes-back");
@@ -9435,18 +9522,15 @@ fn activity_of(sandbox: &Sandbox, peer: &str) -> Value {
 }
 
 fn snapshot_row(sandbox: &Sandbox, peer: &str) -> Value {
-    let output = Command::new("curl")
-        .args([
-            "--silent",
-            "--noproxy",
-            "*",
-            "--header",
-            "Authorization: Bearer cli-test-token",
-            &format!("http://{}/snapshot", sandbox.bind),
-        ])
-        .output()
-        .unwrap();
-    let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (_, body) = hub_http(
+        &sandbox.bind,
+        "GET",
+        "/snapshot",
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
     snapshot["roster"]
         .as_array()
         .unwrap()
@@ -9531,22 +9615,15 @@ fn a_restarted_hub_hears_a_claude_sessions_last_activity_again() {
         let _ = daemon.wait();
     }
     sandbox.start();
-    let fresher = Command::new("curl")
-        .args([
-            "--silent",
-            "--noproxy",
-            "*",
-            "--header",
-            "Authorization: Bearer cli-test-token",
-            "--header",
-            "Content-Type: application/json",
-            "--data",
-            r#"{"session_id": "S1", "state": "work", "source": "fresher"}"#,
-            &format!("http://{}/activity", sandbox.bind),
-        ])
-        .output()
-        .unwrap();
-    let fresher = String::from_utf8_lossy(&fresher.stdout);
+    let report = json!({"session_id": "S1", "state": "work", "source": "fresher"});
+    let (_, fresher) = hub_http(
+        &sandbox.bind,
+        "POST",
+        "/activity",
+        Some(&report),
+        Duration::from_secs(5),
+    )
+    .unwrap();
     assert!(fresher.contains(r#""state":"work""#), "{fresher}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while snapshot_row(&sandbox, claude)["push"] != true {
@@ -9881,7 +9958,7 @@ fn an_activity_report_gives_up_on_a_hub_that_does_not_answer() {
     });
     /* the report is best effort: it answers and does not fail the turn. A report without a
     budget would never exit and trip the run backstop; the one-second budget itself is pinned
-    by the curl_max_time unit test */
+    by the request_timeout unit test */
     let output = sandbox.run_text(
         &["hook", "idle", "--backend=pi"],
         r#"{"session_id": "s1"}"#,

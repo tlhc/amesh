@@ -1,7 +1,7 @@
 use super::*;
 
 /* a hub that answers one request and hands the body back, so a command's JSON can be
-asserted without a real hub. curl sends no Expect header for the small bodies here */
+asserted without a real hub */
 fn hub_once(bind: &str, status: &str, reply: Value) -> std::sync::mpsc::Receiver<Value> {
     let listener = TcpListener::bind(bind).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();

@@ -21,13 +21,19 @@ use crate::wire::{Delivery, DeliveryCondition};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod drainer;
+pub(crate) mod http;
+pub(crate) use http::request;
+use http::{health_is_amesh_within, HubError};
 mod setup_update;
 
 pub(crate) const HUB_CONNECT_FAILED: &str = "amesh daemon unreachable";
 pub(crate) const HUB_RESPONSE_INCOMPLETE: &str = "amesh hub response incomplete";
 
-pub(crate) fn is_transport_error(error: &str) -> bool {
-    error.contains(HUB_CONNECT_FAILED) || error.contains(HUB_RESPONSE_INCOMPLETE)
+fn is_transport_error(error: &(dyn Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable(_) | HubError::Incomplete(_))
+    )
 }
 const AMESH_OPENCODE_HOOK_MARK: &str = "/* amesh-plugin:opencode:v1 */";
 const AMESH_PI_HOOK_MARK: &str = "export default function AmeshHooks";
@@ -46,7 +52,7 @@ const HELP: &str = "amesh [serve|status|doctor|gc|setup|uninstall|peer|jobs|sche
 daemon
   serve                            Start the daemon
   status                           Show daemon health and peers
-  doctor [--home DIR]               Check daemon, curl, runtimes and hook installation
+  doctor [--home DIR]               Check daemon, runtimes, hooks and installer curl availability
   gc [--apply true] [--attachments-days N] [--home DIR]
                                    Default dry-run. --apply true deletes leftover stamps/logs and dead pid files.
                                    Attachments are skipped unless --attachments-days N is set.
@@ -192,7 +198,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         "knowledge" => knowledge(&args[1..])?,
         "hook" => {
             return match hook(&args[1..]) {
-                Err(error) if is_transport_error(&error.to_string()) => Ok(()),
+                Err(error) if is_transport_error(error.as_ref()) => Ok(()),
                 result => result,
             }
         }
@@ -303,101 +309,6 @@ impl Args {
 
 const HUB_WAIT_CAP_SECS: u64 = crate::hub::WAIT_MAX_SECS;
 
-fn curl_max_time(path: &str, body: Option<&Value>) -> String {
-    /* activity is only shown: each report gets a one-second HTTP request budget */
-    if path == "/activity" {
-        return "1".into();
-    }
-    let wait = if path.starts_with("/asks/") && path.ends_with("/wait") {
-        body.map(|b| &b["timeout_seconds"])
-    } else if path == "/mcp"
-        && body.and_then(|b| b["params"]["name"].as_str()) == Some("amesh_wait")
-    {
-        body.map(|b| &b["params"]["arguments"]["timeout_seconds"])
-    } else {
-        return "5".into();
-    };
-    /* a wait gets ten seconds over the hub budget it asked for */
-    (wait
-        .and_then(Value::as_u64)
-        .unwrap_or(45)
-        .min(HUB_WAIT_CAP_SECS)
-        + 10)
-        .to_string()
-}
-
-pub(crate) fn request(method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-    let bind: SocketAddr = std::env::var("AMESH_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8378".into())
-        .parse()?;
-    let max_time = curl_max_time(path, body.as_ref());
-    let mut curl = Command::new("curl");
-    curl.args([
-        "--disable",
-        "--silent",
-        "--show-error",
-        "--fail-with-body",
-        "--noproxy",
-        "*",
-        "--connect-timeout",
-        "2",
-        "--max-time",
-        &max_time,
-        "--request",
-        method,
-        "--header",
-        "Content-Type: application/json",
-    ]);
-    if let Ok(token) = std::env::var("AMESH_TOKEN") {
-        if !token.is_empty() {
-            if token.contains(['\r', '\n']) {
-                return Err("AMESH_TOKEN contains a line break".into());
-            }
-            curl.args(["--header", &format!("Authorization: Bearer {token}")]);
-        }
-    }
-    if body.is_some() {
-        curl.args(["--data-binary", "@-"]);
-    }
-    curl.arg(format!("http://{bind}{path}"));
-    let mut child = curl
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(body) = body {
-        child
-            .stdin
-            .take()
-            .ok_or("curl stdin unavailable")?
-            .write_all(body.to_string().as_bytes())?;
-    } else {
-        drop(child.stdin.take());
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let detail = format!(
-            "{method} {path}: {} {}",
-            String::from_utf8_lossy(&output.stderr).trim(),
-            String::from_utf8_lossy(&output.stdout).trim()
-        );
-        /* 6 dns, 7 refused: no daemon was reached */
-        if matches!(output.status.code(), Some(6 | 7)) {
-            return Err(
-                format!("{HUB_CONNECT_FAILED} at {bind}, run `amesh doctor`: {detail}").into(),
-            );
-        }
-        /* 18 partial, 28 timeout, 52 empty, 55 send, 56 recv: outcome unknown */
-        if matches!(output.status.code(), Some(18 | 28 | 52 | 55 | 56)) {
-            return Err(format!(
-                "{HUB_RESPONSE_INCOMPLETE} at {bind}; outcome unknown, the hub may have applied the request; check state before retrying anything with side effects: {detail}"
-            ).into());
-        }
-        return Err(detail.into());
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 fn bind_addr() -> Result<SocketAddr> {
     std::env::var("AMESH_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8378".into())
@@ -442,43 +353,6 @@ fn default_state_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".amesh")
         .join("state.db")
-}
-
-fn health_is_amesh_within(budget: Duration) -> bool {
-    if budget.is_zero() {
-        return false;
-    }
-    let Ok(bind) = bind_addr() else {
-        return false;
-    };
-    let secs = budget.as_secs_f64().min(0.3);
-    if secs <= 0.0 {
-        return false;
-    }
-    let connect = secs.min(0.2);
-    let Ok(output) = Command::new("curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--fail-with-body",
-            "--noproxy",
-            "*",
-            "--connect-timeout",
-            &format!("{connect:.2}"),
-            "--max-time",
-            &format!("{secs:.2}"),
-            &format!("http://{bind}/health"),
-        ])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    serde_json::from_slice::<Value>(&output.stdout)
-        .ok()
-        .is_some_and(|body| body["ok"] == true && body["name"] == "amesh")
 }
 
 fn bind_occupied(addr: SocketAddr, budget: Duration) -> bool {
@@ -1214,7 +1088,7 @@ fn peer(raw: &[String]) -> Result<Value> {
                 ) {
                     /* a restarting hub drops the connection while the ask survives in its
                     state file, so the wait resumes once the hub listens again */
-                    Err(error) if is_transport_error(&error.to_string()) => {
+                    Err(error) if is_transport_error(error.as_ref()) => {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         std::thread::sleep(remaining.min(Duration::from_secs(2)));
                         if Instant::now() >= deadline {
@@ -3875,10 +3749,10 @@ fn ask_open(cid: &str) -> Option<bool> {
         Some(json!({"timeout_seconds": 0})),
     ) {
         Ok(ask) => ask["open"].as_bool(),
-        Err(error) => {
-            let text = error.to_string();
-            (text.contains("returned error: 404") && text.contains("unknown ask")).then_some(false)
-        }
+        Err(error) => matches!(error.downcast_ref::<HubError>(),
+            Some(HubError::Status { code: 404, body, .. }) if body.contains("unknown ask")
+        )
+        .then_some(false),
     }
 }
 
@@ -4767,7 +4641,10 @@ fn hook(raw: &[String]) -> Result<()> {
     let registered = match register() {
         Err(error)
             if pi_prompt
-                && error.to_string().starts_with(HUB_CONNECT_FAILED)
+                && matches!(
+                    error.downcast_ref::<HubError>(),
+                    Some(HubError::Unreachable(_))
+                )
                 && bind_addr().is_ok_and(local_spawn_bind) =>
         {
             ensure_daemon();
@@ -4780,10 +4657,13 @@ fn hook(raw: &[String]) -> Result<()> {
                 && backend != Backend::Pi
                 && backend != Backend::OpenCode
                 && bind_addr().is_ok_and(local_spawn_bind)
-                && is_transport_error(&error.to_string()) =>
+                && is_transport_error(error.as_ref()) =>
         {
             let bind = bind_addr().map(|addr| addr.to_string()).unwrap_or_default();
-            let context = if error.to_string().contains(HUB_RESPONSE_INCOMPLETE) {
+            let context = if matches!(
+                error.downcast_ref::<HubError>(),
+                Some(HubError::Incomplete(_))
+            ) {
                 format!("amesh: the hub at {bind} gave no complete response; this session may already be registered. Check `amesh peer list`; if the peer is missing, run `amesh doctor`.")
             } else {
                 format!("amesh: the hub at {bind} did not answer, so this session may not be on the mesh; run `amesh doctor` to see why.")
