@@ -652,3 +652,81 @@ async fn a_failed_close_keeps_its_record_until_a_live_readers_read_writes_it() {
     assert!(state.inner.lock().await.unwritten.is_none());
     assert_eq!(Hub::open(&path).unwrap().inbox.records("worker"), &[record]);
 }
+
+#[test]
+fn failed_snapshot_write_preserves_observed_liveness_for_the_same_session() {
+    let path = temp_state("rollback-liveness");
+    let mut hub = Hub::open(&path).unwrap();
+    let _w = recv_peer(&mut hub, "same");
+    let _old = recv_peer(&mut hub, "rebound");
+    for peer in hub.peers.values_mut() {
+        peer.session_id = "old".into();
+        peer.last_seen = 100;
+    }
+    persist(&mut hub).unwrap();
+    hub.peers.get_mut("same").unwrap().last_seen = 120;
+    let rebound = hub.peers.get_mut("rebound").unwrap();
+    rebound.session_id = "new".into();
+    rebound.last_seen = 130;
+    hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    assert!(persist_ok(&mut hub).is_err());
+    assert_eq!(hub.peers["same"].last_seen, 120);
+    assert_eq!(hub.peers["rebound"].session_id, "old");
+    assert_eq!(hub.peers["rebound"].last_seen, 100);
+}
+
+#[tokio::test]
+async fn a_failed_session_bind_keeps_the_previous_heartbeat_and_backlog() {
+    for session in ["", "session-before"] {
+        let (app, state, _path) = test_app_with_hub();
+        register(app.clone(), "worker", "pi", "default").await;
+        let fresh = now_unix();
+        {
+            let mut hub = state.lock().await;
+            let peer = hub.peers.get_mut("worker").unwrap();
+            peer.session_id = session.into();
+            peer.last_seen = fresh - 600;
+            queue_inbox(
+                &mut hub,
+                "worker",
+                [json!({"id":"evt-owed","type":"notify"})],
+                17,
+            );
+            persist(&mut hub).unwrap();
+            hub.peers.get_mut("worker").unwrap().last_seen = fresh;
+            set_activity(
+                &mut hub,
+                "worker",
+                &ActivityReport {
+                    state: "work".into(),
+                    source: None,
+                    reason: None,
+                    check: false,
+                    ends_wait: false,
+                },
+                fresh,
+            );
+            hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+        }
+        let (status, body) = json_req(
+            app,
+            "POST",
+            "/peers",
+            json!({
+                "peer_id":"worker", "name":"worker", "backend":"pi",
+                "circle":"default", "session_id":"session-after"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let mut hub = state.lock().await;
+        assert_eq!(hub.peers["worker"].session_id, session);
+        assert_eq!(hub.activity["worker"].state, "work");
+        assert!(
+            hub.peers["worker"].last_seen >= fresh,
+            "the rollback lost a prior heartbeat"
+        );
+        refresh_peers(&mut hub);
+        assert_eq!(hub.inbox.records("worker")[0].event()["id"], "evt-owed");
+    }
+}

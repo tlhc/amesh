@@ -1898,3 +1898,268 @@ async fn a_connection_closed_while_it_waits_leaves_the_name_to_the_one_still_wai
         "the connection still there keeps the name"
     );
 }
+
+#[tokio::test]
+async fn standalone_notify_and_recv_can_commit_with_unrelated_writes_blocked() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let (state, path, url) = socket_hub().await;
+    let mut socket = connect_worker(&url, true).await;
+    assert_eq!(socket_frame(&mut socket).await["type"], "connected");
+    state
+        .inner
+        .lock()
+        .await
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_full_write BEFORE INSERT ON recv_peers
+         BEGIN SELECT RAISE(ABORT, 'unrelated full write'); END;",
+        )
+        .unwrap();
+
+    let (status, notice) = json_req(
+        router(state.clone()),
+        "POST",
+        "/notify",
+        json!({"to_peer":"worker","message":"delta"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{notice}");
+    let copy = socket_frame(&mut socket).await;
+    assert_eq!(copy["id"], notice["id"]);
+    assert_eq!(
+        Hub::open(&path).unwrap().inbox.records("worker")[0].event()["id"],
+        copy["id"]
+    );
+    socket
+        .send(WsMsg::Text(
+            json!({"type":"recv","id":copy["id"]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        until(
+            &state,
+            |hub| hub.inbox.count("worker") == 0,
+            "receipt is persisted",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
+}
+
+#[tokio::test]
+async fn a_failed_incremental_recv_preserves_the_record_and_replays_after_restart() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let (state, path, url) = socket_hub().await;
+    let mut socket = connect_worker(&url, true).await;
+    assert_eq!(socket_frame(&mut socket).await["type"], "connected");
+    let (_, reply) = json_req(
+        router(state.clone()),
+        "POST",
+        "/notify",
+        json!({"to_peer":"worker","message":"hold"}),
+    )
+    .await;
+    let id = reply["id"].as_str().unwrap();
+    assert_eq!(socket_frame(&mut socket).await["id"], id);
+    state
+        .inner
+        .lock()
+        .await
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_recv BEFORE DELETE ON inbox
+         BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
+        )
+        .unwrap();
+    socket
+        .send(WsMsg::Text(
+            json!({"type":"recv","id":id}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    socket.send(WsMsg::Ping(vec![42].into())).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        WsMsg::Pong(vec![42].into())
+    );
+    {
+        let hub = state.inner.lock().await;
+        assert!(hub.last_write_failed);
+        assert_eq!(hub.inbox.records("worker")[0].event()["id"], id);
+    }
+    assert_eq!(
+        Hub::open(&path).unwrap().inbox.records("worker")[0].event()["id"],
+        id
+    );
+    drop(socket);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        until(
+            &state,
+            |hub| !hub.sockets.contains_key("worker"),
+            "the original connection closes before reopening the store",
+        ),
+    )
+    .await
+    .unwrap();
+
+    let restarted = App {
+        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        token: None,
+        state_path: path.to_path_buf(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let app = router(restarted.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut socket = connect_worker(&url, true).await;
+    assert_eq!(socket_frame(&mut socket).await["type"], "connected");
+    assert_eq!(socket_frame(&mut socket).await["id"], id);
+    server.abort();
+}
+
+#[test]
+fn a_recv_count_mismatch_falls_back_to_the_snapshot() {
+    let path = temp_state("recv-count-mismatch");
+    let mut hub = Hub::open(&path).unwrap();
+    let _socket = recv_peer(&mut hub, "worker");
+    queue_inbox(
+        &mut hub,
+        "worker",
+        [
+            json!({"id":"evt-matching","type":"notify"}),
+            json!({"id":"evt-matching","type":"notify","message":"second"}),
+        ],
+        17,
+    );
+    persist(&mut hub).unwrap();
+    hub.db
+        .execute(
+            "UPDATE inbox SET payload=json_set(payload,'$.id','evt-on-disk') WHERE seq=1",
+            [],
+        )
+        .unwrap();
+    persist_received(&mut hub, "worker", "evt-matching").unwrap();
+    assert_eq!(hub.inbox.count("worker"), 0);
+    assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
+}
+
+#[tokio::test]
+async fn a_failed_notify_append_leaves_nothing_to_deliver() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let (state, path, url) = socket_hub().await;
+    let mut socket = connect_worker(&url, true).await;
+    assert_eq!(socket_frame(&mut socket).await["type"], "connected");
+    state
+        .inner
+        .lock()
+        .await
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_notify BEFORE INSERT ON inbox
+         BEGIN SELECT RAISE(ABORT, 'notify write failed'); END;",
+        )
+        .unwrap();
+    let (status, body) = json_req(
+        router(state.clone()),
+        "POST",
+        "/notify",
+        json!({"to_peer":"worker","message":"uncommitted"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(state.inner.lock().await.inbox.count("worker"), 0);
+    assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
+    socket.send(WsMsg::Ping(vec![42].into())).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        WsMsg::Pong(vec![42].into())
+    );
+}
+
+async fn inbox_after_a_failed_disconnect() -> (App, TempState) {
+    let path = temp_state("inbox-unwritten");
+    let mut hub = Hub::open(&path).unwrap();
+    let rx = recv_peer(&mut hub, "worker");
+    let generation = hub.conn_gen;
+    queue_inbox(
+        &mut hub,
+        "worker",
+        [json!({"type":"notify","id":"evt-original"})],
+        17,
+    );
+    persist(&mut hub).unwrap();
+    hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    let app = App {
+        inner: Arc::new(Mutex::new(hub)),
+        token: None,
+        state_path: path.to_path_buf(),
+    };
+    close_connection(&app, "worker", generation, true, rx, vec![]).await;
+    {
+        let hub = app.inner.lock().await;
+        assert!(hub.unwritten.is_some());
+        hub.db.execute_batch("PRAGMA query_only = OFF").unwrap();
+    }
+    (app, path)
+}
+
+fn fail_and_restore_inbox(hub: &mut Hub) {
+    hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    assert!(persist_ok(hub).is_err());
+    hub.db.execute_batch("PRAGMA query_only = OFF").unwrap();
+}
+
+#[tokio::test]
+async fn later_rollback_does_not_restore_an_acknowledged_inbox_record() {
+    let (app, path) = inbox_after_a_failed_disconnect().await;
+    let mut hub = app.inner.lock().await;
+    persist_received(&mut hub, "worker", "evt-original").unwrap();
+    assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
+    fail_and_restore_inbox(&mut hub);
+    assert_eq!(
+        hub.inbox.count("worker"),
+        0,
+        "the old rollback image must not restore the receipt"
+    );
+}
+
+#[tokio::test]
+async fn later_rollback_keeps_an_inbox_notification_that_was_committed() {
+    let (app, path) = inbox_after_a_failed_disconnect().await;
+    let (status, reply) = json_req(
+        router(app.clone()),
+        "POST",
+        "/notify",
+        json!({"to_peer":"worker","message":"retained"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut hub = app.inner.lock().await;
+    let expected = hub.inbox.records("worker").to_vec();
+    assert_eq!(expected[1].event()["id"], reply["id"]);
+    assert_eq!(Hub::open(&path).unwrap().inbox.records("worker"), expected);
+    fail_and_restore_inbox(&mut hub);
+    assert_eq!(
+        hub.inbox.records("worker"),
+        expected,
+        "the old rollback image must not discard the notification"
+    );
+}

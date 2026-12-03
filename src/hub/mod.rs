@@ -1049,7 +1049,18 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
     Ok(disk)
 }
 
-fn apply_disk(hub: &mut Hub, disk: DiskState) {
+fn apply_disk(hub: &mut Hub, mut disk: DiskState) {
+    /* Heartbeats are observed in memory. A rollback to an older snapshot must
+    keep the newer observation for the same session. */
+    for (id, restored) in &mut disk.peers {
+        if let Some(current) = hub
+            .peers
+            .get(id)
+            .filter(|p| p.session_id == restored.session_id)
+        {
+            restored.last_seen = restored.last_seen.max(current.last_seen);
+        }
+    }
     hub.peers = disk.peers;
     hub.asks = disk.asks;
     hub.jobs = disk.jobs;
@@ -1244,6 +1255,40 @@ fn persist_ok_with(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))));
     }
     Ok(())
+}
+
+/* Inbox-only mutations commit before changing memory. A pending recovery still
+needs the full snapshot so a later rollback cannot resurrect a removed record. */
+fn write_inbox_change(
+    hub: &mut Hub,
+    change: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<bool>,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    if hub.last_write_failed || hub.unwritten.is_some() {
+        return Ok(false);
+    }
+    let result: rusqlite::Result<bool> = (|| {
+        let tx = hub.db.transaction()?;
+        if !change(&tx)? {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    })();
+    match result {
+        Ok(true) => {
+            hub.changes.send_modify(|count| *count += 1);
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(error) => {
+            hub.last_write_failed = true;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            ))
+        }
+    }
 }
 
 fn auth_headers(app: &App) -> HeaderMap {
@@ -1489,6 +1534,16 @@ fn persist_then_deliver(
     event: Value,
     now: u64,
 ) -> Result<(), (StatusCode, Json<Value>)> {
+    deliver_with_inbox_write(hub, to, event, now, |_, _, _| Ok(false))
+}
+
+fn deliver_with_inbox_write(
+    hub: &mut Hub,
+    to: &str,
+    event: Value,
+    now: u64,
+    write_inbox: impl FnOnce(&mut Hub, &str, &QueuedRecord) -> Result<bool, (StatusCode, Json<Value>)>,
+) -> Result<(), (StatusCode, Json<Value>)> {
     /* an inbox keyed by anything other than a live peer_id is never collected: the prune
     path only drops the inbox of peers it removes. Callers that cannot check the target
     themselves, an ack replying to a departed asker and a schedule firing at one, would
@@ -1506,8 +1561,11 @@ fn persist_then_deliver(
         copy, and only the peer's recv for this id takes the record away */
         let event = with_event_id(event);
         let record = QueuedRecord::new(event.clone(), now);
+        let committed = write_inbox(hub, &key, &record)?;
         hub.inbox.enqueue(&key, [record.clone()]);
-        persist_ok(hub)?;
+        if !committed {
+            persist_ok(hub)?;
+        }
         push_event(hub, event.clone());
         if !unsettled {
             if let Some((_, tx)) = hub.sockets.get(&key) {
@@ -2443,7 +2501,6 @@ async fn register_peer(
     let binding = !peer.session_id.is_empty() && old.is_some_and(|row| row.session_id.is_empty());
     if replaced {
         eprintln!("amesh: dropping backlog of {peer_id}: it belongs to another session");
-        hub.activity.remove(&peer_id);
         hub.owed.remove(&peer_id);
         hub.inbox.remove_peer(&peer_id);
         if !hub.recv_live.contains(&peer_id) {
@@ -2493,13 +2550,26 @@ async fn register_peer(
         }
     }
     let to_push = hub.inbox.records(&peer_id)[replay_start..].to_vec();
-    hub.peers.insert(peer_id.clone(), peer.clone());
+    let previous = hub.peers.insert(peer_id.clone(), peer.clone());
     let replies = queue_replies(&mut hub, replies, now);
     let replays = to_push
         .into_iter()
         .map(|record| (peer_id.clone(), record))
         .collect();
-    persist_ok(&mut hub)?;
+    if let Err(error) = persist_ok(&mut hub) {
+        /* Keep observations from the previous session, even if the proposed
+        row had already replaced it in memory before the write failed. */
+        if let Some(previous) = previous {
+            if let Some(restored) = hub
+                .peers
+                .get_mut(&peer_id)
+                .filter(|row| row.session_id == previous.session_id)
+            {
+                restored.last_seen = restored.last_seen.max(previous.last_seen);
+            }
+        }
+        return Err(error);
+    }
     /* seen when its registration is on disk: a write that stalls must not age the peer
     toward the PEER_ONLINE_SECS prune */
     if let Some(row) = hub.peers.get_mut(&peer_id) {
@@ -2507,6 +2577,9 @@ async fn register_peer(
     }
     /* only once the registration is on disk: a failed one rolls the peer back to its old
     session, and activity kept in memory would outlive the rollback */
+    if replaced {
+        hub.activity.remove(&peer_id);
+    }
     if let Some(report) = &req.activity {
         set_activity(&mut hub, &peer_id, report, now_unix());
     }
@@ -2924,7 +2997,16 @@ async fn notify(
         "to_peer": req.to_peer,
         "message": req.message,
     });
-    persist_then_deliver(&mut hub, &req.to_peer, event, now)?;
+    deliver_with_inbox_write(&mut hub, &req.to_peer, event, now, |hub, peer, record| {
+        write_inbox_change(hub, |tx| {
+            Ok(tx.execute(
+                "INSERT INTO inbox(peer_id,seq,payload,queued_at)
+                 SELECT ?1,coalesce(max(seq),-1)+1,?2,?3 FROM inbox WHERE peer_id=?1
+                 HAVING coalesce(max(seq),-1)<9223372036854775807",
+                params![peer, record.event().to_string(), record.queued_at() as i64],
+            )? == 1)
+        })
+    })?;
     Ok(Json(json!({"ok": true, "id": id})))
 }
 
@@ -7122,12 +7204,8 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
                             })
                         {
                             if let Some(id) = frame["id"].as_str() {
-                                /* persist_ok rolls back when the write fails, so a recv that
-                                   could not be recorded leaves the record owed */
-                                if acknowledge_event(&mut hub, &peer_id, id) {
-                                    if let Err((_, Json(err))) = persist_ok(&mut hub) {
-                                        eprintln!("amesh persist: {err}");
-                                    }
+                                if let Err((_, Json(err))) = persist_received(&mut hub, &peer_id, id) {
+                                    eprintln!("amesh persist: {err}");
                                 }
                             }
                         }
@@ -7163,6 +7241,34 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
 ids are a no-op so a client may safely acknowledge more than once. */
 fn acknowledge_event(hub: &mut Hub, peer_id: &str, id: &str) -> bool {
     hub.inbox.acknowledge(peer_id, id)
+}
+
+fn persist_received(
+    hub: &mut Hub,
+    peer_id: &str,
+    id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let expected = hub
+        .inbox
+        .records(peer_id)
+        .iter()
+        .filter(|r| r.event()["id"].as_str() == Some(id))
+        .count();
+    if expected == 0 {
+        return Ok(());
+    }
+    let committed = write_inbox_change(hub, |tx| {
+        Ok(tx.execute(
+            "DELETE FROM inbox WHERE peer_id=?1
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.id') END=?2",
+            params![peer_id, id],
+        )? == expected)
+    })?;
+    acknowledge_event(hub, peer_id, id);
+    if !committed {
+        persist_ok(hub)?;
+    }
+    Ok(())
 }
 
 fn record_awaiting_confirmation(hub: &mut Hub, peer_id: &str, generation: u64, frame: &Value) {
