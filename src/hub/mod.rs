@@ -1448,6 +1448,19 @@ fn persist(hub: &mut Hub) -> Result<(), String> {
     persist_with(hub, |_| Ok(()))
 }
 
+/* A synchronous transaction can wait for SQLite without occupying a Tokio worker.
+Keep it in the caller's lock scope so commit, rollback and visibility keep their order. */
+fn during_db_write<R>(write: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(write)
+    } else {
+        write()
+    }
+}
+
 fn persist_with(
     hub: &mut Hub,
     finish: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
@@ -1455,12 +1468,14 @@ fn persist_with(
     /* a failed write, an unwritten change or a fresh start leaves the store owing more than
     the rows this request touched */
     let whole = hub.resync || hub.last_write_failed || hub.unwritten.is_some();
-    let write = if whole {
-        let disk = disk_state(hub);
-        write_snapshot_with(&mut hub.db, &disk, true, finish)
-    } else {
-        write_changes(hub, finish)
-    };
+    let write = during_db_write(|| {
+        if whole {
+            let disk = disk_state(hub);
+            write_snapshot_with(&mut hub.db, &disk, true, finish)
+        } else {
+            write_changes(hub, finish)
+        }
+    });
     hub.last_write_failed = write.is_err();
     write?;
     #[cfg(test)]
@@ -1511,7 +1526,7 @@ fn write_inbox_change(
     if hub.last_write_failed || hub.unwritten.is_some() {
         return Ok(false);
     }
-    let result: rusqlite::Result<bool> = (|| {
+    let result: rusqlite::Result<bool> = during_db_write(|| {
         let tx = hub.db.transaction()?;
         if !change(&tx)? {
             tx.rollback()?;
@@ -1519,7 +1534,7 @@ fn write_inbox_change(
         }
         tx.commit()?;
         Ok(true)
-    })();
+    });
     match result {
         Ok(true) => {
             hub.changes.send_modify(|count| *count += 1);

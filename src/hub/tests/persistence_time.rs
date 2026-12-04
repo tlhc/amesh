@@ -730,3 +730,80 @@ async fn a_failed_session_bind_keeps_the_previous_heartbeat_and_backlog() {
         assert_eq!(hub.inbox.records("worker")[0].event()["id"], "evt-owed");
     }
 }
+
+/* The writer waits in SQLite on the only async worker. A separate caller releases the
+write lock, so SQLite and health can finish even when this regression is present. */
+fn check_waiting_write_leaves_the_runtime_free(route: &'static str) {
+    use std::sync::{mpsc as gate, Mutex as GateLock};
+
+    type BusyGate = (gate::SyncSender<()>, gate::Receiver<()>);
+    static BUSY_GATE: GateLock<Option<BusyGate>> = GateLock::new(None);
+    static SERIAL: GateLock<()> = GateLock::new(());
+
+    fn wait_once(_count: i32) -> bool {
+        let Some((arrived, resume)) = BUSY_GATE.lock().unwrap().take() else {
+            return false;
+        };
+        arrived.send(()).is_ok() && resume.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    let serial = SERIAL.lock().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (app, state, path) = test_app_with_hub();
+    let _worker = runtime.block_on(async {
+        let mut hub = state.lock().await;
+        let rx = recv_peer(&mut hub, "worker");
+        persist(&mut hub).unwrap();
+        hub.db.busy_handler(Some(wait_once)).unwrap();
+        rx
+    });
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let (at_tx, at_rx) = gate::sync_channel(1);
+    let (resume_tx, resume_rx) = gate::channel();
+    *BUSY_GATE.lock().unwrap() = Some((at_tx, resume_rx));
+    let body = if route == "/peers" {
+        json!({"peer_id": "second", "name": "second", "backend": "pi"})
+    } else {
+        json!({"to_peer": "worker", "message": "wait in sqlite"})
+    };
+    let writer = runtime.spawn(json_req(app.clone(), "POST", route, body));
+    let waiting = at_rx.recv_timeout(Duration::from_secs(2));
+    let (health_tx, health_rx) = gate::sync_channel(1);
+    let reader = runtime.spawn(async move {
+        let (status, _) = json_req(app, "GET", "/health", Value::Null).await;
+        let _ = health_tx.send(status);
+    });
+    let before_release = health_rx.recv_timeout(Duration::from_secs(2));
+    other.execute_batch("ROLLBACK").unwrap();
+    let _ = resume_tx.send(());
+    let (status, body) = runtime.block_on(writer).unwrap();
+    runtime.block_on(reader).unwrap();
+    drop(serial);
+
+    assert!(
+        waiting.is_ok(),
+        "{route} never reached SQLite's busy handler"
+    );
+    assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    assert_eq!(
+        before_release,
+        Ok(StatusCode::OK),
+        "/health must be served while {route} waits in SQLite"
+    );
+}
+
+#[test]
+fn waiting_to_register_leaves_the_runtime_free_to_serve_health() {
+    check_waiting_write_leaves_the_runtime_free("/peers");
+}
+
+#[test]
+fn waiting_to_notify_leaves_the_runtime_free_to_serve_health() {
+    check_waiting_write_leaves_the_runtime_free("/notify");
+}
