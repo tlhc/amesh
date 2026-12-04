@@ -2,8 +2,10 @@ mod derive;
 mod inbox;
 mod job_history;
 pub(crate) mod knowledge;
+mod tracked;
 
 use inbox::{Inbox, Outbound, QueuedRecord};
+use tracked::Tracked;
 
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -51,10 +53,14 @@ struct Hub {
     /* A rollback can restore a live receiver's promise from memory. Let the next
     pending read retry the write before treating the snapshot as clean. */
     last_write_failed: bool,
-    peers: HashMap<String, Peer>,
-    asks: HashMap<String, Ask>,
-    jobs: HashMap<String, Job>,
-    schedules: HashMap<String, Schedule>,
+    /* Loading can drop or repair rows without writing them, so the first write after a
+    start compares the whole state. This speaks for the four tracked tables only: an inbox
+    change can still be written on its own before that write. */
+    resync: bool,
+    peers: Tracked<Peer>,
+    asks: Tracked<Ask>,
+    jobs: Tracked<Job>,
+    schedules: Tracked<Schedule>,
     sockets: HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>,
     /* recv_live: peers whose current connection acknowledges every frame with a recv, so
     the inbox is the record of what they are owed and a send is only a copy of it.
@@ -553,6 +559,202 @@ fn write_snapshot(db: &mut Connection, disk: &DiskState) -> Result<(), String> {
     write_snapshot_with(db, disk, false, |_| Ok(()))
 }
 
+fn delete_missing(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    key: &str,
+    retained: &HashSet<&str>,
+) -> Result<(), String> {
+    let mut select = tx
+        .prepare(&format!("SELECT {key} FROM {table}"))
+        .map_err(|e| e.to_string())?;
+    let keys = select
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut delete = tx
+        .prepare(&format!("DELETE FROM {table} WHERE {key} = ?"))
+        .map_err(|e| e.to_string())?;
+    for id in keys {
+        if !retained.contains(id.as_str()) {
+            delete.execute([id]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_row(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    key: &str,
+    id: &str,
+) -> Result<(), String> {
+    tx.prepare_cached(&format!("DELETE FROM {table} WHERE {key} = ?"))
+        .map_err(|e| e.to_string())?
+        .execute([id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn upsert_peer(tx: &rusqlite::Transaction<'_>, p: &Peer) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT INTO peers(peer_id,name,path,backend,circle,status,description,session_id,last_seen) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (name,path,backend,circle,status,description,session_id,last_seen) = (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen) WHERE (name,path,backend,circle,status,description,session_id,last_seen) IS NOT (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen)",
+    ).map_err(|e| e.to_string())?.execute(params![p.peer_id, p.name, p.path, p.backend, p.circle, p.status, p.description, p.session_id, p.last_seen as i64],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn upsert_ask(tx: &rusqlite::Transaction<'_>, a: &Ask) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT INTO asks(correlation_id,from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(correlation_id) DO UPDATE SET (from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) = (excluded.from_peer,excluded.to_peer,excluded.to_peer_id,excluded.text,excluded.open,excluded.reply,excluded.failed,excluded.closed_at,excluded.opened_at,excluded.closed_by,excluded.from_circle,excluded.to_circle,excluded.watch_until,excluded.watch_sent) WHERE (from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) IS NOT (excluded.from_peer,excluded.to_peer,excluded.to_peer_id,excluded.text,excluded.open,excluded.reply,excluded.failed,excluded.closed_at,excluded.opened_at,excluded.closed_by,excluded.from_circle,excluded.to_circle,excluded.watch_until,excluded.watch_sent)",
+    ).map_err(|e| e.to_string())?.execute(params![a.correlation_id, a.from_peer, a.to_peer, a.to_peer_id, a.text, a.open as i32, a.reply, a.failed as i32, a.closed_at.map(|v| v as i64), a.opened_at.map(|v| v as i64), a.closed_by, a.from_circle, a.to_circle, a.watch.as_ref().map(|w| w.until as i64), a.watch.as_ref().map(|w| w.sent.as_str())],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn upsert_job(tx: &rusqlite::Transaction<'_>, j: &Job) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT INTO jobs(job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) = (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee) WHERE (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) IS NOT (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee)",
+    ).map_err(|e| e.to_string())?.execute(params![
+            j.job_id,
+            j.title,
+            j.prompt,
+            j.path,
+            j.backend,
+            j.assigned_peer,
+            j.state,
+            j.result_summary,
+            j.circle,
+            serde_json::to_string(&j.depends_on).unwrap_or_else(|_| "[]".into()),
+            j.ask_id,
+            j.from_peer,
+            j.dispatch as i32,
+            j.nudge_at.map(|v| v as i64),
+            j.finished_at.map(|v| v as i64),
+            j.created_at.map(|v| v as i64),
+            j.handoff,
+            j.watch as i32,
+            j.deadline_seconds.map(|v| v as i64),
+            j.remote_assignee.as_ref().map(serde_json::to_string).transpose()
+                .map_err(|e| e.to_string())?
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn upsert_schedule(tx: &rusqlite::Transaction<'_>, s: &Schedule) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT INTO schedules(schedule_id,from_peer,to_peer,text,kind,fire_at,every_seconds,circle) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(schedule_id) DO UPDATE SET (from_peer,to_peer,text,kind,fire_at,every_seconds,circle) = (excluded.from_peer,excluded.to_peer,excluded.text,excluded.kind,excluded.fire_at,excluded.every_seconds,excluded.circle) WHERE (from_peer,to_peer,text,kind,fire_at,every_seconds,circle) IS NOT (excluded.from_peer,excluded.to_peer,excluded.text,excluded.kind,excluded.fire_at,excluded.every_seconds,excluded.circle)",
+    ).map_err(|e| e.to_string())?.execute(params![s.schedule_id, s.from_peer, s.to_peer, s.text, s.kind, s.fire_at as i64, s.every_seconds.map(|v| v as i64), s.circle],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_inbox(
+    tx: &rusqlite::Transaction<'_>,
+    inbox: &HashMap<String, Vec<QueuedRecord>>,
+) -> Result<(), String> {
+    let mut select_peers = tx
+        .prepare("SELECT DISTINCT peer_id FROM inbox")
+        .map_err(|e| e.to_string())?;
+    let mut peers = select_peers
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<HashSet<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    peers.extend(inbox.keys().cloned());
+    let mut select = tx
+        .prepare("SELECT seq,payload,queued_at FROM inbox WHERE peer_id = ? ORDER BY seq")
+        .map_err(|e| e.to_string())?;
+    let mut delete = tx
+        .prepare("DELETE FROM inbox WHERE peer_id = ? AND seq = ?")
+        .map_err(|e| e.to_string())?;
+    let mut insert = tx
+        .prepare("INSERT INTO inbox(peer_id,seq,payload,queued_at) VALUES (?,?,?,?)")
+        .map_err(|e| e.to_string())?;
+    for peer in peers {
+        let old = select
+            .query_map([&peer], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut cursor = 0;
+        let mut seq = old.last().map_or(-1, |row| row.0);
+        for record in inbox.get(&peer).into_iter().flatten() {
+            let payload = record.event().to_string();
+            let queued_at = record.queued_at() as i64;
+            let found = old[cursor..]
+                .iter()
+                .position(|row| row.1 == payload && row.2 == queued_at)
+                .map(|offset| cursor + offset);
+            let end = found.unwrap_or(old.len());
+            for row in &old[cursor..end] {
+                delete
+                    .execute(params![peer, row.0])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(index) = found {
+                cursor = index + 1;
+            } else {
+                cursor = old.len();
+                seq = seq.checked_add(1).ok_or("inbox sequence exhausted")?;
+                insert
+                    .execute(params![peer, seq, payload, queued_at])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        for row in &old[cursor..] {
+            delete
+                .execute(params![peer, row.0])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/* peers that promised to acknowledge, what they are owed, and their MCP servers */
+fn write_peer_sets(
+    tx: &rusqlite::Transaction<'_>,
+    recv_peers: &HashSet<String>,
+    owed: &HashMap<String, Owed>,
+    mcp_servers: &HashMap<String, Vec<Value>>,
+) -> Result<(), String> {
+    for peer_id in recv_peers {
+        let owed = owed.get(peer_id);
+        tx.prepare_cached(
+            "INSERT INTO recv_peers(peer_id,pruned_at,owner) VALUES (?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (pruned_at,owner) = (excluded.pruned_at,excluded.owner) WHERE (pruned_at,owner) IS NOT (excluded.pruned_at,excluded.owner)",
+        ).map_err(|e| e.to_string())?.execute(params![
+                peer_id,
+                owed.map(|o| o.since as i64).unwrap_or(0),
+                owed.map(|o| o.owner.as_str()).unwrap_or("")
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (peer_id, servers) in mcp_servers {
+        tx.prepare_cached(
+            "INSERT INTO mcp_servers(peer_id,payload) VALUES (?,?) ON CONFLICT(peer_id) DO UPDATE SET (payload) = (excluded.payload) WHERE (payload) IS NOT (excluded.payload)",
+        ).map_err(|e| e.to_string())?.execute(params![
+                peer_id,
+                serde_json::to_string(servers).unwrap_or_else(|_| "[]".into())
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn write_snapshot_with(
     db: &mut Connection,
     disk: &DiskState,
@@ -560,8 +762,16 @@ fn write_snapshot_with(
     finish: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
 ) -> Result<(), String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    job_history::record(&tx, disk, capture_sessions).map_err(|e| e.to_string())?;
-    /* shortcut: scan current IDs on each save; add dirty tracking if this scan becomes costly. */
+    /* before the asks are written: an attempt takes its session only while its ask is not
+    yet in the store */
+    job_history::record(
+        &tx,
+        disk.jobs.values(),
+        &disk.asks,
+        &disk.peers,
+        capture_sessions,
+    )
+    .map_err(|e| e.to_string())?;
     for (table, key, retained) in [
         (
             "peers",
@@ -603,162 +813,101 @@ fn write_snapshot_with(
             disk.recv_peers.iter().map(String::as_str).collect(),
         ),
     ] {
-        let mut select = tx
-            .prepare(&format!("SELECT {key} FROM {table}"))
-            .map_err(|e| e.to_string())?;
-        let keys = select
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let mut delete = tx
-            .prepare(&format!("DELETE FROM {table} WHERE {key} = ?"))
-            .map_err(|e| e.to_string())?;
-        for id in keys {
-            if !retained.contains(id.as_str()) {
-                delete.execute([id]).map_err(|e| e.to_string())?;
-            }
-        }
+        delete_missing(&tx, table, key, &retained)?;
     }
     for p in disk.peers.values() {
-        tx.prepare_cached(
-            "INSERT INTO peers(peer_id,name,path,backend,circle,status,description,session_id,last_seen) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (name,path,backend,circle,status,description,session_id,last_seen) = (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen) WHERE (name,path,backend,circle,status,description,session_id,last_seen) IS NOT (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen)",
-        ).map_err(|e| e.to_string())?.execute(params![p.peer_id, p.name, p.path, p.backend, p.circle, p.status, p.description, p.session_id, p.last_seen as i64],
-        )
-        .map_err(|e| e.to_string())?;
+        upsert_peer(&tx, p)?;
     }
     for a in disk.asks.values() {
-        tx.prepare_cached(
-            "INSERT INTO asks(correlation_id,from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(correlation_id) DO UPDATE SET (from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) = (excluded.from_peer,excluded.to_peer,excluded.to_peer_id,excluded.text,excluded.open,excluded.reply,excluded.failed,excluded.closed_at,excluded.opened_at,excluded.closed_by,excluded.from_circle,excluded.to_circle,excluded.watch_until,excluded.watch_sent) WHERE (from_peer,to_peer,to_peer_id,text,open,reply,failed,closed_at,opened_at,closed_by,from_circle,to_circle,watch_until,watch_sent) IS NOT (excluded.from_peer,excluded.to_peer,excluded.to_peer_id,excluded.text,excluded.open,excluded.reply,excluded.failed,excluded.closed_at,excluded.opened_at,excluded.closed_by,excluded.from_circle,excluded.to_circle,excluded.watch_until,excluded.watch_sent)",
-        ).map_err(|e| e.to_string())?.execute(params![a.correlation_id, a.from_peer, a.to_peer, a.to_peer_id, a.text, a.open as i32, a.reply, a.failed as i32, a.closed_at.map(|v| v as i64), a.opened_at.map(|v| v as i64), a.closed_by, a.from_circle, a.to_circle, a.watch.as_ref().map(|w| w.until as i64), a.watch.as_ref().map(|w| w.sent.as_str())],
-        )
-        .map_err(|e| e.to_string())?;
+        upsert_ask(&tx, a)?;
     }
     for j in disk.jobs.values() {
-        tx.prepare_cached(
-            "INSERT INTO jobs(job_id,title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) = (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee) WHERE (title,prompt,path,backend,assigned_peer,state,result_summary,circle,depends_on,ask_id,from_peer,dispatch,nudge_at,finished_at,created_at,handoff,watch,watch_deadline,remote_assignee) IS NOT (excluded.title,excluded.prompt,excluded.path,excluded.backend,excluded.assigned_peer,excluded.state,excluded.result_summary,excluded.circle,excluded.depends_on,excluded.ask_id,excluded.from_peer,excluded.dispatch,excluded.nudge_at,excluded.finished_at,excluded.created_at,excluded.handoff,excluded.watch,excluded.watch_deadline,excluded.remote_assignee)",
-        ).map_err(|e| e.to_string())?.execute(params![
-                j.job_id,
-                j.title,
-                j.prompt,
-                j.path,
-                j.backend,
-                j.assigned_peer,
-                j.state,
-                j.result_summary,
-                j.circle,
-                serde_json::to_string(&j.depends_on).unwrap_or_else(|_| "[]".into()),
-                j.ask_id,
-                j.from_peer,
-                j.dispatch as i32,
-                j.nudge_at.map(|v| v as i64),
-                j.finished_at.map(|v| v as i64),
-                j.created_at.map(|v| v as i64),
-                j.handoff,
-                j.watch as i32,
-                j.deadline_seconds.map(|v| v as i64),
-                j.remote_assignee.as_ref().map(serde_json::to_string).transpose()
-                    .map_err(|e| e.to_string())?
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        upsert_job(&tx, j)?;
     }
     for s in disk.schedules.values() {
-        tx.prepare_cached(
-            "INSERT INTO schedules(schedule_id,from_peer,to_peer,text,kind,fire_at,every_seconds,circle) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(schedule_id) DO UPDATE SET (from_peer,to_peer,text,kind,fire_at,every_seconds,circle) = (excluded.from_peer,excluded.to_peer,excluded.text,excluded.kind,excluded.fire_at,excluded.every_seconds,excluded.circle) WHERE (from_peer,to_peer,text,kind,fire_at,every_seconds,circle) IS NOT (excluded.from_peer,excluded.to_peer,excluded.text,excluded.kind,excluded.fire_at,excluded.every_seconds,excluded.circle)",
-        ).map_err(|e| e.to_string())?.execute(params![s.schedule_id, s.from_peer, s.to_peer, s.text, s.kind, s.fire_at as i64, s.every_seconds.map(|v| v as i64), s.circle],
-        )
-        .map_err(|e| e.to_string())?;
+        upsert_schedule(&tx, s)?;
     }
-    {
-        let mut select_peers = tx
-            .prepare("SELECT DISTINCT peer_id FROM inbox")
-            .map_err(|e| e.to_string())?;
-        let mut peers = select_peers
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<HashSet<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        peers.extend(disk.inbox.keys().cloned());
-        let mut select = tx
-            .prepare("SELECT seq,payload,queued_at FROM inbox WHERE peer_id = ? ORDER BY seq")
-            .map_err(|e| e.to_string())?;
-        let mut delete = tx
-            .prepare("DELETE FROM inbox WHERE peer_id = ? AND seq = ?")
-            .map_err(|e| e.to_string())?;
-        let mut insert = tx
-            .prepare("INSERT INTO inbox(peer_id,seq,payload,queued_at) VALUES (?,?,?,?)")
-            .map_err(|e| e.to_string())?;
-        for peer in peers {
-            let old = select
-                .query_map([&peer], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            let mut cursor = 0;
-            let mut seq = old.last().map_or(-1, |row| row.0);
-            for record in disk.inbox.get(&peer).into_iter().flatten() {
-                let payload = record.event().to_string();
-                let queued_at = record.queued_at() as i64;
-                let found = old[cursor..]
-                    .iter()
-                    .position(|row| row.1 == payload && row.2 == queued_at)
-                    .map(|offset| cursor + offset);
-                let end = found.unwrap_or(old.len());
-                for row in &old[cursor..end] {
-                    delete
-                        .execute(params![peer, row.0])
-                        .map_err(|e| e.to_string())?;
-                }
-                if let Some(index) = found {
-                    cursor = index + 1;
-                } else {
-                    cursor = old.len();
-                    seq = seq.checked_add(1).ok_or("inbox sequence exhausted")?;
-                    insert
-                        .execute(params![peer, seq, payload, queued_at])
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            for row in &old[cursor..] {
-                delete
-                    .execute(params![peer, row.0])
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    for peer_id in &disk.recv_peers {
-        let owed = disk.owed.get(peer_id);
-        tx.prepare_cached(
-            "INSERT INTO recv_peers(peer_id,pruned_at,owner) VALUES (?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (pruned_at,owner) = (excluded.pruned_at,excluded.owner) WHERE (pruned_at,owner) IS NOT (excluded.pruned_at,excluded.owner)",
-        ).map_err(|e| e.to_string())?.execute(params![
-                peer_id,
-                owed.map(|o| o.since as i64).unwrap_or(0),
-                owed.map(|o| o.owner.as_str()).unwrap_or("")
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    for (peer_id, servers) in &disk.mcp_servers {
-        tx.prepare_cached(
-            "INSERT INTO mcp_servers(peer_id,payload) VALUES (?,?) ON CONFLICT(peer_id) DO UPDATE SET (payload) = (excluded.payload) WHERE (payload) IS NOT (excluded.payload)",
-        ).map_err(|e| e.to_string())?.execute(params![
-                peer_id,
-                serde_json::to_string(servers).unwrap_or_else(|_| "[]".into())
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    write_inbox(&tx, &disk.inbox)?;
+    write_peer_sets(&tx, &disk.recv_peers, &disk.owed, &disk.mcp_servers)?;
     job_history::record_closures(&tx).map_err(|e| e.to_string())?;
     finish(&tx).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/* Writes the rows a request changed. The caller has checked that the store owes nothing
+else, so every other row already matches memory. */
+fn write_changes(
+    hub: &mut Hub,
+    finish: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+) -> Result<(), String> {
+    let tx = hub.db.transaction().map_err(|e| e.to_string())?;
+    /* before the asks are written: an attempt takes its session only while its ask is not
+    yet in the store */
+    let jobs = hub.jobs.changed().iter().filter_map(|id| hub.jobs.get(id));
+    job_history::record(&tx, jobs, &hub.asks, &hub.peers, true).map_err(|e| e.to_string())?;
+    for id in hub.peers.changed() {
+        match hub.peers.get(id) {
+            Some(peer) => upsert_peer(&tx, peer)?,
+            None => delete_row(&tx, "peers", "peer_id", id)?,
+        }
+    }
+    for id in hub.asks.changed() {
+        match hub.asks.get(id) {
+            Some(ask) => upsert_ask(&tx, ask)?,
+            None => delete_row(&tx, "asks", "correlation_id", id)?,
+        }
+    }
+    for id in hub.jobs.changed() {
+        match hub.jobs.get(id) {
+            Some(job) => upsert_job(&tx, job)?,
+            None => delete_row(&tx, "jobs", "job_id", id)?,
+        }
+    }
+    for id in hub.schedules.changed() {
+        match hub.schedules.get(id) {
+            Some(schedule) => upsert_schedule(&tx, schedule)?,
+            None => delete_row(&tx, "schedules", "schedule_id", id)?,
+        }
+    }
+    for (table, retained) in [
+        (
+            "mcp_servers",
+            hub.mcp_servers
+                .keys()
+                .map(String::as_str)
+                .collect::<HashSet<_>>(),
+        ),
+        (
+            "recv_peers",
+            hub.recv_known.iter().map(String::as_str).collect(),
+        ),
+    ] {
+        delete_missing(&tx, table, "peer_id", &retained)?;
+    }
+    write_inbox(&tx, hub.inbox.queues())?;
+    write_peer_sets(&tx, &hub.recv_known, &hub.owed, &hub.mcp_servers)?;
+    job_history::record_closures(&tx).map_err(|e| e.to_string())?;
+    finish(&tx).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/* What a write left in the store must be what a comparison of the whole state would leave:
+that comparison, run and rolled back, finds nothing to change. It runs after every write
+that lands, so a repair after a failure is checked as well. */
+#[cfg(test)]
+fn assert_written(hub: &mut Hub) {
+    let disk = disk_state(hub);
+    let before = hub.db.total_changes();
+    let stopped = write_snapshot_with(&mut hub.db, &disk, true, |_| {
+        Err(rusqlite::Error::InvalidQuery)
+    });
+    let missed = hub.db.total_changes() - before;
+    /* a test that blocks writes stops the comparison early, and it then says nothing */
+    if stopped == Err(rusqlite::Error::InvalidQuery.to_string()) {
+        assert_eq!(missed, 0, "the write missed row changes");
+    }
 }
 
 fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
@@ -1061,10 +1210,10 @@ fn apply_disk(hub: &mut Hub, mut disk: DiskState) {
             restored.last_seen = restored.last_seen.max(current.last_seen);
         }
     }
-    hub.peers = disk.peers;
-    hub.asks = disk.asks;
-    hub.jobs = disk.jobs;
-    hub.schedules = disk.schedules;
+    hub.peers = Tracked::restored(disk.peers);
+    hub.asks = Tracked::restored(disk.asks);
+    hub.jobs = Tracked::restored(disk.jobs);
+    hub.schedules = Tracked::restored(disk.schedules);
     hub.inbox.restore(disk.inbox);
     hub.mcp_servers = disk.mcp_servers;
     hub.owed = disk.owed;
@@ -1173,10 +1322,11 @@ impl Hub {
             db,
             unwritten: None,
             last_write_failed: false,
-            peers,
-            asks: disk.asks,
-            jobs: disk.jobs,
-            schedules: disk.schedules,
+            resync: true,
+            peers: Tracked::restored(peers),
+            asks: Tracked::restored(disk.asks),
+            jobs: Tracked::restored(disk.jobs),
+            schedules: Tracked::restored(disk.schedules),
             inbox: Inbox::from_map(disk.inbox),
             sockets: HashMap::new(),
             recv_live: HashSet::new(),
@@ -1206,10 +1356,10 @@ fn load_hub(path: &Path) -> Result<Hub, String> {
 
 fn disk_state(hub: &Hub) -> DiskState {
     DiskState {
-        peers: hub.peers.clone(),
-        asks: hub.asks.clone(),
-        jobs: hub.jobs.clone(),
-        schedules: hub.schedules.clone(),
+        peers: hub.peers.to_map(),
+        asks: hub.asks.to_map(),
+        jobs: hub.jobs.to_map(),
+        schedules: hub.schedules.to_map(),
         inbox: hub.inbox.to_map(),
         mcp_servers: hub.mcp_servers.clone(),
         recv_peers: hub.recv_known.clone(),
@@ -1225,10 +1375,24 @@ fn persist_with(
     hub: &mut Hub,
     finish: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
 ) -> Result<(), String> {
-    let disk = disk_state(hub);
-    let write = write_snapshot_with(&mut hub.db, &disk, true, finish);
+    /* a failed write, an unwritten change or a fresh start leaves the store owing more than
+    the rows this request touched */
+    let whole = hub.resync || hub.last_write_failed || hub.unwritten.is_some();
+    let write = if whole {
+        let disk = disk_state(hub);
+        write_snapshot_with(&mut hub.db, &disk, true, finish)
+    } else {
+        write_changes(hub, finish)
+    };
     hub.last_write_failed = write.is_err();
     write?;
+    #[cfg(test)]
+    assert_written(hub);
+    hub.resync = false;
+    hub.peers.written();
+    hub.asks.written();
+    hub.jobs.written();
+    hub.schedules.written();
     hub.unwritten = None;
     hub.changes.send_modify(|count| *count += 1);
     Ok(())
@@ -1591,10 +1755,15 @@ fn deliver_with_inbox_write(
     Ok(())
 }
 
-fn close_open_asks(asks: &mut HashMap<String, Ask>, peer_id: &str, reason: &str) -> Vec<Value> {
+fn close_open_asks(asks: &mut Tracked<Ask>, peer_id: &str, reason: &str) -> Vec<Value> {
     let mut replies = Vec::new();
-    for ask in asks.values_mut() {
-        if ask.open && ask.to_peer_id == peer_id {
+    let open: Vec<String> = asks
+        .values()
+        .filter(|ask| ask.open && ask.to_peer_id == peer_id)
+        .map(|ask| ask.correlation_id.clone())
+        .collect();
+    for id in open {
+        if let Some(ask) = asks.get_mut(&id) {
             ask.open = false;
             ask.closed_at = Some(now_unix());
             ask.failed = true;
@@ -2541,8 +2710,14 @@ async fn register_peer(
             if hub.inbox.count(&peer_id) > 0 {
                 hub.recv_known.insert(peer_id.clone());
             }
-            for ask in hub.asks.values_mut() {
-                if ask.open && ask.to_peer_id == old {
+            let moved: Vec<String> = hub
+                .asks
+                .values()
+                .filter(|ask| ask.open && ask.to_peer_id == old)
+                .map(|ask| ask.correlation_id.clone())
+                .collect();
+            for id in moved {
+                if let Some(ask) = hub.asks.get_mut(&id) {
                     ask.to_peer_id = peer_id.clone();
                     ask.to_circle = peer.circle.clone();
                 }

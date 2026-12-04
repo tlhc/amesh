@@ -1,8 +1,10 @@
 use super::{
-    check_job_circle, database_error, params, Connection, DiskState, Json, StatusCode, Value,
+    check_job_circle, database_error, params, Ask, Connection, DiskState, Job, Json, Peer,
+    StatusCode, Value,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::json;
+use std::collections::HashMap;
 
 pub(super) const KEEP_SECS: u64 = 7 * 86400;
 
@@ -40,15 +42,17 @@ pub(super) fn backfill(db: &mut Connection, disk: &DiskState) -> rusqlite::Resul
     )?;
     if missing {
         let tx = db.transaction()?;
-        record(&tx, disk, false)?;
+        record(&tx, disk.jobs.values(), &disk.asks, &disk.peers, false)?;
         tx.commit()?;
     }
     Ok(())
 }
 
-pub(super) fn record(
+pub(super) fn record<'a>(
     tx: &Transaction<'_>,
-    disk: &DiskState,
+    jobs: impl Iterator<Item = &'a Job>,
+    asks: &HashMap<String, Ask>,
+    peers: &HashMap<String, Peer>,
     capture_sessions: bool,
 ) -> rusqlite::Result<()> {
     let mut job = tx.prepare_cached(
@@ -66,7 +70,7 @@ pub(super) fn record(
         VALUES (?1,?2,?3,CASE WHEN EXISTS (SELECT 1 FROM asks WHERE correlation_id=?1)
             THEN NULL ELSE ?4 END,?5,?6,?7,?8) ON CONFLICT(ask_id) DO NOTHING",
     )?;
-    for row in disk.jobs.values() {
+    for row in jobs {
         job.execute(params![
             row.job_id,
             row.circle,
@@ -75,9 +79,9 @@ pub(super) fn record(
             row.state,
             row.finished_at.map(|ts| ts as i64)
         ])?;
-        if let Some(ask) = row.ask_id.as_ref().and_then(|id| disk.asks.get(id)) {
+        if let Some(ask) = row.ask_id.as_ref().and_then(|id| asks.get(id)) {
             let session = if capture_sessions {
-                disk.peers
+                peers
                     .get(&ask.to_peer_id)
                     .map(|peer| peer.session_id.as_str())
             } else {

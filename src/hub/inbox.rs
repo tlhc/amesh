@@ -293,6 +293,10 @@ impl Inbox {
     pub(super) fn to_map(&self) -> HashMap<String, Vec<QueuedRecord>> {
         self.queues.clone()
     }
+
+    pub(super) fn queues(&self) -> &HashMap<String, Vec<QueuedRecord>> {
+        &self.queues
+    }
 }
 
 #[cfg(test)]

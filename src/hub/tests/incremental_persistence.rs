@@ -303,3 +303,45 @@ fn inbox_transfer_preserves_order_and_earliest_age() {
     assert_eq!(stored.inbox["target"][1].event()["id"], "second");
     assert_eq!(stored.inbox["target"][1].queued_at(), 101);
 }
+
+#[test]
+fn a_write_runs_statements_only_for_the_rows_a_request_changed() {
+    let path = temp_state("changed-rows");
+    let mut hub = Hub::open(&path).unwrap();
+    let _rx = recv_peer(&mut hub, "worker");
+    for i in 0..40 {
+        let id = format!("ask-{i}");
+        let ask = json!({"correlation_id": id, "from_peer": "a", "to_peer": "b", "to_peer_id": "b",
+            "text": "question", "open": true, "reply": null});
+        hub.asks.insert(id, serde_json::from_value(ask).unwrap());
+        let id = format!("job-{i}");
+        let job = json!({"job_id": id, "title": "t", "prompt": "p", "path": "/repo", "backend": "pi",
+            "assigned_peer": null, "state": "queued", "result_summary": null});
+        hub.jobs.insert(id, serde_json::from_value(job).unwrap());
+    }
+    persist(&mut hub).unwrap();
+    /* a BEFORE INSERT trigger fires for every upsert that runs, whether or not the row changes */
+    hub.db
+        .execute_batch(
+            "CREATE TEMP TABLE ran(tbl TEXT);
+             CREATE TEMP TRIGGER peer_statement BEFORE INSERT ON peers BEGIN INSERT INTO ran VALUES ('peers'); END;
+             CREATE TEMP TRIGGER ask_statement BEFORE INSERT ON asks BEGIN INSERT INTO ran VALUES ('asks'); END;
+             CREATE TEMP TRIGGER job_statement BEFORE INSERT ON jobs BEGIN INSERT INTO ran VALUES ('jobs'); END;
+             CREATE TEMP TRIGGER schedule_statement BEFORE INSERT ON schedules BEGIN INSERT INTO ran VALUES ('schedules'); END;
+             CREATE TEMP TRIGGER history_statement BEFORE INSERT ON job_history BEGIN INSERT INTO ran VALUES ('job_history'); END;",
+        )
+        .unwrap();
+    hub.asks.get_mut("ask-7").unwrap().open = false;
+    write_changes(&mut hub, |_| Ok(())).unwrap();
+    let mut ran = hub
+        .db
+        .prepare("SELECT tbl FROM ran")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    ran.sort();
+    assert_eq!(ran, ["asks"], "one changed ask ran statements for {ran:?}");
+    assert!(!read_snapshot(&hub.db).unwrap().asks["ask-7"].open);
+}
