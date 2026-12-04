@@ -193,7 +193,7 @@ fn update_hooks(
                     let Some((binary, tail)) = command.split_once(" hook ") else {
                         continue;
                     };
-                    let matches_binary = binary == shell_quote(from)
+                    let matches_binary = binary == crate::sys::shell_quote(from)
                         || owned(binary.trim_matches(|c| c == '\'' || c == '"'));
                     let prefix = format!("{subcommand} --backend={backend}");
                     if handler["type"] != "command"
@@ -205,7 +205,8 @@ fn update_hooks(
                     {
                         continue;
                     }
-                    let replacement = format!("{} hook {tail}", shell_quote(executable));
+                    let replacement =
+                        format!("{} hook {tail}", crate::sys::shell_quote(executable));
                     if replacement == command {
                         continue;
                     }

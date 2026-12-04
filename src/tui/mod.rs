@@ -2616,44 +2616,29 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 }
 
 /* crossterm's reader never leaves event::poll once the terminal hangs up: its read loop
-stops only on WouldBlock, and a closed pane reads EOF forever. A closed pty shows POLLHUP
-on stdin, a tty revoked with its session POLLNVAL. The restore is for form: its writes go
-to a terminal that is gone */
+stops only on WouldBlock, and a closed pane reads EOF forever. The restore is for form: its
+writes go to a terminal that is gone */
 fn exit_on_hangup() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(250));
-        let mut stdin = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut stdin, 1, 0) };
-        if ready > 0 && stdin.revents & (libc::POLLHUP | libc::POLLNVAL | libc::POLLERR) != 0 {
+        if crate::sys::stdin_hung_up() {
             ratatui::restore();
             std::process::exit(0);
         }
     });
 }
 
-/* SIGTERM, SIGHUP and SIGINT end the loop the way q does, so a killed or closed pane
-still gets its terminal back */
+/* a request to stop ends the loop the way q does, so a killed or closed pane still gets its
+terminal back */
 fn stop_on_signals(stop: &Arc<AtomicBool>) {
-    use tokio::signal::unix::{signal, SignalKind};
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let _context = runtime.enter();
-    for kind in [
-        SignalKind::terminate(),
-        SignalKind::hangup(),
-        SignalKind::interrupt(),
-    ] {
-        let Ok(mut signals) = signal(kind) else {
-            continue;
-        };
+    for asked in crate::sys::stop_requests() {
         let stop = stop.clone();
         runtime.spawn(async move {
-            signals.recv().await;
+            asked.await;
             stop.store(true, Ordering::Relaxed);
         });
     }

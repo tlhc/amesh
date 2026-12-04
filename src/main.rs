@@ -2,6 +2,7 @@ mod backend;
 mod bridge;
 mod cli;
 mod hub;
+mod sys;
 mod tui;
 mod wire;
 

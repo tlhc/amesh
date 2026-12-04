@@ -1713,7 +1713,7 @@ fn a_build_changes_when_its_file_is_rewritten_in_place() {
     use std::os::unix::fs::MetadataExt;
     let path = temp_state("build-of");
     fs::write(&*path, b"first build").unwrap();
-    let first = crate::hub::build_of(&path).unwrap();
+    let first = crate::sys::build_of(&path).unwrap();
     let inode = fs::metadata(&*path).unwrap().ino();
     std::thread::sleep(Duration::from_millis(20));
     /* the same length, so only the time tells the two apart */
@@ -1724,7 +1724,7 @@ fn a_build_changes_when_its_file_is_rewritten_in_place() {
         "precondition: a rewrite in place keeps the inode"
     );
     assert_ne!(
-        crate::hub::build_of(&path).unwrap(),
+        crate::sys::build_of(&path).unwrap(),
         first,
         "a rewrite in place is another build"
     );
@@ -1739,7 +1739,7 @@ fn a_build_names_its_file_without_the_device_number() {
     let meta = fs::metadata(&*path).unwrap();
     /* st_dev changes across macOS boots while the file stays the same */
     assert_eq!(
-        crate::hub::build_of(&path).unwrap(),
+        crate::sys::build_of(&path).unwrap(),
         format!(
             "{}:{}:{}.{:09}",
             meta.ino(),

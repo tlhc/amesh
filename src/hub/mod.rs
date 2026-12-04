@@ -439,9 +439,7 @@ fn state_path() -> PathBuf {
 }
 
 fn dirs_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /* attachments live next to the state file, so a daemon on its own AMESH_STATE, and every
@@ -2180,10 +2178,10 @@ async fn take_port(bind: SocketAddr, wait: Duration) -> Result<tokio::net::TcpLi
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     /* taken before any startup work, so a file replaced while the hub starts is noticed */
     own_build();
-    #[cfg(unix)]
     let mut binary = std::env::current_exe()
         .ok()
-        .and_then(|path| Some((binary_identity(&path)?, path)));
+        .filter(|_| crate::sys::REPLACES_PROCESS)
+        .and_then(|path| Some((crate::sys::file_identity(&path)?, path)));
     let bind: SocketAddr = std::env::var("AMESH_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8378".into())
         .parse()
@@ -2250,9 +2248,8 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app.clone(),
         Duration::from_secs(1),
         move || {
-            #[cfg(unix)]
             if let Some((seen, path)) = &mut binary {
-                if let Some(now) = binary_identity(path).filter(|now| now != seen) {
+                if let Some(now) = crate::sys::file_identity(path).filter(|now| now != seen) {
                     *seen = now;
                     restart_on(path);
                 }
@@ -2276,14 +2273,6 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/* the file at the path by device and inode: cargo install renames a new file over it and
-keeps the build's mtime, while a rewrite in place keeps the inode and goes unnoticed */
-#[cfg(unix)]
-fn binary_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
-}
-
 /* the file this process started from, taken on the first call and kept: once cargo install
 replaces it, a running client still names the one it runs and the hub can tell it from its
 own. It names a file, so reinstalling the same commit or touching the binary counts as
@@ -2292,7 +2281,7 @@ filesystem with coarse times reads as the same one */
 pub(crate) fn own_build() -> Option<&'static str> {
     static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILD
-        .get_or_init(|| build_of(&std::env::current_exe().ok()?))
+        .get_or_init(|| crate::sys::build_of(&std::env::current_exe().ok()?))
         .as_deref()
 }
 
@@ -2308,43 +2297,11 @@ pub(crate) fn pi_extension_build() -> &'static str {
     })
 }
 
-/* size and mtime join the inode the restart watches, so a rewrite in place, which keeps
-the inode, still reads as another build. The device is left out: macOS numbers a volume
-anew on each boot, and a label rendered into the Pi extension would read stale after it */
-#[cfg(unix)]
-fn build_of(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
-    Some(format!(
-        "{}:{}:{}.{:09}",
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec()
-    ))
-}
-
-#[cfg(not(unix))]
-fn build_of(_: &Path) -> Option<String> {
-    None
-}
-
 /* called by the tick while it holds the hub lock, so no handler is between a change and
-its persist; exec keeps the pid and closes the port and the state lock for the new image.
-A bare execv: execvp hands a file it cannot load to the shell, which then replaces the
-hub, and std's exec resets SIGPIPE for the whole process before it tries */
-#[cfg(unix)]
+its persist; exec keeps the pid and closes the port and the state lock for the new image */
 fn restart_on(path: &Path) {
-    use std::os::unix::ffi::OsStrExt;
     eprintln!("amesh: {} was replaced, restarting on it", path.display());
-    let error = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        Ok(program) => {
-            let args = [program.as_ptr(), c"serve".as_ptr(), std::ptr::null()];
-            unsafe { libc::execv(program.as_ptr(), args.as_ptr()) };
-            std::io::Error::last_os_error()
-        }
-        Err(error) => std::io::Error::new(std::io::ErrorKind::InvalidInput, error),
-    };
+    let error = crate::sys::replace_process(path, c"serve");
     eprintln!(
         "amesh: cannot restart on {}: {error}; serving on",
         path.display()

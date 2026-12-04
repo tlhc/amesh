@@ -1,5 +1,6 @@
 use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
+use crate::sys::run_with_timeout;
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 use std::thread;

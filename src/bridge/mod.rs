@@ -103,9 +103,7 @@ pub fn app_server_socket() -> PathBuf {
 }
 
 fn dirs_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn parse_flag(args: &[String], name: &str) -> Option<String> {

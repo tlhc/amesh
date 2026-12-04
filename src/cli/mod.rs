@@ -348,8 +348,7 @@ pub(crate) fn state_file() -> PathBuf {
 }
 
 fn default_state_file() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    crate::sys::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".amesh")
         .join("state.db")
@@ -378,18 +377,7 @@ fn spawn_serve() -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    crate::sys::detach(&mut cmd);
     Ok(cmd.spawn()?)
 }
 
@@ -1701,7 +1689,7 @@ fn home(args: &Args) -> Result<PathBuf> {
         .flags
         .get("home")
         .cloned()
-        .or_else(|| std::env::var("HOME").ok())
+        .or_else(|| crate::sys::home_dir()?.into_os_string().into_string().ok())
         .ok_or("HOME is unset; supply --home")?;
     Ok(PathBuf::from(path).canonicalize()?)
 }
@@ -1767,17 +1755,12 @@ fn opencode_dir(args: &Args, root: &Path) -> Result<PathBuf> {
     Ok(root.join(".config/opencode"))
 }
 
-fn available(binary: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(binary).is_file()))
-}
-
 fn doctor(args: &Args) -> Result<Value> {
     args.count(0, 0)?;
     let root = home(args)?;
     let mut output = status()
         .unwrap_or_else(|error| json!({"daemon": {"ok": false, "error": error.to_string()}}));
-    output["curl"] = json!(available("curl"));
+    output["curl"] = json!(crate::sys::on_path("curl"));
     let mut state = std::env::var("AMESH_STATE")
         .ok()
         .filter(|path| !path.is_empty())
@@ -1826,7 +1809,8 @@ fn doctor(args: &Args) -> Result<Value> {
                     })
             })
         });
-        let mut runtime = json!({"available": available(binary), "hooks_installed": installed});
+        let mut runtime =
+            json!({"available": crate::sys::on_path(binary), "hooks_installed": installed});
         if backend == Backend::Codex {
             let mcp = read_optional(&codex.join("config.toml"))
                 .ok()
@@ -1884,24 +1868,6 @@ fn doctor(args: &Args) -> Result<Value> {
         output["runtimes"][backend.as_str()] = runtime;
     }
     Ok(output)
-}
-
-pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        // A positive PID queries one process; signal zero sends nothing.
-        pid > 0
-            && unsafe { libc::kill(pid, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
 }
 
 fn hook_ws_absent(peer_id: &str) -> bool {
@@ -2038,7 +2004,7 @@ pub(crate) fn gc_candidates(
             else {
                 continue;
             };
-            if pid_confirmed_dead(pid) {
+            if crate::sys::pid_confirmed_dead(pid) {
                 out.push(path);
             }
             continue;
@@ -2099,9 +2065,9 @@ pub(crate) fn pi_inbox_dir(state: &Path) -> Option<PathBuf> {
     if state != default_state_file() {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let home = crate::sys::home_dir().filter(|home| !home.as_os_str().is_empty())?;
     let args = Args::parse(&[], &[]).ok()?;
-    Some(pi_agent_dir(&args, Path::new(&home)).join("amesh-inbox"))
+    Some(pi_agent_dir(&args, &home).join("amesh-inbox"))
 }
 
 /* one pass over a pi agent's amesh-inbox, name by name. A name whose lock a live window holds,
@@ -2326,11 +2292,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let temporary = parent.join(format!(".amesh-{}.tmp", uuid::Uuid::new_v4()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        crate::sys::private(&mut options);
         let mut file = options.open(&temporary)?;
         let result = (|| {
             if let Ok(existing) = fs::metadata(&path) {
@@ -2347,10 +2309,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         result
     };
     write().map_err(|error| format!("{}: {error}", path.display()).into())
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
 fn is_amesh_temporary_file(name: &str) -> bool {
@@ -2701,10 +2659,10 @@ fn install_hooks(
         }
         let mut command = format!(
             "{} hook {subcommand} --backend={backend}",
-            shell_quote(executable)
+            crate::sys::shell_quote(executable)
         );
         if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
-            command.push_str(&format!(" --peer-id={}", shell_quote(id)));
+            command.push_str(&format!(" --peer-id={}", crate::sys::shell_quote(id)));
         }
         let groups = hooks
             .entry(event)
@@ -3089,55 +3047,19 @@ fn set_toml(document: &mut DocumentMut, path: &[&str], value: toml_edit::Item) -
     Ok(())
 }
 
-#[cfg(unix)]
-fn run_with_timeout<T: Send + 'static>(
-    timeout: Duration,
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(io::Error::other("timeout worker dropped"))
-        }
-    }
-}
-
 fn inject_claude_inbox(socket: &str, token: Option<&str>, text: &str) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        let path = socket.strip_prefix("uds:").unwrap_or(socket).to_string();
-        /* UnixStream has no connect_timeout on rustc 1.98, so the connect runs in a thread
-        bounded by recv_timeout */
-        let mut conn = run_with_timeout(Duration::from_secs(2), move || UnixStream::connect(path))?;
-        conn.set_read_timeout(Some(Duration::from_secs(2)))?;
-        conn.set_write_timeout(Some(Duration::from_secs(2)))?;
-        if let Some(token) = token.filter(|value| !value.is_empty()) {
-            serde_json::to_writer(&mut conn, &json!({"type": "auth", "token": token}))?;
-            conn.write_all(b"\n")?;
-        }
-        serde_json::to_writer(
-            &mut conn,
-            &json!({"type": "user", "message": {"role": "user", "content": text}}),
-        )?;
+    let path = socket.strip_prefix("uds:").unwrap_or(socket);
+    let mut conn = crate::sys::connect_local_blocking(path, Duration::from_secs(2))?;
+    if let Some(token) = token.filter(|value| !value.is_empty()) {
+        serde_json::to_writer(&mut conn, &json!({"type": "auth", "token": token}))?;
         conn.write_all(b"\n")?;
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (socket, token, text);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Claude inbox requires unix sockets",
-        ))
-    }
+    serde_json::to_writer(
+        &mut conn,
+        &json!({"type": "user", "message": {"role": "user", "content": text}}),
+    )?;
+    conn.write_all(b"\n")?;
+    Ok(())
 }
 
 fn claude_inbox_socket() -> Option<String> {
@@ -3171,7 +3093,7 @@ impl DrainTarget {
 mod codex_delivery;
 use codex_delivery::CodexDelivery;
 
-type AppWs = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+type AppWs = tokio_tungstenite::WebSocketStream<crate::sys::LocalStream>;
 
 struct AppSink {
     ws: AppWs,
@@ -3257,10 +3179,9 @@ fn session_from_peers(peers: &Value, peer_id: &str) -> Result<Option<String>> {
 
 async fn app_open() -> Option<(AppWs, u64)> {
     use futures_util::SinkExt;
-    use tokio::net::UnixStream;
     use tokio_tungstenite::client_async;
     use tokio_tungstenite::tungstenite::Message;
-    let stream = UnixStream::connect(crate::bridge::app_server_socket())
+    let stream = crate::sys::connect_local(&crate::bridge::app_server_socket())
         .await
         .ok()?;
     let (mut ws, _) = client_async("ws://localhost/", stream).await.ok()?;
@@ -3512,7 +3433,6 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     /* taken first, so a binary replaced before the first connect is not the one named, and a
     parent that dies before the drainer parks is still told apart from the one that started it */
     crate::hub::own_build();
-    #[cfg(unix)]
     started_parent();
     let args = Args::parse(raw, &["peer-id", "backend"])?;
     args.count(0, 0)?;
@@ -3687,14 +3607,13 @@ const DRAINER_PARENT: &str = "AMESH_DRAINER_PARENT";
 /* the process that started this drainer. The spawner names itself, so one that died even
 before the drainer ran is still noticed; a drainer started by hand takes its parent as it
 starts */
-#[cfg(unix)]
-fn started_parent() -> u32 {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+fn started_parent() -> Option<u32> {
+    static PARENT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *PARENT.get_or_init(|| {
         std::env::var(DRAINER_PARENT)
             .ok()
             .and_then(|pid| pid.parse().ok())
-            .unwrap_or_else(std::os::unix::process::parent_id)
+            .or_else(crate::sys::parent_id)
     })
 }
 
@@ -3710,8 +3629,7 @@ async fn park_drainer(peer_id: &str, served: &str) {
     let beat = Duration::from_secs(env_secs("AMESH_WS_BEAT_SECS", 10));
     loop {
         tokio::time::sleep(beat).await;
-        #[cfg(unix)]
-        if std::os::unix::process::parent_id() != started_parent() {
+        if crate::sys::parent_id().is_some_and(|now| Some(now) != started_parent()) {
             return;
         }
         let taken = request("GET", "/peers", None).is_ok_and(|peers| {
@@ -4236,7 +4154,7 @@ fn hook_ws_dir() -> Option<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .and_then(|path| path.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".amesh")))?;
+        .or_else(|| crate::sys::home_dir().map(|home| home.join(".amesh")))?;
     let _ = fs::create_dir_all(&dir);
     Some(dir)
 }
@@ -4270,7 +4188,7 @@ fn legacy_stamp_socket(path: &Path) -> Option<String> {
     let pid = lines.next()?.trim().parse().ok()?;
     (lines.next().is_none()
         && Path::new(socket.strip_prefix("uds:").unwrap_or(socket)).exists()
-        && !pid_confirmed_dead(pid))
+        && !crate::sys::pid_confirmed_dead(pid))
     .then(|| socket.to_owned())
 }
 
@@ -4582,8 +4500,7 @@ fn hook(raw: &[String]) -> Result<()> {
         if raw.len() != 2 {
             return Err("hook hold requires one path".into());
         }
-        use std::os::unix::fs::MetadataExt;
-        let parent = std::os::unix::process::parent_id();
+        let parent = crate::sys::parent_id().ok_or("hook hold cannot name its parent process")?;
         let open = || {
             OpenOptions::new()
                 .read(true)
@@ -4612,10 +4529,7 @@ fn hook(raw: &[String]) -> Result<()> {
                 }
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
-            let held = file.metadata()?;
-            if fs::metadata(path)
-                .is_ok_and(|now| now.dev() == held.dev() && now.ino() == held.ino())
-            {
+            if crate::sys::same_file(&file, Path::new(path))? {
                 break;
             }
             file = open()?;
