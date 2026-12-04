@@ -82,6 +82,10 @@ pub(crate) fn request(method: &str, path: &str, body: Option<Value>) -> Result<V
     )
 }
 
+/* An answer to /health comes from whatever holds the port, which need not be a hub. The pi
+extension gives up on one at the same length. */
+pub(super) const HEALTH_ANSWER_CAP: u64 = 4096;
+
 pub(super) fn health_is_amesh_within(budget: Duration) -> bool {
     bind_addr().is_ok_and(|bind| health_is_amesh_at(bind, budget))
 }
@@ -101,7 +105,7 @@ pub(crate) fn health_is_amesh_at(bind: SocketAddr, budget: Duration) -> bool {
         .is_ok_and(|v| v["ok"] == true && v["name"] == "amesh")
 }
 
-fn send(
+pub(super) fn send(
     bind: SocketAddr,
     method: &str,
     path: &str,
@@ -151,10 +155,17 @@ fn send(
             _ => HubError::Incomplete(context(&err)),
         })?;
     let code = response.status().as_u16();
+    let cap = if path == "/health" {
+        HEALTH_ANSWER_CAP
+    } else {
+        u64::MAX
+    };
     let mut bytes = Vec::new();
     response
         .body_mut()
-        .as_reader()
+        .with_config()
+        .limit(cap)
+        .reader()
         .read_to_end(&mut bytes)
         .map_err(|err| HubError::Incomplete(context(&err)))?;
     if code >= 400 {

@@ -1,4 +1,4 @@
-use super::http::request_timeout;
+use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
@@ -1154,6 +1154,53 @@ fn http_budget_follows_the_requested_wait() {
 fn an_activity_report_gets_a_one_second_budget() {
     assert_eq!(request_timeout("/activity", None), Duration::from_secs(1));
     assert_eq!(request_timeout("/peers", None), Duration::from_secs(5));
+}
+
+#[test]
+fn only_a_health_answer_is_cut_off_at_its_cap() {
+    /* answers one request with the JSON padded with spaces to the given length */
+    let answering = |json: &'static str, length: usize| {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            /* an asker that has read enough hangs up before the end */
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{json:<length$}"
+            );
+        });
+        bind
+    };
+    let cap = HEALTH_ANSWER_CAP as usize;
+    let hub_at = |length| {
+        let bind = answering(r#"{"ok":true,"name":"amesh"}"#, length);
+        health_is_amesh_at(bind, Duration::from_millis(300))
+    };
+    /* the question has a short deadline, which a busy machine can let run out */
+    assert!(
+        (0..20).any(|_| hub_at(cap)),
+        "an answer as long as the cap is a hub's"
+    );
+    assert!(
+        !hub_at(cap + 1),
+        "an answer one byte longer is not read to its end"
+    );
+    let other = send(
+        answering("[]", cap + 1),
+        "GET",
+        "/peers",
+        None,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        other.map_err(|error| error.to_string()),
+        Ok(json!([])),
+        "any other answer is read whatever its length"
+    );
 }
 
 #[test]
