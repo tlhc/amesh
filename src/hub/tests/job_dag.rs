@@ -42,7 +42,7 @@ async fn day_retention_queries_events_within_24_hours() {
                 &mut hub,
                 json!({"id": id, "from_peer": "boss", "type": "notify"}),
             );
-            hub.events.last_mut().unwrap()["at"] = json!(now - age);
+            Arc::make_mut(hub.events.last_mut().unwrap())["at"] = json!(now - age);
         }
     }
     let result = mcp_call(
@@ -469,7 +469,7 @@ impl Fixture {
     fn open(state_path: PathBuf) -> Self {
         Self(
             App {
-                inner: Arc::new(Mutex::new(Hub::open(&state_path).unwrap())),
+                inner: Arc::new(Shared::new(Hub::open(&state_path).unwrap())),
                 token: None,
                 state_path,
             },

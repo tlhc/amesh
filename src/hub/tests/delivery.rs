@@ -8,7 +8,7 @@ async fn ws_unicast_not_broadcast() {
 
     let path = temp_state("ws");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -80,7 +80,7 @@ async fn ws_unicast_not_broadcast() {
 async fn jobs_persist_and_pending_is_id_only() {
     let path = temp_state("persist");
     let app = router(App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     });
@@ -403,7 +403,7 @@ async fn peer_mcp_survives_reopen() {
     let path = temp_state("mcp");
     {
         let app = router(App {
-            inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+            inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
             token: None,
             state_path: path.clone(),
         });
@@ -433,7 +433,7 @@ async fn an_upload_stays_next_to_its_own_state_file() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.db");
     let app = router(App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     });
@@ -608,7 +608,7 @@ async fn health_register_alias_and_session_resume() {
 async fn a_dead_peer_name_is_reclaimed_on_reregister() {
     let path = temp_state("reclaim");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -631,7 +631,7 @@ async fn a_dead_peer_name_is_reclaimed_on_reregister() {
 async fn a_socketless_predecessor_is_reclaimed_before_prune() {
     let path = temp_state("reclaim2");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -683,7 +683,7 @@ async fn a_socketless_predecessor_is_reclaimed_before_prune() {
 async fn peer_list_drops_stale() {
     let path = temp_state("stale");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };

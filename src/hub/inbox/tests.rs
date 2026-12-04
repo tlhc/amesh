@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::time::Duration;
 
 #[test]
 fn stuck_below_two_seconds_and_at_boundary() {
@@ -167,4 +168,163 @@ fn a_lease_ends_once_none_of_its_records_is_queued() {
         None,
         "with its records gone another way it holds nothing back, whatever else is queued"
     );
+}
+
+type Told = HashMap<String, Vec<(Option<String>, u64)>>;
+
+fn told(inbox: &mut Inbox) -> Told {
+    let queues = inbox.share();
+    queues
+        .iter()
+        .map(|(peer, queue)| (peer.clone(), queue.to_vec()))
+        .collect()
+}
+
+/* the same, read off the queues themselves */
+fn held(inbox: &Inbox) -> Told {
+    let id = |record: &QueuedRecord| record.event()["id"].as_str().map(str::to_string);
+    inbox
+        .queues()
+        .iter()
+        .map(|(peer, queue)| {
+            let queue = queue.iter().map(|r| (id(r), r.queued_at())).collect();
+            (peer.clone(), queue)
+        })
+        .collect()
+}
+
+fn two_queues() -> Inbox {
+    let mut inbox = Inbox::default();
+    inbox.put(
+        "p",
+        vec![
+            QueuedRecord::new(json!({"id": "p1"}), 10),
+            QueuedRecord::new(json!({"text": "no id yet"}), 20),
+        ],
+    );
+    inbox.put("q", vec![QueuedRecord::new(json!({"id": "q1"}), 30)]);
+    inbox
+}
+
+/* runs one change on queues readers were already told of, then checks they are told of it */
+fn told_after(change: impl FnOnce(&mut Inbox)) {
+    let mut inbox = two_queues();
+    let before = told(&mut inbox);
+    assert_eq!(before, held(&inbox));
+    change(&mut inbox);
+    assert_ne!(
+        held(&inbox),
+        before,
+        "the change left the queues as they were"
+    );
+    assert_eq!(
+        told(&mut inbox),
+        held(&inbox),
+        "readers were not told of the change"
+    );
+}
+
+#[test]
+fn a_loaded_inbox_tells_readers_all_of_it() {
+    let mut inbox = Inbox::from_map(two_queues().to_map());
+    assert_eq!(told(&mut inbox).len(), 2);
+    assert_eq!(told(&mut inbox), held(&inbox));
+}
+
+#[test]
+fn readers_are_told_of_a_record_added_to_a_queue() {
+    told_after(|inbox| inbox.enqueue("p", [QueuedRecord::new(json!({"id": "p3"}), 40)]));
+}
+
+#[test]
+fn readers_are_told_of_a_first_record() {
+    told_after(|inbox| inbox.enqueue("new", [QueuedRecord::new(json!({"id": "n1"}), 40)]));
+}
+
+#[test]
+fn readers_are_told_of_a_queue_taken() {
+    told_after(|inbox| assert_eq!(inbox.take("p").len(), 2));
+}
+
+#[test]
+fn readers_are_told_of_a_queue_put_back() {
+    told_after(|inbox| inbox.put("p", vec![QueuedRecord::new(json!({"id": "other"}), 5)]));
+}
+
+#[test]
+fn readers_are_told_of_a_queue_put_back_empty() {
+    told_after(|inbox| inbox.put("p", vec![]));
+}
+
+#[test]
+fn readers_are_told_of_an_acknowledged_record() {
+    told_after(|inbox| assert!(inbox.acknowledge("p", "p1")));
+}
+
+#[test]
+fn readers_are_told_of_a_settled_lease() {
+    told_after(|inbox| {
+        let now = Instant::now();
+        inbox.lease(
+            "q",
+            "lease",
+            vec!["q1".into()],
+            now + Duration::from_secs(60),
+        );
+        assert!(inbox.settle("q", "lease", now));
+    });
+}
+
+#[test]
+fn readers_are_told_of_records_dropped_from_every_queue() {
+    told_after(|inbox| inbox.retain_all(|_, record| record.event()["id"] == "p1"));
+}
+
+#[test]
+fn readers_are_told_of_an_id_given_to_a_record() {
+    told_after(|inbox| inbox.ensure_ids("p"));
+}
+
+#[test]
+fn readers_are_told_of_a_rollback() {
+    told_after(|inbox| {
+        let queue = vec![QueuedRecord::new(json!({"id": "r1"}), 7)];
+        inbox.restore(HashMap::from([("r".to_string(), queue)]));
+    });
+}
+
+#[test]
+fn readers_are_told_of_a_removed_peer() {
+    told_after(|inbox| inbox.remove_peer("q"));
+}
+
+#[test]
+fn readers_are_told_of_a_backlog_moved_to_another_peer() {
+    told_after(|inbox| inbox.transfer_owed("p", "q"));
+}
+
+#[test]
+fn a_queue_that_did_not_change_is_told_as_the_copy_readers_have() {
+    let mut inbox = two_queues();
+    let first = inbox.share();
+    assert!(
+        Arc::ptr_eq(&first, &inbox.share()),
+        "nothing changed, and readers were handed new queues"
+    );
+    inbox.enqueue("p", [QueuedRecord::new(json!({"id": "p3"}), 40)]);
+    let second = inbox.share();
+    assert!(
+        Arc::ptr_eq(&first["q"], &second["q"]),
+        "a change to one queue copied another"
+    );
+    assert_eq!((first["p"].len(), second["p"].len()), (2, 3));
+}
+
+#[test]
+fn inboxes_with_the_same_queues_are_equal_whatever_readers_were_told() {
+    let (mut told, untold) = (two_queues(), two_queues());
+    told.share();
+    assert_eq!(told, untold);
+    told.acknowledge("p", "p1");
+    assert_ne!(told, untold);
 }

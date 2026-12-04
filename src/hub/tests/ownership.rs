@@ -39,7 +39,7 @@ async fn a_runtime_that_restarts_with_its_session_keeps_its_name() {
         old.path = "/tmp".into();
     }
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };
@@ -158,7 +158,7 @@ async fn pruned_hook_row(
     tool: &str,
     mut arguments: Value,
     collected: bool,
-) -> (Router, Arc<Mutex<Hub>>, TempState) {
+) -> (Router, Arc<Shared>, TempState) {
     let (app, hub, state) = test_app_with_hub();
     let boss = json!({"peer_id": "boss", "name": "boss", "backend": "pi", "circle": "c"});
     let _ = json_req(app.clone(), "POST", "/peers", boss).await;
@@ -369,7 +369,8 @@ async fn ownership_expiry_write_failure_does_not_release_an_open_ask() {
         hub.db.execute_batch(
             "CREATE TEMP TRIGGER fail_write BEFORE UPDATE ON asks BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
         ).unwrap();
-        hub.asks.keys().next().unwrap().clone()
+        let cid = hub.asks.keys().next().unwrap().clone();
+        cid
     };
     let (status, _) = json_req(app.clone(), "GET", "/peers", json!({})).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -962,7 +963,7 @@ async fn claiming_the_name_with_another_session_discards_the_backlog() {
     let mut hub = owed_hub(&path, "S1");
     refresh_peers(&mut hub);
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };
@@ -994,7 +995,7 @@ async fn the_owner_session_comes_back_to_its_backlog() {
     let mut hub = owed_hub(&path, "S1");
     refresh_peers(&mut hub);
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };
@@ -1087,7 +1088,7 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
     let mut hub = owed_hub(&path, "S1");
     refresh_peers(&mut hub);
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };
@@ -1263,7 +1264,7 @@ fn abandoned_hub(path: &Path) -> Hub {
 async fn a_backlog_follows_its_session_to_a_new_name() {
     let path = temp_state("follow");
     let state = App {
-        inner: Arc::new(Mutex::new(abandoned_hub(&path))),
+        inner: Arc::new(Shared::new(abandoned_hub(&path))),
         token: None,
         state_path: path.clone(),
     };
@@ -1339,7 +1340,7 @@ async fn a_backlog_follows_its_session_to_a_new_name() {
 async fn a_backlog_does_not_follow_another_session_or_no_session() {
     let path = temp_state("nofollow");
     let state = App {
-        inner: Arc::new(Mutex::new(abandoned_hub(&path))),
+        inner: Arc::new(Shared::new(abandoned_hub(&path))),
         token: None,
         state_path: path.clone(),
     };
@@ -1380,7 +1381,7 @@ async fn a_moved_backlog_is_deduplicated_by_id_and_only_the_new_part_is_pushed()
     let _ = rx.try_recv().unwrap();
     hub.inbox.enqueue("tmp-pi-2", [duplicate.clone()]);
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };

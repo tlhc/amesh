@@ -6,7 +6,7 @@ async fn the_sweep_keeps_every_known_peer_and_clears_the_rest() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.db");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -55,7 +55,7 @@ async fn the_sweep_deletes_attachments_past_their_keep_time() {
     fs::create_dir_all(&attachments).unwrap();
     let path = dir.join("state.db");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -83,7 +83,7 @@ async fn the_sweep_caps_oversized_logs_in_place() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.db");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };

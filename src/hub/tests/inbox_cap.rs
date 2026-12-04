@@ -2,7 +2,7 @@ use super::*;
 
 /* s sends; v and w never acknowledge and have no socket, so what reaches them waits in their
 queues. w is also named "worker", so a request can name it twice */
-async fn cap_hub() -> (Router, Arc<Mutex<Hub>>, TempState) {
+async fn cap_hub() -> (Router, Arc<Shared>, TempState) {
     let (app, hub, state) = test_app_with_hub();
     register(app.clone(), "s", "pi", "default").await;
     register(app.clone(), "v", "pi", "default").await;
@@ -330,7 +330,7 @@ async fn a_dropped_legacy_link_hands_back_everything_past_the_cap() {
     let (tx, rx) = mpsc::unbounded_channel();
     hub.sockets.insert("worker".into(), (1, tx));
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };

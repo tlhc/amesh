@@ -1,19 +1,136 @@
-use super::{event_in_circle, preview, resolve, Ask, Hub, Job, Peer};
+use super::facts::{Facts, Guard};
+use super::inbox::delivery_stats;
+use super::tracked::Rows;
+use super::{event_in_circle, preview, resolve_in, Ask, AwaitingConfirmation, Hub, Job, Peer};
 use crate::wire::*;
+use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+/* A peer's link and queue as a view needs them. The hub answers from its sockets and its
+inbox, a reader's facts from what they were told of each. */
+pub(super) trait Links {
+    /* the generation of the peer's live link */
+    fn link(&self, peer: &str) -> Option<u64>;
+    fn queued(&self, peer: &str) -> usize;
+    fn delivery_stats(
+        &self,
+        peer: &str,
+        now: u64,
+        awaiting: Option<&HashSet<String>>,
+    ) -> (Option<(usize, u64)>, usize);
+}
+
+impl Links for Hub {
+    fn link(&self, peer: &str) -> Option<u64> {
+        self.sockets.get(peer).map(|(generation, _)| *generation)
+    }
+
+    fn queued(&self, peer: &str) -> usize {
+        self.inbox.count(peer)
+    }
+
+    fn delivery_stats(
+        &self,
+        peer: &str,
+        now: u64,
+        awaiting: Option<&HashSet<String>>,
+    ) -> (Option<(usize, u64)>, usize) {
+        self.inbox.delivery_stats(peer, now, awaiting)
+    }
+}
+
+impl Links for Facts {
+    fn link(&self, peer: &str) -> Option<u64> {
+        self.sockets.get(peer).copied()
+    }
+
+    fn queued(&self, peer: &str) -> usize {
+        self.queues.get(peer).map_or(0, |queue| queue.len())
+    }
+
+    fn delivery_stats(
+        &self,
+        peer: &str,
+        now: u64,
+        awaiting: Option<&HashSet<String>>,
+    ) -> (Option<(usize, u64)>, usize) {
+        let queue = self.queues.get(peer).into_iter().flat_map(|q| q.iter());
+        delivery_stats(queue.map(|(id, at)| (id.as_deref(), *at)), now, awaiting)
+    }
+}
+
+/* What a view is derived from: the hub itself under its lock, or the facts a reader took
+without it. */
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub(super) peers: &'a Rows<Peer>,
+    pub(super) asks: &'a Rows<Ask>,
+    pub(super) jobs: &'a Rows<Job>,
+    events: &'a [Arc<Value>],
+    epoch: &'a str,
+    activity: &'a HashMap<String, super::Activity>,
+    builds: &'a HashMap<String, String>,
+    recv_live: &'a HashSet<String>,
+    unloaded_threads: &'a HashSet<String>,
+    awaiting_confirmation: &'a HashMap<String, AwaitingConfirmation>,
+    links: &'a dyn Links,
+}
+
+impl<'a> From<&'a Hub> for Source<'a> {
+    fn from(hub: &'a Hub) -> Self {
+        Self {
+            peers: &hub.peers,
+            asks: &hub.asks,
+            jobs: &hub.jobs,
+            events: &hub.events,
+            epoch: &hub.epoch,
+            activity: &hub.activity,
+            builds: &hub.builds,
+            recv_live: &hub.recv_live,
+            unloaded_threads: &hub.unloaded_threads,
+            awaiting_confirmation: &hub.awaiting_confirmation,
+            links: hub,
+        }
+    }
+}
+
+impl<'a> From<&'a Guard<'_>> for Source<'a> {
+    fn from(hub: &'a Guard<'_>) -> Self {
+        Self::from(&**hub)
+    }
+}
+
+impl<'a> From<&'a Facts> for Source<'a> {
+    fn from(facts: &'a Facts) -> Self {
+        Self {
+            peers: &facts.peers,
+            asks: &facts.asks,
+            jobs: &facts.jobs,
+            events: &facts.events,
+            epoch: &facts.epoch,
+            activity: &facts.activity,
+            builds: &facts.builds,
+            recv_live: &facts.recv_live,
+            unloaded_threads: &facts.unloaded_threads,
+            awaiting_confirmation: &facts.awaiting_confirmation,
+            links: facts,
+        }
+    }
+}
 
 pub(super) struct ReadModel<'a> {
-    pub(super) hub: &'a Hub,
+    pub(super) hub: Source<'a>,
     pub(super) now: u64,
     /* built on first use; a wait never reads it */
     running: OnceCell<HashMap<&'a str, usize>>,
 }
 
 impl<'a> ReadModel<'a> {
-    pub(super) fn new(hub: &'a Hub, now: u64) -> Self {
+    pub(super) fn new(hub: impl Into<Source<'a>>, now: u64) -> Self {
         Self {
-            hub,
+            hub: hub.into(),
             now,
             running: OnceCell::new(),
         }
@@ -74,7 +191,7 @@ impl<'a> ReadModel<'a> {
             .chain(
                 names
                     .into_iter()
-                    .map(|name| (name, resolve(hub, name), true)),
+                    .map(|name| (name, resolve_in(hub.peers, name), true)),
             );
         let (mut peers, mut missing_peers, mut seen) =
             (Vec::new(), BTreeSet::new(), HashSet::new());
@@ -127,7 +244,7 @@ impl<'a> ReadModel<'a> {
         SnapshotView {
             schema_version: SNAPSHOT_VERSION,
             captured_at: self.now,
-            hub_epoch: hub.epoch.clone(),
+            hub_epoch: hub.epoch.into(),
             event_count: event_count as u64,
             capabilities: Capabilities {
                 job_created_at: true,
@@ -218,7 +335,7 @@ impl<'a> ReadModel<'a> {
     }
 
     pub(super) fn peer(&self, peer: &Peer) -> PeerView {
-        let connected = self.hub.sockets.contains_key(&peer.peer_id);
+        let connected = self.hub.links.link(&peer.peer_id).is_some();
         let build = self
             .hub
             .builds
@@ -254,7 +371,7 @@ impl<'a> ReadModel<'a> {
             running: Some(self.running_count(&peer.peer_id)),
             push: connected,
             acks: self.hub.recv_live.contains(&peer.peer_id),
-            queued: self.hub.inbox.count(&peer.peer_id),
+            queued: self.hub.links.queued(&peer.peer_id),
             liveness: Some(liveness(self.hub, peer)),
             delivery: Some(delivery(self.hub, peer, self.now)),
             delivery_issue: (connected
@@ -284,11 +401,12 @@ impl<'a> ReadModel<'a> {
     }
 
     pub(super) fn wait_push_hint(&self, ask: &Ask, caller: Option<&str>) -> bool {
+        let peers = self.hub.peers;
         caller
-            .and_then(|name| resolve(self.hub, name))
-            .zip(resolve(self.hub, &ask.from_peer))
+            .and_then(|name| resolve_in(peers, name))
+            .zip(resolve_in(peers, &ask.from_peer))
             .is_some_and(|(caller, asker)| {
-                caller.peer_id == asker.peer_id && self.hub.sockets.contains_key(&caller.peer_id)
+                caller.peer_id == asker.peer_id && self.hub.links.link(&caller.peer_id).is_some()
             })
     }
 
@@ -309,7 +427,7 @@ impl<'a> ReadModel<'a> {
     }
 
     pub(super) fn resolve_id(&self, name: &str) -> Option<&'a str> {
-        resolve(self.hub, name).map(|peer| peer.peer_id.as_str())
+        resolve_in(self.hub.peers, name).map(|peer| peer.peer_id.as_str())
     }
 
     pub(super) fn sender_id(&self, name: &str) -> Option<&'a str> {
@@ -349,7 +467,13 @@ pub(super) fn progress_age(progress: &Progress, now: u64) -> Option<u64> {
     since.map(|since| now.saturating_sub(since))
 }
 
-pub(super) fn progress(hub: &Hub, id: Option<&str>, ask: Option<&Ask>, now: u64) -> Progress {
+pub(super) fn progress<'a>(
+    hub: impl Into<Source<'a>>,
+    id: Option<&str>,
+    ask: Option<&Ask>,
+    now: u64,
+) -> Progress {
+    let hub = hub.into();
     let Some(peer) = id
         .filter(|id| !id.is_empty())
         .and_then(|id| hub.peers.get(id))
@@ -401,7 +525,7 @@ pub(super) fn progress(hub: &Hub, id: Option<&str>, ask: Option<&Ask>, now: u64)
     }
 }
 
-pub(super) fn ask_state(hub: &Hub, ask: &Ask, now: u64) -> AskState {
+pub(super) fn ask_state<'a>(hub: impl Into<Source<'a>>, ask: &Ask, now: u64) -> AskState {
     if ask.open {
         return AskState::Open {
             progress: progress(hub, Some(&ask.to_peer_id), Some(ask), now),
@@ -422,7 +546,8 @@ pub(super) fn ask_state(hub: &Hub, ask: &Ask, now: u64) -> AskState {
     }
 }
 
-pub(super) fn job_relation(hub: &Hub, job: &Job) -> JobRelation {
+pub(super) fn job_relation<'a>(hub: impl Into<Source<'a>>, job: &Job) -> JobRelation {
+    let hub = hub.into();
     let Some(id) = &job.ask_id else {
         return JobRelation::NoAsk;
     };
@@ -437,7 +562,8 @@ pub(super) fn job_relation(hub: &Hub, job: &Job) -> JobRelation {
     }
 }
 
-pub(super) fn worker_id<'a>(hub: &'a Hub, job: &'a Job) -> Option<&'a str> {
+pub(super) fn worker_id<'a>(hub: impl Into<Source<'a>>, job: &'a Job) -> Option<&'a str> {
+    let hub = hub.into();
     if job.state == "running" {
         if let Some(id) = &job.ask_id {
             return hub
@@ -449,11 +575,12 @@ pub(super) fn worker_id<'a>(hub: &'a Hub, job: &'a Job) -> Option<&'a str> {
     }
     job.assigned_peer
         .as_deref()
-        .and_then(|name| resolve(hub, name))
+        .and_then(|name| resolve_in(hub.peers, name))
         .map(|peer| peer.peer_id.as_str())
 }
 
-pub(super) fn counted_worker_id<'a>(hub: &'a Hub, job: &'a Job) -> Option<&'a str> {
+pub(super) fn counted_worker_id<'a>(hub: impl Into<Source<'a>>, job: &'a Job) -> Option<&'a str> {
+    let hub = hub.into();
     if job.state != "running" {
         return None;
     }
@@ -462,12 +589,13 @@ pub(super) fn counted_worker_id<'a>(hub: &'a Hub, job: &'a Job) -> Option<&'a st
         None => job
             .assigned_peer
             .as_deref()
-            .and_then(|name| resolve(hub, name))
+            .and_then(|name| resolve_in(hub.peers, name))
             .map(|peer| peer.peer_id.as_str()),
     }
 }
 
-pub(super) fn liveness(hub: &Hub, peer: &Peer) -> Liveness {
+pub(super) fn liveness<'a>(hub: impl Into<Source<'a>>, peer: &Peer) -> Liveness {
+    let hub = hub.into();
     if peer.status != "online" {
         return Liveness::Offline;
     }
@@ -489,25 +617,21 @@ pub(super) fn liveness(hub: &Hub, peer: &Peer) -> Liveness {
     }
 }
 
-pub(super) fn delivery(hub: &Hub, peer: &Peer, now: u64) -> Delivery {
+pub(super) fn delivery<'a>(hub: impl Into<Source<'a>>, peer: &Peer, now: u64) -> Delivery {
+    let hub = hub.into();
+    let link = hub.links.link(&peer.peer_id);
     let awaiting = hub
         .awaiting_confirmation
         .get(&peer.peer_id)
-        .filter(|report| {
-            report.session == peer.session_id
-                && hub
-                    .sockets
-                    .get(&peer.peer_id)
-                    .is_some_and(|(generation, _)| *generation == report.generation)
-        });
+        .filter(|report| report.session == peer.session_id && link == Some(report.generation));
     let (stuck, awaiting_confirmation) =
-        hub.inbox
-            .delivery_stats(&peer.peer_id, now, awaiting.map(|report| &report.ids));
+        hub.links
+            .delivery_stats(&peer.peer_id, now, awaiting.map(|report| &*report.ids));
     Delivery {
         awaiting_confirmation,
         condition: if peer.status != "online" {
             DeliveryCondition::Offline
-        } else if hub.sockets.contains_key(&peer.peer_id) {
+        } else if link.is_some() {
             DeliveryCondition::Push
         } else {
             DeliveryCondition::NoPush
@@ -573,7 +697,8 @@ pub(super) struct DispatchAssessment {
     pub(super) nudge_eligible: bool,
 }
 
-pub(super) fn assess_dispatch(hub: &Hub, job: &Job) -> DispatchAssessment {
+pub(super) fn assess_dispatch<'a>(hub: impl Into<Source<'a>>, job: &Job) -> DispatchAssessment {
+    let hub = hub.into();
     let mut dependencies = Vec::new();
     let mut blocker = None;
     for id in &job.depends_on {
@@ -604,7 +729,7 @@ pub(super) fn assess_dispatch(hub: &Hub, job: &Job) -> DispatchAssessment {
     } else if let Some(name) = job.assigned_peer.as_deref().filter(|name| !name.is_empty()) {
         if !job.dispatch {
             DispatchState::Held
-        } else if let Some(peer) = job.assignee(hub) {
+        } else if let Some(peer) = job.assignee(hub.peers) {
             let circle = job.assignee_circle();
             if !circle.is_empty() && peer.circle != circle {
                 DispatchState::OtherCircle {

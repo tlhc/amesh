@@ -4,7 +4,7 @@ fn business_state(hub: &Hub) -> (Value, Inbox) {
     (
         json!({
             "asks": hub.asks, "jobs": hub.jobs, "schedules": hub.schedules,
-            "events": hub.events,
+            "events": hub.events.iter().map(|event| &**event).collect::<Vec<_>>(),
             "watches": hub.asks.iter().map(|(id, ask)| (id, &ask.watch)).collect::<HashMap<_, _>>()
         }),
         hub.inbox.clone(),

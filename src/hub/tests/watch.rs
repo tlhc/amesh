@@ -719,7 +719,7 @@ async fn an_ask_to_an_offline_recipient_pushes_only_what_changes() {
     let mut boss = recv_peer(&mut hub, "boss");
     let mut worker = recv_peer(&mut hub, "worker");
     hub.peers.get_mut("worker").unwrap().status = "offline".into();
-    let inner = Arc::new(Mutex::new(hub));
+    let inner = Arc::new(Shared::new(hub));
     let app = App {
         inner: inner.clone(),
         token: None,

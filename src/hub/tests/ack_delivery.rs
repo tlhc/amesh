@@ -4,7 +4,7 @@ use super::*;
 async fn the_hook_does_not_take_what_an_attached_acknowledger_is_still_owed() {
     let path = temp_state("pending");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -193,7 +193,7 @@ async fn a_hub_restart_hands_an_unsettled_lease_out_again() {
     let path = temp_state("lease-restart");
     let open = || {
         router(App {
-            inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+            inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
             token: None,
             state_path: path.to_path_buf(),
         })
@@ -309,7 +309,7 @@ async fn a_failed_pending_read_holds_nothing_back() {
 async fn a_closing_acknowledging_connection_hands_nothing_back() {
     let path = temp_state("recvclose");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -380,7 +380,7 @@ async fn a_first_time_acknowledger_gets_ids_on_its_backlog() {
 
     let path = temp_state("legacy");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -550,7 +550,7 @@ async fn a_reconnecting_acknowledging_client_gets_copies_not_duplicates() {
 
     let path = temp_state("replay");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -693,7 +693,7 @@ async fn a_reconnecting_acknowledging_client_gets_copies_not_duplicates() {
 async fn a_dropped_link_owes_its_events_to_the_inbox_not_to_itself() {
     let path = temp_state("drop");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -768,7 +768,7 @@ async fn second_connection_displaces_the_incumbent() {
 
     let path = temp_state("displace");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -833,7 +833,7 @@ async fn socket_hub() -> (App, TempState, String) {
 async fn socket_hub_on(listener: tokio::net::TcpListener) -> (App, TempState, String) {
     let path = temp_state("recv-regression");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -1408,7 +1408,7 @@ async fn a_closing_legacy_connection_does_not_duplicate_its_durable_copies() {
     let mut rx = rx;
     let copy = rx.try_recv().unwrap();
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -1541,7 +1541,7 @@ async fn a_received_copy_is_not_requeued_when_a_legacy_connection_closes() {
     ));
     persist_ok(&mut hub).unwrap();
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -1570,7 +1570,7 @@ async fn a_failed_request_does_not_undo_what_a_dropped_link_handed_back() {
     hub.sockets.insert("worker".into(), (1, tx));
     hub.db.execute_batch(FAIL).unwrap();
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -1613,7 +1613,7 @@ async fn the_roster_names_each_socket_build_and_flags_a_stale_one() {
 
     let path = temp_state("builds");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -2015,7 +2015,7 @@ async fn a_failed_incremental_recv_preserves_the_record_and_replays_after_restar
     .unwrap();
 
     let restarted = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -2108,7 +2108,7 @@ async fn inbox_after_a_failed_disconnect() -> (App, TempState) {
     persist(&mut hub).unwrap();
     hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
     let app = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };

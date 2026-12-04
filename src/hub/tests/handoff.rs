@@ -2,7 +2,7 @@ use super::*;
 
 /* boss creates a job for worker in circle one; deputy can take its coordination over, helper
 answers to a name that is not its peer id, outsider sits in circle two */
-async fn handoff_hub() -> (Router, Arc<Mutex<Hub>>, TempState, String) {
+async fn handoff_hub() -> (Router, Arc<Shared>, TempState, String) {
     let (app, hub, state) = test_app_with_hub();
     for (id, circle) in [
         ("boss", "one"),

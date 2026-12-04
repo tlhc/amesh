@@ -1,11 +1,13 @@
 mod derive;
+mod facts;
 mod inbox;
 mod job_history;
 pub(crate) mod knowledge;
 mod tracked;
 
+use facts::{Fact, Shared};
 use inbox::{Inbox, Outbound, QueuedRecord};
-use tracked::Tracked;
+use tracked::{Rows, Tracked};
 
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -22,27 +24,31 @@ use axum::extract::{
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct App {
-    inner: Arc<Mutex<Hub>>,
+    inner: Arc<Shared>,
     token: Option<String>,
     state_path: PathBuf,
 }
 
+#[derive(Clone)]
 struct AwaitingConfirmation {
     generation: u64,
     session: String,
-    ids: HashSet<String>,
+    ids: Arc<HashSet<String>>,
 }
+
+/* each peer's live link: its generation, and the channel to its socket */
+type Sockets = HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>;
 
 struct Hub {
     db: Connection,
@@ -61,21 +67,21 @@ struct Hub {
     asks: Tracked<Ask>,
     jobs: Tracked<Job>,
     schedules: Tracked<Schedule>,
-    sockets: HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>,
+    sockets: Fact<Sockets, HashMap<String, u64>>,
     /* recv_live: peers whose current connection acknowledges every frame with a recv, so
     the inbox is the record of what they are owed and a send is only a copy of it.
     recv_known: every peer that ever made that promise; persisted, so a send to them is
     never refused for a full queue, not while they are away and not across a hub restart */
-    recv_live: HashSet<String>,
+    recv_live: Fact<HashSet<String>>,
     recv_known: HashSet<String>,
     /* the build each live socket named when it connected; memory only, like the sockets */
-    builds: HashMap<String, String>,
-    unloaded_threads: HashSet<String>,
-    awaiting_confirmation: HashMap<String, AwaitingConfirmation>,
+    builds: Fact<HashMap<String, String>>,
+    unloaded_threads: Fact<HashSet<String>>,
+    awaiting_confirmation: Fact<HashMap<String, AwaitingConfirmation>>,
     owed: HashMap<String, Owed>,
     inbox: Inbox,
     conn_gen: u64,
-    events: Vec<Value>,
+    events: Fact<Vec<Arc<Value>>>,
     /* the seq of the newest ring entry, seeded from the clock at start so a cursor issued
     before a restart sits below every new entry while the clock moves forward */
     event_seq: u64,
@@ -99,7 +105,7 @@ struct Hub {
     job_acks: Arc<Notify>,
     /* what each runtime last said it is doing, by peer_id. Memory only: after a restart
     nobody knows until the runtime reports again, and unknown is the honest answer */
-    activity: HashMap<String, Activity>,
+    activity: Fact<HashMap<String, Activity>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -829,8 +835,8 @@ fn write_snapshot_with(
     job_history::record(
         &tx,
         disk.jobs.values(),
-        &disk.asks,
-        &disk.peers,
+        |id| disk.asks.get(id),
+        |id| disk.peers.get(id),
         capture_sessions,
     )
     .map_err(|e| e.to_string())?;
@@ -907,7 +913,14 @@ fn write_changes(
     /* before the asks are written: an attempt takes its session only while its ask is not
     yet in the store */
     let jobs = hub.jobs.changed().iter().filter_map(|id| hub.jobs.get(id));
-    job_history::record(&tx, jobs, &hub.asks, &hub.peers, true).map_err(|e| e.to_string())?;
+    job_history::record(
+        &tx,
+        jobs,
+        |id| hub.asks.get(id),
+        |id| hub.peers.get(id),
+        true,
+    )
+    .map_err(|e| e.to_string())?;
     for id in hub.peers.changed() {
         match hub.peers.get(id) {
             Some(peer) => upsert_peer(&tx, peer)?,
@@ -1223,7 +1236,7 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
             .is_none_or(|peer| peer.session_id.is_empty())
             && !owed.owner.is_empty()
             && (disk.inbox.get(peer_id).is_some_and(|q| !q.is_empty())
-                || has_open_ask(&disk.asks, peer_id))
+                || has_open_ask(disk.asks.values(), peer_id))
     });
     disk.inbox.retain(|peer_id, records| {
         !records.is_empty() && (disk.peers.contains_key(peer_id) || disk.owed.contains_key(peer_id))
@@ -1390,15 +1403,15 @@ impl Hub {
             jobs: Tracked::restored(disk.jobs),
             schedules: Tracked::restored(disk.schedules),
             inbox: Inbox::from_map(disk.inbox),
-            sockets: HashMap::new(),
-            recv_live: HashSet::new(),
-            builds: HashMap::new(),
-            unloaded_threads: HashSet::new(),
-            awaiting_confirmation: HashMap::new(),
+            sockets: Fact::default(),
+            recv_live: Fact::default(),
+            builds: Fact::default(),
+            unloaded_threads: Fact::default(),
+            awaiting_confirmation: Fact::default(),
             recv_known: disk.recv_peers,
             owed: disk.owed,
             conn_gen: 0,
-            events: Vec::new(),
+            events: Fact::default(),
             event_seq: now_micros(),
             batches: HashMap::new(),
             sweep_at: 0,
@@ -1408,7 +1421,7 @@ impl Hub {
             epoch: Uuid::new_v4().simple().to_string(),
             changes: watch::channel(0).0,
             job_acks: Default::default(),
-            activity: HashMap::new(),
+            activity: Fact::default(),
             mcp_servers: disk.mcp_servers,
         })
     }
@@ -1451,7 +1464,11 @@ fn persist_with(
     hub.last_write_failed = write.is_err();
     write?;
     #[cfg(test)]
-    assert_written(hub);
+    {
+        assert_written(hub);
+        let facts = hub.facts();
+        facts::assert_same_views(hub, &facts);
+    }
     hub.resync = false;
     hub.peers.written();
     hub.asks.written();
@@ -1530,10 +1547,14 @@ fn auth_headers(app: &App) -> HeaderMap {
 }
 
 fn resolve<'a>(hub: &'a Hub, name: &str) -> Option<&'a Peer> {
-    if let Some(p) = hub.peers.get(name) {
+    resolve_in(&hub.peers, name)
+}
+
+fn resolve_in<'a>(peers: &'a Rows<Peer>, name: &str) -> Option<&'a Peer> {
+    if let Some(p) = peers.get(name) {
         return Some(p);
     }
-    hub.peers.values().find(|p| p.name == name)
+    peers.values().find(|p| p.name == name)
 }
 
 /* liveness must follow activity, not just the socket: a peer whose WS died is still
@@ -2177,7 +2198,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let app = App {
-        inner: Arc::new(Mutex::new(load_hub(&state_path)?)),
+        inner: Arc::new(Shared::new(load_hub(&state_path)?)),
         token,
         state_path,
     };
@@ -2386,8 +2407,6 @@ fn preview(text: &str) -> String {
     text.chars().take(PREVIEW_CHARS).collect()
 }
 
-/* one consistent read for monitors: copies what it returns under a single lock and never
-probes, settles, drains, persists or records an event */
 const ACTIVITY_STATES: [&str; 3] = ["work", "idle", "wait"];
 /* a check yields to another state reported this recently: a turn that has just reported
 work may not have started when its thread is read */
@@ -2496,15 +2515,24 @@ async fn report_activity(
     ))
 }
 
+/* one consistent read for monitors: the facts as the last change left them, taken without
+the hub lock. It never waits for a write, and never probes, settles, drains, persists or
+records an event. Deriving and encoding it takes time in proportion to the history, so both
+run off the runtime's own threads: a worker kept busy that long takes in no other request */
 async fn snapshot(
     State(app): State<App>,
     headers: HeaderMap,
     Query(q): Query<SnapshotQuery>,
-) -> Result<Json<crate::wire::SnapshotView>, (StatusCode, Json<Value>)> {
+) -> Result<Response, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    let hub = app.inner.lock().await;
-    let now = now_unix();
-    Ok(Json(derive::ReadModel::new(&hub, now).snapshot(&q)))
+    let facts = app.inner.facts();
+    let response = tokio::task::spawn_blocking(move || {
+        Json(derive::ReadModel::new(&*facts, now_unix()).snapshot(&q)).into_response()
+    });
+    response.await.map_err(|error| {
+        let error = json!({"error": error.to_string()});
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(error))
+    })
 }
 
 async fn health() -> Json<Value> {
@@ -2886,7 +2914,7 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
         answered, stays behind for that session, drainer or not: freed, the name would hand
         it to the next session that takes it. A peer with no known session has nobody to
         hand it to, so its backlog is dropped and its asks are closed below */
-        let holds_backlog = hub.inbox.count(id) > 0 || has_open_ask(&hub.asks, id);
+        let holds_backlog = hub.inbox.count(id) > 0 || has_open_ask(hub.asks.values(), id);
         if holds_backlog && !session.is_empty() {
             /* an owed record is persisted with the recv_known row, drainer or not */
             hub.recv_known.insert(id.clone());
@@ -2953,9 +2981,8 @@ fn sender_id(hub: &Hub, from: Option<&str>) -> Option<String> {
         .map(|name| resolve(hub, name).map_or(name.to_string(), |peer| peer.peer_id.clone()))
 }
 
-fn has_open_ask(asks: &HashMap<String, Ask>, peer_id: &str) -> bool {
-    asks.values()
-        .any(|ask| ask.open && ask.to_peer_id == peer_id)
+fn has_open_ask<'a>(mut asks: impl Iterator<Item = &'a Ask>, peer_id: &str) -> bool {
+    asks.any(|ask| ask.open && ask.to_peer_id == peer_id)
 }
 
 fn probe_peers(hub: &mut Hub) -> Result<(), (StatusCode, Json<Value>)> {
@@ -3566,7 +3593,7 @@ fn push_event(hub: &mut Hub, mut event: Value) {
             object.insert("topic".into(), json!(topic));
         }
     }
-    hub.events.push(event);
+    hub.events.push(Arc::new(event));
     if hub.events.len() > EVENTS_KEEP {
         hub.events.remove(0);
     }
@@ -4184,7 +4211,7 @@ async fn list_events(
         .iter()
         .filter(|event| cursor.is_none_or(|seq| event["seq"].as_u64().unwrap_or(0) > seq))
         .filter(|event| circle.is_none_or(|c| event_in_circle(event, c)))
-        .cloned()
+        .map(|event| Value::clone(event))
         .collect();
     Ok(Json(Value::Array(events)))
 }
@@ -4235,7 +4262,7 @@ async fn peer_timeline(
         .events
         .iter()
         .filter(|e| e.get("peer").and_then(Value::as_str) == Some(name.as_str()))
-        .cloned()
+        .map(|event| Value::clone(event))
         .collect();
     let asks: Vec<Ask> = hub
         .asks
@@ -4762,7 +4789,7 @@ fn job_assignment(
         job.remote_assignee.is_some()
             && job.assigned_peer.as_deref() == Some(peer.peer_id.as_str())
             && job.assignee_circle() == peer.circle
-            && job.assignee(hub).is_some()
+            && job.assignee(&hub.peers).is_some()
     });
     if !cross_circle && !already_assigned {
         return Err((
@@ -4786,17 +4813,16 @@ impl Job {
             .map_or(&self.circle, |remote| &remote.circle)
     }
 
-    fn assignee<'a>(&self, hub: &'a Hub) -> Option<&'a Peer> {
+    fn assignee<'a>(&self, peers: &'a Rows<Peer>) -> Option<&'a Peer> {
         let name = self
             .assigned_peer
             .as_deref()
             .filter(|name| !name.is_empty())?;
         match &self.remote_assignee {
-            Some(remote) => hub
-                .peers
+            Some(remote) => peers
                 .get(name)
                 .filter(|peer| peer.session_id == remote.session_id),
-            None => resolve(hub, name),
+            None => resolve_in(peers, name),
         }
     }
 }
@@ -4841,7 +4867,7 @@ fn job_holder(hub: &Hub, job: &Job) -> Option<String> {
     if let Some(ask) = in_flight {
         return Some(ask.to_peer_id.clone());
     }
-    let peer = job.assignee(hub)?;
+    let peer = job.assignee(&hub.peers)?;
     let circle = job.assignee_circle();
     (circle.is_empty() || peer.circle == circle).then(|| peer.peer_id.clone())
 }
@@ -5703,7 +5729,7 @@ fn settle_job(hub: &mut Hub, id: &str) -> bool {
         .is_some_and(|job| settle_job_from_ask(job, &hub.asks))
 }
 
-fn settle_job_from_ask(job: &mut Job, asks: &HashMap<String, Ask>) -> bool {
+fn settle_job_from_ask(job: &mut Job, asks: &Rows<Ask>) -> bool {
     let Some(cid) = job.ask_id.as_deref().filter(|_| job.state == "running") else {
         return false;
     };
@@ -5738,7 +5764,7 @@ the tick can do the same work in its batch */
 fn dispatch_job(hub: &mut Hub, id: &str, now: u64, events: &mut Vec<Value>) -> Option<()> {
     let job = hub.jobs.get(id).filter(|job| job.state == "queued")?;
     let crate::wire::DispatchState::Ready { peer_id: worker } =
-        derive::assess_dispatch(hub, job).state
+        derive::assess_dispatch(&*hub, job).state
     else {
         return None;
     };
@@ -5839,7 +5865,7 @@ fn advance_jobs(hub: &mut Hub) {
         let Some(job) = hub.jobs.get(id).filter(|job| job.state == "queued") else {
             continue;
         };
-        let assessment = derive::assess_dispatch(hub, job);
+        let assessment = derive::assess_dispatch(&*hub, job);
         let nudge_at = assessment
             .nudge_eligible
             .then(|| job.nudge_at.unwrap_or(now + config.job_nudge_secs));
@@ -5862,7 +5888,7 @@ fn advance_jobs(hub: &mut Hub) {
         let stall = if job.state == "running" {
             format!("{peer} has not acked")
         } else {
-            match derive::assess_dispatch(hub, job).state {
+            match derive::assess_dispatch(&*hub, job).state {
                 crate::wire::DispatchState::Blocked {
                     dependency, reason, ..
                 } => {
@@ -7544,7 +7570,7 @@ fn record_awaiting_confirmation(hub: &mut Hub, peer_id: &str, generation: u64, f
         AwaitingConfirmation {
             generation,
             session: peer.session_id.clone(),
-            ids,
+            ids: Arc::new(ids),
         },
     );
 }

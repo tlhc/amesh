@@ -113,7 +113,7 @@ async fn pre_upgrade_ids_keep_registering() {
         );
         persist(&mut hub).unwrap();
     }
-    let inner = Arc::new(Mutex::new(Hub::open(&path).unwrap()));
+    let inner = Arc::new(Shared::new(Hub::open(&path).unwrap()));
     let app = router(App {
         inner: inner.clone(),
         token: None,
@@ -259,7 +259,7 @@ async fn legacy_ids_with_control_characters_never_reach_a_primer() {
         }
         persist(&mut hub).unwrap();
     }
-    let inner = Arc::new(Mutex::new(Hub::open(&path).unwrap()));
+    let inner = Arc::new(Shared::new(Hub::open(&path).unwrap()));
     {
         let hub = inner.lock().await;
         assert!(
@@ -403,7 +403,7 @@ async fn circles_with_control_characters_never_reach_a_primer() {
         );
         persist(&mut hub).unwrap();
     }
-    let inner = Arc::new(Mutex::new(Hub::open(&path).unwrap()));
+    let inner = Arc::new(Shared::new(Hub::open(&path).unwrap()));
     assert!(
         !inner.lock().await.peers.contains_key("legacy"),
         "dirty circle rows are dropped on load"
@@ -518,7 +518,7 @@ async fn over_long_legacy_backlogs_are_kept_for_their_session() {
         );
         persist(&mut hub).unwrap();
     }
-    let inner = Arc::new(Mutex::new(Hub::open(&path).unwrap()));
+    let inner = Arc::new(Shared::new(Hub::open(&path).unwrap()));
     {
         let hub = inner.lock().await;
         assert!(

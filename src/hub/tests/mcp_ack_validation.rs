@@ -29,7 +29,7 @@ async fn rejected_ack_keeps_ask(mut args: Value, field: &str) {
         assert_eq!(row.reply, None);
         assert!(!row.failed);
         assert_eq!(hub.inbox, inbox, "invalid ACK must not enqueue delivery");
-        assert_eq!(hub.events, events, "invalid ACK must not emit events");
+        assert_eq!(*hub.events, events, "invalid ACK must not emit events");
     }
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains(field), "{body}");

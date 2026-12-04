@@ -91,7 +91,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 
 ## Snapshot
 
-- `GET /snapshot` is the read-only view for monitors such as `amesh tui`: the jobs, the asks they point at, the asks no job points at and the peers they name, copied under one lock.
+- `GET /snapshot` is the read-only view for monitors such as `amesh tui`: the jobs, the asks they point at, the asks no job points at and the peers they name, as the last change to the hub left them. It is read without the hub lock: a request that is still changing the hub does not delay it, and it shows the state before that request.
   - `?circle=NAME` filters the jobs, and keeps the asks no job points at whose stored sender or recipient circle matches (every such ask without `circle`); `?detail=JOB_ID` also returns that job's title, prompt and result in full, `?ask=ASK_ID` that ask's `text` and `reply` in full as `ask_detail`.
   - Text fields, titles included, are cut to 400 characters, with `*_len` giving the full length; references that no longer resolve are listed under `missing` by kind: `asks`, `peers`, and `jobs` for a dependency the hub no longer has.
   - An ask's `to_peer_id` is matched by peer id only, so a recipient that left is listed under `missing` even when another peer has taken its name since. Assignees and senders are names, resolved the way the hub resolves them next.

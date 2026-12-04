@@ -11,7 +11,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         let state_path = root.join("state.db");
         Self(App {
-            inner: Arc::new(Mutex::new(Hub::open(&state_path).unwrap())),
+            inner: Arc::new(Shared::new(Hub::open(&state_path).unwrap())),
             token: None,
             state_path,
         })
@@ -161,8 +161,9 @@ async fn events_partial_labels_are_visible_and_forged_labels_are_removed() {
                 "from_circle":"forged", "to_circle":"forged"}),
             );
         }
-        hub.events
-            .push(json!({"id":"legacy", "from_peer":"known", "to_peer":"known"}));
+        hub.events.push(Arc::new(
+            json!({"id":"legacy", "from_peer":"known", "to_peer":"known"}),
+        ));
     }
     let scoped = f.events("/events?circle=one").await;
     assert_eq!(scoped.as_array().unwrap().len(), 2);
@@ -433,7 +434,7 @@ async fn the_tool_orients_on_the_last_day_and_a_cursor_reaches_further_back() {
             push_event(&mut hub, json!({"id": format!("e{n}"), "from_peer": "a"}));
         }
         for event in hub.events.iter_mut().take(2) {
-            event["at"] = json!(now_unix() - EVENTS_VIEW_SECS - 60);
+            Arc::make_mut(event)["at"] = json!(now_unix() - EVENTS_VIEW_SECS - 60);
         }
         hub.events[0]["seq"].as_u64().unwrap()
     };

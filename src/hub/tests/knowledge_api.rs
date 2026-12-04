@@ -29,7 +29,7 @@ async fn request(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
 async fn fixture() -> (App, tests::TempState) {
     let path = tests::TempState::new("knowledge-api");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -329,7 +329,7 @@ async fn knowledge_survives_runtime_persistence_and_restart() {
     let id = publish(&app).await;
     persist(&mut *app.inner.lock().await).unwrap();
     let reopened = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };

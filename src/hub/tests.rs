@@ -22,6 +22,7 @@ mod mcp_wait_events;
 mod ownership;
 mod persistence_time;
 mod read_model;
+mod snapshot_read;
 mod state_file;
 mod sweep;
 mod watch;
@@ -89,7 +90,7 @@ async fn until(state: &App, check: impl Fn(&Hub) -> bool, failure: &str) {
 fn test_app() -> (Router, TempState) {
     let path = temp_state("test");
     let app = router(App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     });
@@ -177,9 +178,9 @@ fn recv_peer(hub: &mut Hub, id: &str) -> mpsc::UnboundedReceiver<Outbound> {
     rx
 }
 
-fn test_app_with_hub() -> (Router, Arc<Mutex<Hub>>, TempState) {
+fn test_app_with_hub() -> (Router, Arc<Shared>, TempState) {
     let path = temp_state("test");
-    let inner = Arc::new(Mutex::new(Hub::open(&path).unwrap()));
+    let inner = Arc::new(Shared::new(Hub::open(&path).unwrap()));
     let app = router(App {
         inner: inner.clone(),
         token: None,
@@ -203,7 +204,7 @@ fn tool_json(body: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
-async fn running(hub: &Arc<Mutex<Hub>>, jid: &str) -> String {
+async fn running(hub: &Arc<Shared>, jid: &str) -> String {
     let mut hub = hub.lock().await;
     advance_jobs(&mut hub);
     assert_eq!(hub.jobs[jid].state, "running");

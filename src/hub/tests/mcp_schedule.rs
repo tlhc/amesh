@@ -85,7 +85,7 @@ async fn mcp_ask_keeps_hidden_text_alias_and_prefers_query() {
 async fn mcp_schedule_hidden_message_alias_and_long_bodies_persist() {
     let path = temp_state("long");
     let app = router(App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     });
@@ -584,7 +584,7 @@ async fn schedule_circle_survives_restart_old_schema_and_missing_target() {
         assert_eq!(hub.schedules["sched-old"].circle, "");
     }
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -642,7 +642,7 @@ async fn schedule_circle_survives_restart_old_schema_and_missing_target() {
         assert_eq!(hub.schedules["sched-old"].circle, "");
     }
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.clone(),
     };
@@ -957,7 +957,7 @@ async fn schedule_range_recurring_next_fire_round_trips() {
     .await;
     let id = body["schedule_id"].as_str().unwrap();
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -988,7 +988,7 @@ async fn mcp_rejects_non_integer_fire_at() {
 async fn a_due_schedule_waits_for_an_absent_target() {
     let path = temp_state("sched");
     let app_for = |hub: Hub| App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };

@@ -50,7 +50,7 @@ async fn peers_detail_accepts_boolean_spellings() {
 async fn peers_detail_auth_precedes_query_errors() {
     let state = temp_state("peers-detail-auth");
     let app = router(App {
-        inner: Arc::new(Mutex::new(Hub::open(&state).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&state).unwrap())),
         token: Some("private-test-token".into()),
         state_path: state.to_path_buf(),
     });
@@ -209,7 +209,7 @@ fn poll_now<F: std::future::Future>(
 async fn a_wait_wakes_on_the_commit_that_closes_its_ask() {
     let path = temp_state("wake");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -252,7 +252,7 @@ async fn a_wait_wakes_on_the_commit_that_closes_its_ask() {
 async fn a_wait_ends_when_its_recipient_stops_during_it() {
     let path = temp_state("stall");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -627,7 +627,7 @@ async fn a_reply_to_a_departed_peer_leaves_no_permanent_queue() {
     );
     persist(&mut hub).unwrap();
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.clone(),
     };
@@ -751,7 +751,7 @@ async fn ask_and_notify_cross_circle_and_broadcast_can_target_circle() {
 async fn activity_keeps_a_socketless_peer_alive() {
     let path = temp_state("touch");
     let state = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };

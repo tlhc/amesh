@@ -4,7 +4,6 @@ use super::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::json;
-use std::collections::HashMap;
 
 pub(super) const KEEP_SECS: u64 = 7 * 86400;
 
@@ -42,7 +41,13 @@ pub(super) fn backfill(db: &mut Connection, disk: &DiskState) -> rusqlite::Resul
     )?;
     if missing {
         let tx = db.transaction()?;
-        record(&tx, disk.jobs.values(), &disk.asks, &disk.peers, false)?;
+        record(
+            &tx,
+            disk.jobs.values(),
+            |id| disk.asks.get(id),
+            |id| disk.peers.get(id),
+            false,
+        )?;
         tx.commit()?;
     }
     Ok(())
@@ -51,8 +56,8 @@ pub(super) fn backfill(db: &mut Connection, disk: &DiskState) -> rusqlite::Resul
 pub(super) fn record<'a>(
     tx: &Transaction<'_>,
     jobs: impl Iterator<Item = &'a Job>,
-    asks: &HashMap<String, Ask>,
-    peers: &HashMap<String, Peer>,
+    ask: impl Fn(&str) -> Option<&'a Ask>,
+    peer: impl Fn(&str) -> Option<&'a Peer>,
     capture_sessions: bool,
 ) -> rusqlite::Result<()> {
     let mut job = tx.prepare_cached(
@@ -79,11 +84,9 @@ pub(super) fn record<'a>(
             row.state,
             row.finished_at.map(|ts| ts as i64)
         ])?;
-        if let Some(ask) = row.ask_id.as_ref().and_then(|id| asks.get(id)) {
+        if let Some(ask) = row.ask_id.as_ref().and_then(|id| ask(id)) {
             let session = if capture_sessions {
-                peers
-                    .get(&ask.to_peer_id)
-                    .map(|peer| peer.session_id.as_str())
+                peer(&ask.to_peer_id).map(|peer| peer.session_id.as_str())
             } else {
                 None
             };

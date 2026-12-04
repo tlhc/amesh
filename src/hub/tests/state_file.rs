@@ -298,7 +298,7 @@ async fn gc_gives_the_pages_back_at_once() {
 async fn the_scheduler_gives_pages_back_on_its_ticks() {
     let path = temp_state("ticks");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -329,7 +329,7 @@ async fn the_scheduler_gives_pages_back_on_its_ticks() {
 async fn a_job_ack_wakeup_gives_no_pages_back() {
     let path = temp_state("wakes");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };

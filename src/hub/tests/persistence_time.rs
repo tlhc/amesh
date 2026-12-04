@@ -22,7 +22,7 @@ async fn schedule_queue_timestamp_starts_after_lock_wait() {
         },
     );
     let app = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -343,7 +343,7 @@ async fn pending_failure_restores_exact_image() {
     let expected = hub.inbox.clone();
     hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
     let app = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -368,7 +368,7 @@ async fn recovery_write_failure_keeps_inflight_memory() {
     hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
     let record = QueuedRecord::new(json!({"type":"notify"}), 17);
     let app = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -430,7 +430,7 @@ async fn register_copy_uses_merged_time() {
     hub.inbox.put("old", vec![QueuedRecord::new(event, 17)]);
     persist(&mut hub).unwrap();
     let app = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -613,7 +613,7 @@ async fn a_failed_close_keeps_its_record_until_a_live_readers_read_writes_it() {
     hub.db.execute_batch("PRAGMA query_only = ON").unwrap();
     let record = QueuedRecord::new(json!({"type":"notify"}), 17);
     let state = App {
-        inner: Arc::new(Mutex::new(hub)),
+        inner: Arc::new(Shared::new(hub)),
         token: None,
         state_path: path.to_path_buf(),
     };

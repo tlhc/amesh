@@ -11,16 +11,16 @@ fn hub() -> Hub {
         asks: Default::default(),
         jobs: Default::default(),
         schedules: Default::default(),
-        sockets: HashMap::new(),
+        sockets: Default::default(),
         recv_live: Default::default(),
         recv_known: Default::default(),
-        builds: HashMap::new(),
+        builds: Default::default(),
         unloaded_threads: Default::default(),
         awaiting_confirmation: Default::default(),
         owed: HashMap::new(),
         inbox: Inbox::default(),
         conn_gen: 0,
-        events: vec![],
+        events: Default::default(),
         event_seq: 0,
         batches: HashMap::new(),
         mcp_servers: HashMap::new(),
@@ -31,7 +31,7 @@ fn hub() -> Hub {
         epoch: String::new(),
         changes: tokio::sync::watch::channel(0).0,
         job_acks: Default::default(),
-        activity: HashMap::new(),
+        activity: Default::default(),
     }
 }
 fn peer(h: &mut Hub, id: &str, name: &str, status: &str, state: &str, since: u64) {

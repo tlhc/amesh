@@ -5,7 +5,7 @@ use std::future::Future;
 fn app() -> (App, tests::TempState) {
     let path = tests::TempState::new("b2");
     let app = App {
-        inner: Arc::new(Mutex::new(Hub::open(&path).unwrap())),
+        inner: Arc::new(Shared::new(Hub::open(&path).unwrap())),
         token: None,
         state_path: path.to_path_buf(),
     };
@@ -35,7 +35,8 @@ async fn snapshot_v2_endpoint() {
     )
     .await
     .unwrap();
-    let value = serde_json::to_value(result.0).unwrap();
+    let body = result.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["schema_version"], 2, "snapshot_v2_endpoint");
     assert!(matches!(
         wire::decode_snapshot(value).unwrap(),
