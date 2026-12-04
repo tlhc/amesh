@@ -22,7 +22,7 @@ use crate::wire::{Delivery, DeliveryCondition};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod drainer;
 pub(crate) mod http;
-pub(crate) use http::request;
+pub(crate) use http::{health_is_amesh_at, request};
 use http::{health_is_amesh_within, HubError};
 mod setup_update;
 

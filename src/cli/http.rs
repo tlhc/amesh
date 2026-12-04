@@ -83,8 +83,11 @@ pub(crate) fn request(method: &str, path: &str, body: Option<Value>) -> Result<V
 }
 
 pub(super) fn health_is_amesh_within(budget: Duration) -> bool {
+    bind_addr().is_ok_and(|bind| health_is_amesh_at(bind, budget))
+}
+
+pub(crate) fn health_is_amesh_at(bind: SocketAddr, budget: Duration) -> bool {
     let timeout = budget.min(Duration::from_millis(300));
-    let Ok(bind) = bind_addr() else { return false };
     !timeout.is_zero()
         && send(
             bind,

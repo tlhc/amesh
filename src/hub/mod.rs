@@ -2142,6 +2142,41 @@ struct RpcReq {
     params: Value,
 }
 
+/* how long a starting hub waits for a port that is taken while no hub answers on it */
+const PORT_WAIT: Duration = Duration::from_secs(2);
+
+/* A hub that restarts on a new executable asks for the port its old self has only just let
+go, and now and then the system still reports it taken; giving up there would leave no hub
+at all. A port another hub answers on is that hub's and is left to it at once. One nobody
+answers on is asked for again until the wait is over. */
+async fn take_port(bind: SocketAddr, wait: Duration) -> Result<tokio::net::TcpListener, String> {
+    let started = Instant::now();
+    let mut refused = false;
+    loop {
+        match tokio::net::TcpListener::bind(bind).await {
+            Ok(listener) => {
+                if refused {
+                    let waited = started.elapsed().as_millis();
+                    eprintln!("amesh: {bind} was still taken, waited {waited} ms for it");
+                }
+                return Ok(listener);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                let left = wait.saturating_sub(started.elapsed());
+                let probe = left.min(Duration::from_millis(100));
+                if left.is_zero() || crate::cli::health_is_amesh_at(bind, probe) {
+                    return Err(format!(
+                        "{bind} already in use. Daemon already running? Try: amesh status"
+                    ));
+                }
+                refused = true;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(format!("bind {bind}: {error}")),
+        }
+    }
+}
+
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     /* taken before any startup work, so a file replaced while the hub starts is noticed */
     own_build();
@@ -2157,16 +2192,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     /* take the port before touching state, so a starter that loses the port exits
     without having opened or migrated the state database, and before any background
     task exists that could persist on its behalf */
-    let listener = match tokio::net::TcpListener::bind(bind).await {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(format!(
-                "{bind} already in use. Daemon already running? Try: amesh status"
-            )
-            .into());
-        }
-        Err(error) => return Err(format!("bind {bind}: {error}").into()),
-    };
+    let listener = take_port(bind, PORT_WAIT).await?;
     if !bind.ip().is_loopback() && token.is_none() {
         eprintln!(
             "amesh: warning: bound {bind} without AMESH_TOKEN; any client that can reach this port can read and write the mesh"

@@ -23,6 +23,7 @@ mod ownership;
 mod persistence_time;
 mod read_model;
 mod snapshot_read;
+mod start_port;
 mod state_file;
 mod sweep;
 mod watch;
