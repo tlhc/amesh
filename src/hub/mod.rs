@@ -83,6 +83,12 @@ struct Hub {
     mcp_servers: HashMap<String, Vec<Value>>,
     /* next cleanup pass; 0 runs one at start, stamping rows from before the upgrade */
     sweep_at: u64,
+    /* a sweep deleted rows: the ticks give the freed pages back a few at a time, then write
+    the log back so the file itself shrinks. Memory only, so a start hands the ticks whatever
+    the last run left: free pages, or a log it did not get to write back */
+    reclaim: bool,
+    /* the last tick could not; said once, until one can */
+    reclaim_failed: bool,
     config: Config,
     /* names this hub process in snapshots, so a reader can tell a restart from a gap */
     epoch: String,
@@ -444,19 +450,29 @@ fn attachments_dir(app: &App) -> PathBuf {
 
 const WAL_LIMIT: i64 = 1 << 20;
 pub(super) const BUSY_MS: u64 = 5000;
+/* auto_vacuum=INCREMENTAL: the file keeps a map of which page refers to which, so free
+pages can go back to the system a few at a time */
+const PAGE_MAP: i64 = 2;
+/* what one tick spends giving pages back; the page in hand and the commit still finish */
+const RECLAIM_BUDGET: Duration = Duration::from_millis(2);
 
 fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let db = Connection::open(path).map_err(|e| e.to_string())?;
+    /* A new file takes the page map here, before its first page is written; an existing
+    one keeps its layout until the rebuild below. Asked without waiting, so a file another
+    connection is writing does not hold the start up here. */
+    let _ = db.busy_timeout(Duration::ZERO);
+    if auto_vacuum(&db) != Some(PAGE_MAP) {
+        let _ = db.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+    }
     db.busy_timeout(Duration::from_millis(BUSY_MS))
         .map_err(|e| e.to_string())?;
-    /* VACUUM reclaims space at startup and after a sweep deletes rows.
-    The log is cut back to WAL_LIMIT whenever it resets. */
-    let mode = auto_vacuum(&db);
     db.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
+    /* the log is cut back to WAL_LIMIT whenever it resets */
     db.pragma_update(None, "journal_size_limit", WAL_LIMIT)
         .map_err(|e| e.to_string())?;
     db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
@@ -512,13 +528,10 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
         let _ = db.execute(column, []);
     }
     migrate_inbox_queued_at(&db, now)?;
-    /* a file with free pages, or left in auto_vacuum by an earlier amesh, is rebuilt; nothing
-    is written otherwise, so another writer never stops a start. Best effort: a file busy
-    with another connection stays as it is, still usable, and is tried again next start */
-    if mode.is_some_and(|mode| mode != 0) || free_pages(&db) > 0 {
-        if mode != Some(0) {
-            let _ = db.pragma_update(None, "auto_vacuum", "NONE");
-        }
+    /* a file without the page map is rebuilt once to get it; nothing is written otherwise,
+    so another writer never stops a start. Best effort: a file busy with another connection
+    stays as it is, still usable, and is tried again next start */
+    if auto_vacuum(&db) != Some(PAGE_MAP) {
         if let Err(error) = compact(&db).and_then(|()| cut_back_log(&db)) {
             eprintln!("amesh: {}: {error}", path.display());
         }
@@ -531,9 +544,8 @@ fn auto_vacuum(db: &Connection) -> Option<i64> {
         .ok()
 }
 
-fn free_pages(db: &Connection) -> i64 {
+fn free_pages(db: &Connection) -> rusqlite::Result<i64> {
     db.pragma_query_value(None, "freelist_count", |row| row.get(0))
-        .unwrap_or(0)
 }
 
 /* the rebuilt file lands in the log first; a passive checkpoint moves it back without
@@ -551,6 +563,56 @@ fn cut_back_log(db: &Connection) -> Result<(), String> {
         Ok(0) => Ok(()),
         Ok(_) => Err("the log is in use; it is cut back at its next reset".into()),
         Err(error) => Err(format!("could not cut back the log: {error}")),
+    }
+}
+
+/* One tick's share of giving back what a sweep freed: a few free pages, or, once none are
+left, the log written back, which is when the file itself shrinks. Every row the pragma
+returns is one page. The pages go in a transaction of their own so that a commit that fails
+is seen, and the statement has to end before that commit. Returns whether the next tick has
+more to do. */
+fn reclaim(db: &mut Connection, budget: Duration) -> rusqlite::Result<bool> {
+    let free = free_pages(db)?;
+    if free == 0 {
+        return written_back(db).map(|all| !all);
+    }
+    let started = Instant::now();
+    let tx = db.transaction()?;
+    {
+        let mut pages = tx.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = pages.query([])?;
+        while rows.next()?.is_some() && started.elapsed() < budget {}
+    }
+    tx.commit()?;
+    /* a file without the page map gives nothing back this way */
+    Ok(free_pages(db)? < free)
+}
+
+/* whether the whole log is back in the file; a reader on an older snapshot holds part of it */
+fn written_back(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok(row.get::<_, i64>(0)? == 0 && row.get::<_, i64>(1)? == row.get::<_, i64>(2)?)
+    })
+}
+
+fn reclaim_step(hub: &mut Hub) {
+    if !hub.reclaim {
+        return;
+    }
+    /* this can wait for the next tick, so it never waits for another writer */
+    let _ = hub.db.busy_timeout(Duration::ZERO);
+    let outcome = reclaim(&mut hub.db, RECLAIM_BUDGET);
+    let _ = hub.db.busy_timeout(Duration::from_millis(BUSY_MS));
+    match outcome {
+        Ok(more) => {
+            hub.reclaim = more;
+            hub.reclaim_failed = false;
+        }
+        Err(error) => {
+            if !std::mem::replace(&mut hub.reclaim_failed, true) {
+                eprintln!("amesh: could not give free pages back: {error}");
+            }
+        }
     }
 }
 
@@ -1340,6 +1402,8 @@ impl Hub {
             event_seq: now_micros(),
             batches: HashMap::new(),
             sweep_at: 0,
+            reclaim: true,
+            reclaim_failed: false,
             config: load_config(path),
             epoch: Uuid::new_v4().simple().to_string(),
             changes: watch::channel(0).0,
@@ -5621,7 +5685,13 @@ async fn gc_state(
     }
     prune_batches(&mut hub);
     prune_events(&mut hub);
-    compact_after_sweep(&hub.db, now_unix(), swept.deleted());
+    /* asked for by hand, so the file is rebuilt at once instead of over the next ticks */
+    let purged = purge_history(&hub.db, now_unix());
+    if swept.deleted() || purged {
+        if let Err(error) = compact(&hub.db) {
+            eprintln!("amesh: {error}");
+        }
+    }
     Ok(Json(json!(swept)))
 }
 
@@ -5735,6 +5805,7 @@ async fn run_scheduler(app: App, period: Duration, mut after_tick: impl FnMut())
         let mut hub = app.inner.lock().await;
         advance_jobs(&mut hub);
         advance_asks(&mut hub, now_unix());
+        reclaim_step(&mut hub);
         after_tick();
     }
 }
@@ -5850,7 +5921,7 @@ fn advance_jobs(hub: &mut Hub) {
         if swept {
             prune_batches(hub);
             prune_events(hub);
-            compact_after_sweep(&hub.db, now, false);
+            hub.reclaim |= purge_history(&hub.db, now);
         }
         return;
     }
@@ -5865,20 +5936,17 @@ fn advance_jobs(hub: &mut Hub) {
     }
     deliver_queued(hub, queued);
     if swept {
-        compact_after_sweep(&hub.db, now, deleted);
+        let purged = purge_history(&hub.db, now);
+        hub.reclaim |= deleted || purged;
     }
 }
 
-fn compact_after_sweep(db: &Connection, now: u64, deleted: bool) {
-    let purged = job_history::purge(db, now).unwrap_or_else(|error| {
+/* job history that outlived its jobs goes with the sweep; returns whether any did */
+fn purge_history(db: &Connection, now: u64) -> bool {
+    job_history::purge(db, now).unwrap_or_else(|error| {
         eprintln!("amesh: could not purge job history: {error}");
         false
-    });
-    if deleted || purged {
-        if let Err(error) = compact(db) {
-            eprintln!("amesh: {error}");
-        }
-    }
+    })
 }
 
 /* characters a reader may take as a line break, besides the \n and \r\n that str::lines

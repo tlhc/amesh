@@ -25,6 +25,8 @@ fn hub() -> Hub {
         batches: HashMap::new(),
         mcp_servers: HashMap::new(),
         sweep_at: 0,
+        reclaim: false,
+        reclaim_failed: false,
         config: Config::default(),
         epoch: String::new(),
         changes: tokio::sync::watch::channel(0).0,
