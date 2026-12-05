@@ -185,9 +185,11 @@ def naming(program):
     return counts
 
 
+# the matcher on the group that holds a Codex SessionStart handler: amesh writes the compact
+# source too, so a compaction makes the hook restore what the summary dropped
 MATCHERS = {("claude", "Notification"): "permission_prompt|idle_prompt",
             ("claude", "PostToolUse"): "*",
-            ("codex", "SessionStart"): "startup|resume|clear"}
+            ("codex", "SessionStart"): "startup|resume|clear|compact"}
 
 
 def matcher_mismatch(settings, event, handler, expected):

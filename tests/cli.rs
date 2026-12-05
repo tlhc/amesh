@@ -243,7 +243,7 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let key = format!("{}:session_start:0:0", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        format!("[hooks.state.\"{key}\"]\ntrusted_hash = \"{}\"\n", trust("/old dir/amesh", old)),
+        trust_records(&[(key.as_str(), trust("/old dir/amesh", old).as_str(), None)]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -314,12 +314,10 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let key = |index: usize| format!("{}:session_start:0:{index}", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n",
-            key(0),
-            trust(&amesh("/old dir/amesh"), old),
-            key(1)
-        ),
+        trust_records(&[
+            (key(0).as_str(), trust(&amesh("/old dir/amesh"), old).as_str(), None),
+            (key(1).as_str(), "sha256:other", None),
+        ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -434,12 +432,10 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
     let key = |index: usize| format!("{}:user_prompt_submit:0:{index}", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            key(1),
-            trust(&amesh("/old dir/amesh"))
-        ),
+        trust_records(&[
+            (key(0).as_str(), "sha256:other", None),
+            (key(1).as_str(), trust(&amesh("/old dir/amesh")).as_str(), None),
+        ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -501,10 +497,7 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     fs::create_dir_all(&codex).unwrap();
     fs::write(
         &config_path,
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:stale\"\nenabled = false\n",
-            key("user_prompt_submit", 0)
-        ),
+        trust_records(&[(key("user_prompt_submit", 0).as_str(), "sha256:stale", Some(false))]),
     )
     .unwrap();
     run(&["setup", "codex", "--home", root]);
@@ -538,8 +531,8 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     fs::write(
         &config_path,
         format!(
-            "{amesh_record}\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\nenabled = false\n",
-            key("user_prompt_submit", 2)
+            "{amesh_record}\n{}",
+            trust_records(&[(key("user_prompt_submit", 2).as_str(), "sha256:theirs", Some(false))])
         ),
     )
     .unwrap();
@@ -578,6 +571,28 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
         json!({"matcher": "user-placeholder", "hooks": []}),
         "an empty group of the user's keeps its place"
     );
+}
+
+/* The trust records of a config.toml, built through toml_edit: Codex keys a record by a path,
+and a Windows run spells that path with backslashes a hand-built basic string would read as
+escapes. A `None` leaves the record's enabled flag out, as a fresh setup writes it */
+fn trust_records(records: &[(&str, &str, Option<bool>)]) -> String {
+    let mut state = toml_edit::Table::new();
+    state.set_implicit(true);
+    for (key, hash, enabled) in records {
+        let mut record = toml_edit::Table::new();
+        record.insert("trusted_hash", toml_edit::value(*hash));
+        if let Some(enabled) = enabled {
+            record.insert("enabled", toml_edit::value(*enabled));
+        }
+        state.insert(key, toml_edit::Item::Table(record));
+    }
+    let mut hooks = toml_edit::Table::new();
+    hooks.set_implicit(true);
+    hooks.insert("state", toml_edit::Item::Table(state));
+    let mut config = toml_edit::DocumentMut::new();
+    config.insert("hooks", toml_edit::Item::Table(hooks));
+    config.to_string()
 }
 
 /* the trust records of a Codex hooks file, by key: the record's text, or Null */
@@ -632,10 +647,12 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
     fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
     let config = real.join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str(&format!(
-        "\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\n",
-        key("user_prompt_submit", 1)
-    ));
+    text.push('\n');
+    text.push_str(&trust_records(&[(
+        key("user_prompt_submit", 1).as_str(),
+        "sha256:theirs",
+        None,
+    )]));
     fs::write(&config, text).unwrap();
     assert!(
         codex_state(&config)
@@ -4586,13 +4603,10 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     let elsewhere_hash = trust(&elsewhere["hooks"][0], old);
     fs::write(
         codex.join("config.toml"),
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            trust(&amesh("/old dir/amesh"), old),
-            key(1),
-            elsewhere_hash
-        ),
+        trust_records(&[
+            (key(0).as_str(), trust(&amesh("/old dir/amesh"), old).as_str(), None),
+            (key(1).as_str(), elsewhere_hash.as_str(), None),
+        ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -4671,13 +4685,10 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     let theirs_hash = trust(&theirs, old);
     fs::write(
         codex.join("config.toml"),
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            trust(&group["hooks"][0], old),
-            key(1),
-            theirs_hash
-        ),
+        trust_records(&[
+            (key(0).as_str(), trust(&group["hooks"][0], old).as_str(), None),
+            (key(1).as_str(), theirs_hash.as_str(), None),
+        ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -5211,11 +5222,17 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     )
     .unwrap();
     /* only the other installation's record exists, and it carries the quoting and the comment a
-    person wrote; the moved handler has none */
+    person wrote; the moved handler has none. The key goes in through toml_edit, and the quoting
+    and the comment are put back over its rendering, so a Windows path cannot break the file */
     let key = format!("{}:session_start:0:1", hooks_path.display());
+    let hash = trust(&group["hooks"][1], old);
     let written = format!(
-        "# edited by hand\n\n[hooks.state.\"{key}\"]\ntrusted_hash = '{}'  # approved\n",
-        trust(&group["hooks"][1], old)
+        "# edited by hand\n\n{}",
+        trust_records(&[(key.as_str(), hash.as_str(), None)])
+    )
+    .replace(
+        &format!("trusted_hash = \"{hash}\""),
+        &format!("trusted_hash = '{hash}'  # approved"),
     );
     fs::write(&config_path, &written).unwrap();
     let before = fs::metadata(&config_path).unwrap();
