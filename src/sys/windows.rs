@@ -270,8 +270,12 @@ fn parent_of(pid: u32) -> Option<u32> {
 }
 
 /* A process with no such pid is dead. One that is there may still have ended: its record
-stays while a handle is open, and waiting on it tells */
+stays while a handle is open, and waiting on it tells. Pid 0 is the idle process, which
+Windows refuses to open with the same error as a missing pid */
 pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     match open_process(pid) {
         Ok(process) => has_ended(&process),
         Err(code) => code == Some(ERROR_INVALID_PARAMETER as i32),

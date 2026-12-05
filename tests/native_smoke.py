@@ -61,7 +61,7 @@ def health():
         return None
 
 
-def hub_pid():
+def listening_pid():
     if windows:
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
         for line in out.splitlines():
@@ -73,6 +73,29 @@ def hub_pid():
     return out.split()[0] if out.split() else None
 
 
+def program_of(pid):
+    """the program file of a process, to tell this run's hub from whatever else took the port"""
+    if windows:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
+                             capture_output=True, text=True).stdout.strip()
+        return os.path.normcase(os.path.abspath(out)) if out else None
+    out = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout.split()
+    return os.path.abspath(out[0]) if out else None
+
+
+def file_system(path):
+    """the file system a path lives on, as Windows names it; the runners' drives are not all NTFS"""
+    if not windows:
+        return None
+    import ctypes
+    name = ctypes.create_unicode_buffer(64)
+    drive = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(drive, None, 0, None, None, None, name, 64)
+    return name.value if ok else None
+
+
+if windows:
+    print(f"     the run's files are on {file_system(root)}")
 state_dir = os.path.join(home, ".amesh")
 os.makedirs(state_dir)
 log = os.path.join(state_dir, "serve.log")
@@ -136,12 +159,16 @@ try:
         same, stored = False, str(error)
     check("an attachment arrives byte for byte", attach.returncode == 0 and same, f"{stored} {attach.stderr.decode(errors='replace')[-300:]}")
 finally:
-    pid = hub_pid()
-    if pid:
+    pid = listening_pid()
+    program = program_of(pid) if pid else None
+    mine = os.path.normcase(exe) if windows else exe
+    if pid and program == mine:
         if windows:
             subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
         else:
             subprocess.run(["kill", pid], capture_output=True)
+    elif pid:
+        check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
     for _ in range(50):
         if health() is None:
             break
