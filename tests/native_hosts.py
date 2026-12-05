@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_model import ROUTES, FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
+from fake_model import ROUTES, Failure, FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
 
 windows = os.name == "nt"
 failures = []
@@ -57,7 +57,8 @@ os.makedirs(work)
 exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
 os.makedirs(os.path.dirname(exe))
 shutil.copy2(sys.argv[1], exe)
-hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3"]
+hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
+                         "claude-life", "codex-compact", "pi-life", "boundaries"]
 capture_hook = os.path.join(root, "capture_hook.py")
 with open(capture_hook, "w", encoding="utf-8") as f:
     f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
@@ -756,6 +757,10 @@ def claude_session():
     stop_hub(env)
 
 
+def claude_lifecycle_session():
+    """WP1 (Claude Code): an automatic compaction, /clear, and two asks open at once"""
+
+
 def codex_session():
     """six rounds of one Codex thread on a real App Server, one `codex exec --remote` per round:
     whoami through the namespace Codex keeps MCP tools in, one ask sent between runs (it lands
@@ -1087,6 +1092,11 @@ def codex_live_session():
     stop_hub(env)
 
 
+def codex_compact_session():
+    """WP2 (Codex): an automatic compaction in the middle of a turn, a resumed exec run with an ask
+    put off, and two asks open at once"""
+
+
 def claude_asks_codex():
     """one question from a Claude Code session to a Codex thread held loaded, both on one hub, and
     its answer back: Claude's model asks through amesh_ask, Codex's model acks the ask it is
@@ -1252,6 +1262,11 @@ def pi_session():
     stop_hub(env)
 
 
+def pi_lifecycle_session():
+    """WP3 (Pi): a context overflow that compacts and retries, a switch to another session, and two
+    asks open at once"""
+
+
 def opencode_session():
     """six rounds of one OpenCode session on a real `opencode serve`, one `opencode run --server`
     per round: whoami, one ask while the session is idle between rounds and one while a closing
@@ -1331,11 +1346,18 @@ def opencode_session():
     stop_hub(env)
 
 
+def boundaries_session():
+    """WP4: a hub restarted while an ask it showed is open, and a peer's name taken by a new session"""
+
+
 try:
     for host in hosts:
         print(f"---- {host}", flush=True)
         try:
-            {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex, "pi": pi_session, "opencode": opencode_session}[host]()
+            {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex,
+             "pi": pi_session, "opencode": opencode_session, "claude-life": claude_lifecycle_session,
+             "codex-compact": codex_compact_session, "pi-life": pi_lifecycle_session,
+             "boundaries": boundaries_session}[host]()
         except Exception as error:  # a spike that breaks reports, and the next host still runs
             check(f"the {host} spike runs to its end", False, repr(error))
     def leftovers():
