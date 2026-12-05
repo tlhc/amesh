@@ -186,29 +186,11 @@ fn update_hooks(
                     continue;
                 };
                 for (handler_index, handler) in handlers.iter_mut().enumerate() {
-                    let Some(command) = handler["command"].as_str() else {
+                    let Some(replacement) =
+                        hook_line::moved(handler, subcommand, backend, from, owned, executable)
+                    else {
                         continue;
                     };
-                    let Some((binary, tail)) = command.split_once(" hook ") else {
-                        continue;
-                    };
-                    let matches_binary = binary == crate::sys::shell_quote(from)
-                        || owned(binary.trim_matches(|c| c == '\'' || c == '"'));
-                    let prefix = format!("{subcommand} --backend={backend}");
-                    if handler["type"] != "command"
-                        || !matches_binary
-                        || !(tail == prefix
-                            || tail
-                                .strip_prefix(&prefix)
-                                .is_some_and(|rest| rest.starts_with(" --peer-id=")))
-                    {
-                        continue;
-                    }
-                    let replacement =
-                        format!("{} hook {tail}", crate::sys::shell_quote(executable));
-                    if replacement == command {
-                        continue;
-                    }
                     if backend == Backend::Codex {
                         let key =
                             format!("{}:{label}:{group_index}:{handler_index}", path.display());

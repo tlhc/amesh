@@ -24,6 +24,7 @@ mod drainer;
 pub(crate) mod http;
 pub(crate) use http::{health_is_amesh_at, request};
 use http::{health_is_amesh_within, HubError};
+mod hook_line;
 mod setup_update;
 
 pub(crate) const HUB_CONNECT_FAILED: &str = "amesh daemon unreachable";
@@ -1807,9 +1808,9 @@ fn doctor(args: &Args) -> Result<Value> {
                     .all(|event| {
                         config["hooks"][event].as_array().is_some_and(|groups| {
                             groups.iter().any(|group| {
-                                group["hooks"]
-                                    .as_array()
-                                    .is_some_and(|handlers| handlers.iter().any(is_amesh_hook))
+                                group["hooks"].as_array().is_some_and(|handlers| {
+                                    handlers.iter().any(hook_line::is_amesh)
+                                })
                             })
                         })
                     })
@@ -2663,13 +2664,6 @@ fn install_hooks(
         if matches!(event, "Notification" | "PostToolUse") && backend != Backend::ClaudeCode {
             continue;
         }
-        let mut command = format!(
-            "{} hook {subcommand} --backend={backend}",
-            crate::sys::shell_quote(executable)
-        );
-        if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
-            command.push_str(&format!(" --peer-id={}", crate::sys::shell_quote(id)));
-        }
         let groups = hooks
             .entry(event)
             .or_insert_with(|| json!([]))
@@ -2680,7 +2674,7 @@ fn install_hooks(
                 .get_mut("hooks")
                 .and_then(Value::as_array_mut)
                 .ok_or("hook group must contain a hooks array")?;
-            handlers.retain(|handler| !is_amesh_hook(handler));
+            handlers.retain(|handler| !hook_line::is_amesh(handler));
         }
         groups.retain(|group| {
             group["hooks"]
@@ -2696,7 +2690,9 @@ fn install_hooks(
         } else {
             None
         };
-        let mut group = json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]});
+        let mut handler = hook_line::handler(executable, subcommand, backend, peer_id);
+        handler["timeout"] = json!(10);
+        let mut group = json!({"hooks": [handler]});
         if let Some(matcher) = matcher {
             group["matcher"] = json!(matcher);
         }
@@ -2764,31 +2760,6 @@ fn install_hooks(
     write_atomic(path, &serde_json::to_vec_pretty(&settings)?)
 }
 
-fn is_amesh_hook(handler: &Value) -> bool {
-    let command = handler["command"].as_str().unwrap_or("");
-    let Some((binary, _)) = command.rsplit_once(" hook ") else {
-        return false;
-    };
-    let path = if let Some(quoted) = binary
-        .strip_prefix('\'')
-        .and_then(|text| text.strip_suffix('\''))
-    {
-        quoted
-    } else if let Some(quoted) = binary
-        .strip_prefix('"')
-        .and_then(|text| text.strip_suffix('"'))
-    {
-        quoted
-    } else if !binary.chars().any(char::is_whitespace) {
-        binary
-    } else {
-        return false;
-    };
-    Path::new(path)
-        .file_name()
-        .is_some_and(|name| name == "amesh")
-}
-
 fn command_basename_amesh(command: &str) -> bool {
     Path::new(command.trim_matches(|c| c == '\'' || c == '"'))
         .file_name()
@@ -2835,7 +2806,7 @@ fn strip_amesh_hooks(settings: &mut Value) -> Result<bool> {
                 continue;
             };
             let before = handlers.len();
-            handlers.retain(|handler| !is_amesh_hook(handler));
+            handlers.retain(|handler| !hook_line::is_amesh(handler));
             if handlers.len() != before {
                 changed = true;
                 drop[index] = handlers.is_empty();

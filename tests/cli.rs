@@ -116,6 +116,63 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     }
 }
 
+/* setup --from takes over only the lines the earlier amesh wrote for this backend, and writes
+them back in the same form, word for word */
+#[test]
+fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let settings_path = root.join(".claude/settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let handler = |command: &str| json!({"type": "command", "command": command, "timeout": 10});
+    let settings = json!({"hooks": {
+        "UserPromptSubmit": [{"hooks": [
+            handler("'/old dir/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            handler("'/other/amesh' hook prompt --backend=claude-code"),
+            handler("'/old dir/amesh' hook prompt --backend=codex"),
+        ]}],
+        "Stop": [{"hooks": [handler("'/old dir/amesh' hook stop --backend=claude-code")]}],
+    }});
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    let commands = |event: &str| -> Vec<String> {
+        settings["hooks"][event][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|handler| handler["command"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let new = new.display();
+    assert_eq!(
+        commands("UserPromptSubmit"),
+        [
+            format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            "'/other/amesh' hook prompt --backend=claude-code".to_owned(),
+            "'/old dir/amesh' hook prompt --backend=codex".to_owned(),
+        ]
+    );
+    assert_eq!(
+        commands("Stop"),
+        [format!("'{new}' hook stop --backend=claude-code")]
+    );
+}
+
 #[path = "cli/mcp_identity.rs"]
 mod mcp_identity_tests;
 

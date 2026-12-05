@@ -25,11 +25,6 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/* one word of a command line, for the shell that runs an installed hook */
-pub(crate) fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
-}
-
 /* whether one of the PATH directories holds a program of this name */
 pub(crate) fn on_path(binary: &str) -> bool {
     std::env::var_os("PATH")

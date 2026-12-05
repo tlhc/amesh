@@ -1457,3 +1457,75 @@ fn pi_inbox_sweep_removes_expired_rows_and_orphans_but_keeps_unknown_files() {
     );
     let _ = fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/* the form a host runs today, pinned word for word: the program quoted for a POSIX shell with
+a quote inside it escaped, and the peer id quoted too */
+#[test]
+fn an_installed_hook_line_quotes_its_program_for_a_posix_shell() {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-line-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let program = "/opt/my tools/it's/amesh";
+    let first = |path: &Path| -> Value {
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            settings["hooks"]["UserPromptSubmit"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "one group, the earlier amesh line taken out: {settings}"
+        );
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone()
+    };
+    install_hooks(&path, Backend::ClaudeCode, program, Some("pinned-id")).unwrap();
+    assert_eq!(
+        first(&path),
+        json!({
+            "type": "command",
+            "command": "'/opt/my tools/it'\"'\"'s/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'",
+            "timeout": 10,
+        })
+    );
+    install_hooks(&path, Backend::ClaudeCode, program, None).unwrap();
+    assert_eq!(
+        first(&path)["command"],
+        "'/opt/my tools/it'\"'\"'s/amesh' hook prompt --backend=claude-code"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* which handlers count as amesh's: a program named amesh, quoted either way or bare, before
+the last " hook " */
+#[test]
+fn amesh_hook_lines_are_told_from_others_quoted_or_bare() {
+    let commands = [
+        "'/opt/my tools/amesh' hook prompt --backend=claude-code",
+        "\"/opt/x/amesh\" hook stop --backend=claude-code",
+        "/usr/local/bin/amesh hook prompt --backend=claude-code",
+        "amesh hook prompt",
+        "'/tmp/project hook spaced/amesh' hook prompt --backend=claude-code",
+        "/opt/my tools/amesh hook prompt",
+        "'/opt/other' hook prompt",
+        "echo hook done",
+    ];
+    let handlers: Vec<Value> = commands
+        .iter()
+        .map(|command| json!({"type": "command", "command": command}))
+        .collect();
+    let mut settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": handlers}]}});
+    assert!(strip_amesh_hooks(&mut settings).unwrap());
+    let kept: Vec<&str> = settings["hooks"]["UserPromptSubmit"][0]["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|handler| handler["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "/opt/my tools/amesh hook prompt",
+            "'/opt/other' hook prompt",
+            "echo hook done"
+        ]
+    );
+}
