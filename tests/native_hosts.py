@@ -891,8 +891,8 @@ def claude_lifecycle_session():
               and round2_session == sessions["before"],
               f"hub {sessions['before']}; stream {sessions['stream']}; boundary {boundary_session}; "
               f"round 2 {round2_session}; starts {[(g.get('source'), str(g.get('session_id'))[:16]) for g in starts]}")
-        check("claude-life: the hub still holds a session after the compaction",
-              bool(session_of(env, "l2-life")), str(session_of(env, "l2-life")))
+        check("claude-life: the hub still holds the same session after the compaction",
+              session_of(env, "l2-life") == sessions["before"], str(session_of(env, "l2-life")))
         turn("round 3", 3)
         turn("round 4", 4)
         asks.append(inject("put off before the clear", "defer C"))
@@ -907,7 +907,8 @@ def claude_lifecycle_session():
         send_user(process, "/clear")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            if [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]:
+            clears = [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]
+            if clears and session_of(env, "l2-life") == clears[0].get("session_id"):
                 break
             time.sleep(0.5)
         clears = [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]
@@ -931,8 +932,11 @@ def claude_lifecycle_session():
         look = amesh_json(env, "peer", "wait", fresh["cid"], "--timeout-seconds", "0") if acked is not None else {}
         carried = any(fresh["nonce"] in "\n".join(strings(entry["body"]))
                       for entry in model.requests() if isinstance(entry["body"], dict))
+        idle_ok = (acked is not None and fresh_end is not None and look.get("open") is False
+                   and look.get("closed_by") == "recipient" and look.get("reply") == f"got {fresh['nonce']}"
+                   and carried)
         detail = ""
-        if acked is None or fresh_end is None or look.get("open") is not False:
+        if not idle_ok:
             drainers = os.path.join(home, ".amesh", "drainers")
             locks = sorted(os.listdir(drainers)) if os.path.isdir(drainers) else []
             log = ""
@@ -944,10 +948,8 @@ def claude_lifecycle_session():
             row = next((row for row in (snapshot(env).get("peers") or []) if row.get("peer_id") == "l2-life"), {})
             detail = f"drainer files {locks}; ws log {log!r}; hub queued {row.get('queued')}; {json.dumps(look)[:200]}"
         check("claude-life: an ask after the clear is taken, acked and closed while the session stays idle",
-              acked is not None and fresh_end is not None and look.get("open") is False
-              and look.get("closed_by") == "recipient" and look.get("reply") == f"got {fresh['nonce']}" and carried,
-              detail)
-        if acked is not None and fresh_end is not None:
+              idle_ok, detail)
+        if idle_ok:
             turn("round 5", 5)
             turn("round 6", 6)
         for ask in asks:
@@ -1028,8 +1030,9 @@ def claude_lifecycle_session():
         if not (all(row == exact[row.get("correlation_id")] for row in rows)
                 and not named_whole and text.count(READ_BACK) == naming):
             wrong.append((req["seq"], rows[:2], named_whole, text.count(READ_BACK), naming))
-        if {deferred_a["cid"], deferred_b["cid"]} <= {row.get("correlation_id") for row in rows}:
-            together += 1
+        together += sum(1 for match in PENDING.finditer(text)
+                        if {deferred_a["cid"], deferred_b["cid"]}
+                        <= {row.get("correlation_id") for row in pending_rows(match.group(0))})
     check("claude-life: every reminder while both asks are open names both by id and sender alone, with one reading instruction a list",
           bool(reminders) and not wrong and all(count >= 1 for count in named.values()) and together >= 1,
           f"reminders {reminders}; named {named}; together {together}; wrong {json.dumps(wrong)[:400]}")
