@@ -1504,6 +1504,42 @@ async fn a_socket_file_nobody_listens_behind_is_not_alive() {
     assert!(!crate::sys::local_endpoint_alive(&path).await, "no file, no listener");
 }
 
+/* the drainer leaves an inbox only once nobody has answered there for the whole span: a write
+that lands starts the span again, in the write's own step, so a later failure in the same flush
+cannot carry an older span on; only the drainer's probe starts one */
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_that_lands_restarts_the_unanswered_span() {
+    use std::os::unix::net::UnixListener;
+    let path = PathBuf::from(format!("/tmp/amesh-span-{}.sock", uuid::Uuid::new_v4().simple()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let reader = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream).read_line(&mut line).unwrap();
+    });
+    let record = |text: &str| Queued {
+        owner: None,
+        text: text.into(),
+        id: None,
+        replay: false,
+        ask_id: None,
+    };
+    let socket = path.to_string_lossy().into_owned();
+    let mut inbox_fail = 3u8;
+    let mut unanswered = Some(Instant::now() - Duration::from_secs(600));
+    let mut queued = VecDeque::from([record("lands")]);
+    flush_claude_inbox(&socket, None, &mut queued, None, (&mut inbox_fail, &mut unanswered)).await;
+    reader.join().unwrap();
+    assert_eq!(inbox_fail, 0, "the write landed");
+    assert!(unanswered.is_none(), "the write that landed started the span again");
+    let _ = fs::remove_file(&path);
+    let mut queued = VecDeque::from([record("refused")]);
+    flush_claude_inbox(&socket, None, &mut queued, None, (&mut inbox_fail, &mut unanswered)).await;
+    assert!(inbox_fail > 0, "with nobody there the write fails");
+    assert!(unanswered.is_none(), "a failed write alone starts no span; the probe does");
+}
+
 #[test]
 fn a_claude_code_hook_is_the_program_and_its_words() {
     let dir = std::env::temp_dir().join(format!("amesh-hook-exec-{}", uuid::Uuid::new_v4()));

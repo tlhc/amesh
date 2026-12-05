@@ -3679,7 +3679,7 @@ async fn flush_claude_inbox(
     token: Option<&str>,
     queued: &mut VecDeque<Queued>,
     owner: Option<&str>,
-    inbox_fail: &mut u8,
+    (inbox_fail, unanswered): (&mut u8, &mut Option<Instant>),
 ) -> Vec<String> {
     let mut acked = Vec::new();
     if owner == Some("") {
@@ -3704,6 +3704,7 @@ async fn flush_claude_inbox(
         match inject_claude_inbox(socket, token, &record.text).await {
             Ok(()) => {
                 *inbox_fail = 0;
+                *unanswered = None;
                 if let Some(id) = record.id {
                     acked.push(id);
                 }
@@ -3925,9 +3926,11 @@ starting or restarting its listener comes back well within it, one killed outrig
 socket file behind for good */
 const UNANSWERED_INBOX_SECS: u64 = 120;
 
-/* whether the host behind an inbox is gone, asked only when a write did not land or the hub
-cannot be reached, so a healthy host never sees an empty connection. What stays queued meanwhile
-stays owed: the drainer leaves only once nobody has answered for the whole span */
+/* whether the host behind an inbox is gone, asked only with cause: after a write that did
+not land, or while the hub has been out of reach for a while. A delivery that lands, or a hub
+out for a moment, never asks, so a healthy host sees an empty connection only during a long hub
+outage, once a reconnect at most. What stays queued meanwhile stays owed: the drainer leaves
+only once nobody has answered for the whole span, which a write that lands starts again */
 async fn claude_host_gone(socket: &str, unanswered: &mut Option<Instant>) -> bool {
     if crate::sys::local_endpoint_alive(claude_inbox_path(socket)).await {
         *unanswered = None;
@@ -4198,13 +4201,11 @@ async fn hook_ws_once(
                     let token = claude_inbox_token();
                     enqueue_hook_inbound(queued, record, depth_warned);
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), (&mut inbox_fail, unanswered)).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
-                    if inbox_fail == 0 {
-                        *unanswered = None;
-                    } else if claude_host_gone(socket, unanswered).await {
+                    if inbox_fail > 0 && claude_host_gone(socket, unanswered).await {
                         return Ok((true, greeted));
                     }
                     continue;
@@ -4246,13 +4247,11 @@ async fn hook_ws_once(
                     }
                     let token = claude_inbox_token();
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), (&mut inbox_fail, unanswered)).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
-                    if inbox_fail == 0 {
-                        *unanswered = None;
-                    } else if claude_host_gone(socket, unanswered).await {
+                    if inbox_fail > 0 && claude_host_gone(socket, unanswered).await {
                         return Ok((true, greeted));
                     }
                 }
