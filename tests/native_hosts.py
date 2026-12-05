@@ -1519,8 +1519,9 @@ def boundaries_session():
     by_cid = {ask["cid"]: [record for record in acks if record.get("correlation_id") == ask["cid"]] for ask in (kept, moved, fresh)}
     check("boundaries: the asker is told once of each ask: two answers and one failure for the session that went",
           all(len(records) == 1 for records in by_cid.values())
-          and "session was replaced" in json.dumps(by_cid[moved["cid"]])
-          and f"got {kept['nonce']}" in json.dumps(by_cid[kept["cid"]]) and f"got {fresh['nonce']}" in json.dumps(by_cid[fresh["cid"]]),
+          and by_cid[moved["cid"]][0].get("failed") is True and "session was replaced" in str(by_cid[moved["cid"]][0].get("message"))
+          and all(by_cid[ask["cid"]][0].get("failed") is False and by_cid[ask["cid"]][0].get("message") == f"got {ask['nonce']}"
+                  for ask in (kept, fresh)),
           json.dumps({cid: [record.get("message") or record.get("text") for record in records] for cid, records in by_cid.items()})[:500])
     check_asks("boundaries (first session)", model, script, [kept], "l2-bound", env, 5)
     check_asks("boundaries (new session)", model2, second, [fresh], "l2-bound", env, 2)
