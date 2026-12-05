@@ -2339,11 +2339,13 @@ def restart_hub(env):
     before = set(listing for listing in listening_pids(env["AMESH_BIND"]) if same_file(program_of(listing), exe))
     stop_hub(env)
     start([exe, "serve"], env)
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and not snapshot(env).get("peers"):
-        time.sleep(0.2)
+    deadline, answered = time.monotonic() + 15, False
+    while time.monotonic() < deadline and not answered:
+        answered = bool(snapshot(env).get("peers"))
+        if not answered:
+            time.sleep(0.2)
     after = set(listing for listing in listening_pids(env["AMESH_BIND"]) if same_file(program_of(listing), exe))
-    return before, after
+    return before, after, answered
 
 
 def claude_round(process, events, number, seconds=90):
@@ -2389,9 +2391,9 @@ def boundaries_session():
         unfinished.append(2)
     before_restart = last_seq(model)
     check_named("boundaries: before the restart,", model, kept, after, before_restart)
-    old, new = restart_hub(env)
-    check("boundaries: the hub restarts as another process", bool(old) and bool(new) and not (old & new),
-          f"before {old}, after {new}")
+    old, new, answered = restart_hub(env)
+    check("boundaries: the hub restarts as another process and answers", bool(old) and bool(new) and not (old & new)
+          and answered, f"before {old}, after {new}, answered its snapshot within 15 s: {answered}")
     script.allow_once_more([kept["cid"]])
     if not claude_round(process, events, 3)[2]:
         unfinished.append(3)
@@ -2434,7 +2436,7 @@ def boundaries_session():
     model2, process2, events2, errors2 = host
     _, _, closed1 = claude_round(process2, events2, 1)
     fresh = dict(send_ask(env, "l2-bound", "fresh"), label="sent to the new session")
-    await_ack(env, fresh)
+    await_ack(env, fresh, seconds=30)
     # the turn the ask started ends after its ack; the next round goes once its result is in
     acked = events2.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
                          and fresh["cid"] in json.dumps(event), seconds=30)
