@@ -774,10 +774,12 @@ class LifecycleScript(Script):
         self.marks = {}
 
     def forget(self, cid):
-        """a cleared session starts the ask over: the model may be handed it whole again"""
+        """a cleared session starts the ask over — the model may be handed it whole again — and
+        puts the host's deferred tools back behind ToolSearch, the way a new session does"""
         with self.lock:
             self.handled.discard(cid)
             self.deferred = [(held, text) for held, text in self.deferred if held != cid]
+            self.searched = set()
 
     def __call__(self, path, body):
         latest = latest_input(path, body)
@@ -853,6 +855,7 @@ def claude_lifecycle_session():
 
     try:
         turn("round 1", 1)
+        check("claude-life: the sender registers in the session's circle", register_sender(env).get("ok") is True)
         asks.append(inject("put off before the compaction", "defer A"))
         b_before = last_seq(model)
         asks.append(inject("put off beside the first", "defer B"))
@@ -877,27 +880,61 @@ def claude_lifecycle_session():
         turn("round 3", 3)
         turn("round 4", 4)
         asks.append(inject("put off before the clear", "defer C"))
+        deferred_c = asks[-1]
+        # the precondition the rest of the clear checks lean on: shown whole, still unfinished
+        look = amesh_json(env, "peer", "wait", deferred_c["cid"], "--timeout-seconds", "0")
+        check("claude-life: the ask the clear retires is shown and still open",
+              deferred_c["cid"] in script.handled and look.get("open") is True, json.dumps(look)[:300])
         # the user clears the session while the ask is open
         clear_at = events.drain()
         send_user(process, "/clear")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            clears = [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]
-            if clears:
-                sessions["after"] = clears[0].get("session_id")
+            if [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]:
                 break
             time.sleep(0.5)
-        check("claude-life: the clear runs SessionStart with source clear", sessions.get("after") is not None,
+        clears = [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "clear"]
+        sessions["after"] = clears[0].get("session_id") if clears else None
+        check("claude-life: the clear runs SessionStart with source clear once, in a session of its own",
+              len(clears) == 1 and bool(sessions.get("before"))
+              and sessions.get("after") not in (None, sessions.get("before")),
               f"{[(g.get('source'), str(g.get('session_id'))[:16]) for g in hook_inputs('l2-life', 'SessionStart')]}")
-        check("claude-life: the clear starts a session of its own",
-              bool(sessions.get("before")) and sessions.get("after") not in (None, sessions.get("before")),
-              str({k: str(v)[:16] for k, v in sessions.items()}))
-        script.forget(asks[-1]["cid"])
+        check("claude-life: the hub holds the new session for the peer",
+              sessions.get("after") is not None and session_of(env, "l2-life") == sessions.get("after"),
+              str(session_of(env, "l2-life")))
+        script.forget(deferred_c["cid"])
         clear_seq = last_seq(model)
+        # a drainer must be running for the new session: an ask to the idle session starts a
+        # turn of its own, the way the asks before the clear did
+        at = events.drain()
+        asks.append(dict(send_ask(env, "l2-life", "fresh after the clear"), label="after the clear"))
+        spoke = events.wait(lambda event: event.get("type") == "assistant", after=at, seconds=30)
+        fresh_end = events.wait(result, after=at, seconds=30)
+        detail = ""
+        if spoke is None or fresh_end is None:
+            locks = sorted(name for name in os.listdir(os.path.join(home, ".amesh", "drainers")))
+            log = ""
+            try:
+                with open(os.path.join(home, ".amesh", "hook-ws-l2-life.log"), encoding="utf-8", errors="replace") as f:
+                    log = f.read()[-400:]
+            except OSError:
+                pass
+            row = next((row for row in (snapshot(env).get("peers") or []) if row.get("peer_id") == "l2-life"), {})
+            detail = f"drainer files {locks}; ws log {log!r}; hub queued {row.get('queued')}"
+        check("claude-life: an ask after the clear starts a turn of its own while the session is idle",
+              spoke is not None and fresh_end is not None, detail)
         turn("round 5", 5)
         turn("round 6", 6)
         for ask in asks:
             await_ack(env, ask)
+        # the asker's own record of the retired ask: exactly one failed ack
+        sender = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
+        acked = [record for record in (sender.get("inbox") or []) if isinstance(record, dict)
+                 and record.get("type") == "ack" and record.get("correlation_id") == deferred_c["cid"]]
+        check("claude-life: the asker's inbox holds one failed ack for the retired ask",
+              len(acked) == 1 and acked[0].get("failed") is True
+              and "session was replaced" in str(acked[0].get("text") or acked[0].get("message") or ""),
+              json.dumps(acked)[:300])
         deadline = time.monotonic() + 30
         while True:
             rows = snapshot(env)
@@ -920,7 +957,7 @@ def claude_lifecycle_session():
           str(script.outputs[:3])[:400])
 
     requests = [entry for entry in model.requests() if isinstance(entry["body"], dict)]
-    deferred_a, deferred_b, deferred_c = asks[0], asks[1], asks[2]
+    deferred_a, deferred_b = asks[0], asks[1]
 
     # one auto compaction, mid-turn, with both asks open and shown
     check("claude-life: the compaction was summarized through the model", script.summaries >= 1, str(script.summaries))
@@ -965,9 +1002,11 @@ def claude_lifecycle_session():
     # a clear moves Claude Code to a session of its own, and the hub then retires the open ask
     # under the replaced name instead of handing it back: no request after the clear carries it,
     # and it ends closed by the hub, never re-shown and never acked twice
-    check("claude-life: no request after the clear carries the open ask again",
-          not any(deferred_c["nonce"] in "\n".join(strings(req["body"])) for req in requests if req["seq"] > clear_seq),
-          "the nonce reappeared after the clear")
+    leaked = [req["seq"] for req in requests if req["seq"] > clear_seq
+              and deferred_c["cid"] in "\n".join(strings(req["body"]))
+              or req["seq"] > clear_seq and deferred_c["nonce"] in "\n".join(strings(req["body"]))]
+    check("claude-life: no request after the clear carries the retired ask at all",
+          not leaked, f"seq {leaked}")
     entry = first_turn_request(model, clear_seq)
     body = entry["body"] if entry else {}
     check("claude-life: the cleared session's first turn drops the rounds before the clear",
@@ -977,8 +1016,8 @@ def claude_lifecycle_session():
     for ask in asks:
         cid, res = ask["cid"], ask.get("result") or {}
         if ask is deferred_c:
-            check(f"claude-life: ask {ask['label']} ends closed by the hub under the replaced session name",
-                  res.get("open") is False and res.get("closed_by") == "hub"
+            check(f"claude-life: ask {ask['label']} ends closed by the hub as failed, under the replaced session name",
+                  res.get("open") is False and res.get("closed_by") == "hub" and res.get("failed") is True
                   and "replaced under the same name" in str(res.get("reply")),
                   json.dumps(res)[:400])
         else:
