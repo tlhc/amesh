@@ -2844,6 +2844,109 @@ await test("shown follows the native steer marker before the settle reminder", a
   }
 });
 
+await test("a shown report that gets no response cannot hold up a hook indefinitely", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let first, second, accepted = 0;
+  const blackhole = http.createServer((req) => { accepted += 1; req.resume(); });
+  await new Promise((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+  const request = http.request;
+  http.request = function (options, ...args) {
+    return request.call(this, options.path === "/asks/shown"
+      ? { ...options, host: "127.0.0.1", port: blackhole.address().port } : options, ...args);
+  };
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    first = TakeAsk(peer, "first unresponsive shown");
+    fire(instance.sockets[0], first.record);
+    deliver(state, instance.users[0].content);
+    instance.handlers.get("message_start")({ message: { role: "user", content: instance.users[0].content } }, state.ctx);
+    assert.ok(await waitUntil(() => accepted === 1, 1500), "the first report is blocked at the server");
+    second = TakeAsk(peer, "second unresponsive shown");
+    fire(instance.sockets[0], second.record);
+    deliver(state, instance.users[1].content);
+    const began = performance.now();
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    const elapsed = performance.now() - began;
+    assert.ok(elapsed < 3500, `a queue of shown reports must not add five seconds per report: ${elapsed} ms`);
+    for (const ask of [first, second]) {
+      assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "the failed report leaves the full-text fallback");
+    }
+  } finally {
+    http.request = request;
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+    blackhole.closeAllConnections();
+    await new Promise((resolve) => blackhole.close(resolve));
+    for (const ask of [first, second]) if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+  }
+});
+
+await test("an abandoned steer marker retires the transport but does not report shown", async () => {
+  const state = VerifySession();
+  state.ctx.sessionManager.buildContextEntries = () => [];
+  const instance = VerifyInstance(state);
+  let ask;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "abandoned steer");
+    fire(instance.sockets[0], ask.record);
+    deliver(state, instance.users[0].content);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "the current context has no marker");
+    await instance.handlers.get("agent_settled")({}, state.ctx);
+    assert.equal(instance.users.length, 1, "the old branch still proves native transport delivery");
+    const done = InboxRows(process.env.PI_CODING_AGENT_DIR, peer);
+    assert.ok(done.some((row) => row.t === "d" && row.id === ask.record.id));
+  } finally {
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("an exact reminder in an abandoned branch does not report shown", async () => {
+  const state = VerifySession();
+  const current = [];
+  state.ctx.sessionManager.buildContextEntries = () => current;
+  const instance = VerifyInstance(state);
+  let ask;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "abandoned reminder");
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    const reminder = await instance.handlers.get("agent_before_settle")(settleEvent, state.ctx);
+    assert.match(reminder?.entries[0].content ?? "", /abandoned reminder/);
+    state.history.push(reminder.entries[0]);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "the draft is in another branch");
+    current.push(reminder.entries[0]);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, true, "the current branch now carries the draft");
+  } finally {
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("ordinary hooks do not copy session history with nothing to verify", async () => {
+  const state = VerifySession();
+  let reads = 0;
+  state.ctx.sessionManager.getEntries = () => { reads += 1; return state.history; };
+  state.ctx.sessionManager.buildContextEntries = () => { reads += 1; return state.history; };
+  const instance = VerifyInstance(state);
+  try {
+    await verifyStarted(state, instance);
+    reads = 0;
+    await instance.handlers.get("before_agent_start")({}, state.ctx);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(reads, 0);
+  } finally {
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
 await test("a second steer preserves native evidence of the first before the timer", async () => {
   const state = VerifySession();
   const instance = VerifyInstance(state);
@@ -2966,6 +3069,11 @@ await test("manual compaction appends restored asks and only the missing primer 
     assert.equal(instance.messages.length, 1, "a kept primer does not get sent again");
     assert.match(instance.messages[0].message.content, /context restored/);
     assert.deepEqual(instance.messages[0].options, { deliverAs: "steer" }, "overflow retries the existing turn, without starting another");
+    instance.messages.length = 0;
+    state.ctx.isIdle = () => false;
+    await instance.handlers.get("session_compact")({ reason: "threshold", willRetry: false }, state.ctx);
+    assert.equal(instance.messages.length, 1);
+    assert.deepEqual(instance.messages[0].options, { deliverAs: "steer" }, "threshold compaction inside a run steers into that run");
   } finally {
     if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
     await instance.handlers.get("session_shutdown")({}, state.ctx);
@@ -3138,6 +3246,8 @@ await test("a replay is matched against the whole session file, in user messages
     state.history.push({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: '<peer-message record-id="rec-deep-3">' }] } });
     await first.handlers.get("session_shutdown")({}, state.ctx);
     rmSync(InboxLogFile(dir, connect.peer_id));
+    /* compaction leaves the old marker in the session file but outside the model's view. */
+    state.ctx.sessionManager.buildContextEntries = () => [];
     second = VerifyInstance(state);
     await verifyStarted(state, second);
     fire(second.sockets[0], { type: "notify", message: "deep plain", id: "rec-deep-1", from_peer: "amesh-codex", replay: true });

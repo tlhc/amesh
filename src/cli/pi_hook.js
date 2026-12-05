@@ -471,14 +471,33 @@ export default function AmeshHooks(pi) {
     if (dead || !ctx?.sessionManager || ctx.sessionManager.getSessionId() !== localSession) {
       return;
     }
-    const entries = ctx.sessionManager.getEntries?.();
-    if (!Array.isArray(entries)) {
+    const candidates = [...(inflightBatch ?? []), ...awaitingQueue].filter(Mine);
+    if (!candidates.length && !wholePending.length) {
       return;
     }
-    const landed = (item) => Mine(item) && (!item.id || MarkerIn(entries, item.id));
+    /* the model sees the current compacted branch. Transport can be confirmed by an entry
+    anywhere in the tree, even one the current branch no longer carries. Avoid copying the
+    whole tree unless a record still needs that fallback. */
+    let current = [];
+    if (wholePending.length || candidates.some((item) => item.type === "ask" && item.cid)) {
+      try {
+        const view = ctx.sessionManager.buildContextEntries?.();
+        if (Array.isArray(view)) current = view;
+      } catch (error) {
+        console.error(`[amesh] read current context for shown: ${error.message}`);
+      }
+    }
+    const visible = new Set(candidates.filter((item) => item.id && MarkerIn(current, item.id, Infinity)));
+    let history;
+    const landed = (item) => {
+      if (!Mine(item)) return false;
+      if (!item.id || visible.has(item)) return true;
+      history ??= ctx.sessionManager.getEntries?.() ?? [];
+      return Array.isArray(history) && MarkerIn(history, item.id, Infinity);
+    };
     const batch = inflightBatch ? inflightBatch.filter(landed) : [];
     const waiting = awaitingQueue.filter(landed);
-    const cids = [...batch, ...waiting].filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
+    const cids = [...visible].filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
     if (cids.length) {
       landedAsk = true;
       ReportShown(cids);
@@ -494,7 +513,7 @@ export default function AmeshHooks(pi) {
       Complete(waiting);
       awaitingQueue = awaitingQueue.filter((item) => !waiting.includes(item));
     }
-    ReportWhole(entries);
+    ReportWhole(current);
   }
 
   /* a hook that reads pending must wait for native presentations already proved here to
@@ -515,6 +534,17 @@ export default function AmeshHooks(pi) {
         }, 5000);
       }
     }).catch((error) => console.error(`[amesh] report shown: ${error.message}`));
+  }
+
+  /* a stuck hub must not make the hook wait for an entire queue of presentation hints.
+  If the report hasn't reached it yet, the normal hook read can still show the full ask. */
+  async function WaitShown() {
+    let timer;
+    try {
+      await Promise.race([showing, new Promise((resolve) => { timer = setTimeout(resolve, 2000); })]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /* a draft can be discarded, or appended after the hook returns. Only its own entry
@@ -719,7 +749,7 @@ export default function AmeshHooks(pi) {
       }, 1000);
     }
     Verify(ctx);
-    await showing;
+    await WaitShown();
     if (dead || session !== localSession) {
       return { session_id: session };
     }
@@ -1619,9 +1649,10 @@ export default function AmeshHooks(pi) {
         (entry) => entry?.type === "custom_message" && entry.customType === "amesh",
       );
       const primerHeld = typeof previous?.content === "string" && previous.content.includes("amesh:");
-      /* manual compact appends without starting a run; an overflow retry is already a
-      running chain and must steer the restored context into its next model call. */
-      const options = event.willRetry ? { deliverAs: "steer" } : { triggerTurn: false };
+      /* manual compact appends without starting a run; overflow and threshold compactions
+      within a running chain steer the restored context into its next model call. */
+      const continuing = event.willRetry || (event.reason === "threshold" && ctx.isIdle?.() === false);
+      const options = continuing ? { deliverAs: "steer" } : { triggerTurn: false };
       if (!primerHeld) {
         const boundary = /\n(?:Pending asks|Inbox):/;
         const line = String(result.context || "").split(boundary)[0];
@@ -1640,7 +1671,7 @@ export default function AmeshHooks(pi) {
         pi.sendMessage(WholeMessage("amesh-restore", restoreContent, whole), options);
       }
       Verify(ctx);
-      await showing;
+      await WaitShown();
     } catch (error) {
       console.error(`[amesh] ${error.message}`);
       if (!dead) {
