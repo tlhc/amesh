@@ -3432,7 +3432,7 @@ async fn pending_asks(
         .map(|ask| {
             let mut row = json!(ask);
             row["in_transit"] = json!(in_transit(ask));
-            row["shown"] = json!(claude && shown(&ask.correlation_id));
+            row["shown"] = json!(shown(&ask.correlation_id));
             row
         })
         .collect();
@@ -3498,7 +3498,7 @@ struct ShownReq {
     correlation_ids: Vec<String>,
 }
 
-/* a hook of a Claude Code session reports the open asks the model has now been shown whole: the
+/* a session reports the open asks it has been shown whole: the
 ones its prompt carries, which the host has handed on and so are no longer held back from the
 lists, and the ones it printed into the model's context itself. A list names them without their
 text from then on. Only the peer's current session may say so, and only for its own open asks */
@@ -3510,7 +3510,7 @@ async fn shown_asks(
     check_auth(&app, &headers)?;
     let mut hub = app.inner.lock().await;
     let current = hub.peers.get(&req.peer_id).is_some_and(|peer| {
-        peer.backend == "claude-code" && !peer.session_id.is_empty() && peer.session_id == req.session_id
+        !peer.session_id.is_empty() && peer.session_id == req.session_id
     });
     let mut accepted = Vec::new();
     for cid in req.correlation_ids.iter().filter(|_| current) {
