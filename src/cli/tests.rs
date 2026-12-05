@@ -1277,7 +1277,9 @@ fn a_spawned_drainer_is_told_which_process_spawned_it() {
         .get_envs()
         .find(|(key, _)| *key == DRAINER_PARENT)
         .and_then(|(_, value)| value);
-    let own = std::process::id().to_string();
+    /* the token is the pid on Unix and carries the starter's start time on Windows,
+    so a later process reusing the pid is not mistaken for the starter */
+    let own = crate::sys::starter_token();
     assert_eq!(named, Some(std::ffi::OsStr::new(&own)));
 }
 

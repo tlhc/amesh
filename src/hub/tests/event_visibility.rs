@@ -3,18 +3,31 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-struct Fixture(App);
+/* fields drop in order, so the hub's sqlite closes before this goes for the directory:
+Windows refuses to remove a file an open handle still names (error 32) */
+struct Fixture(App, #[allow(dead_code)] StrictTempRoot);
+
+struct StrictTempRoot(PathBuf);
+
+impl Drop for StrictTempRoot {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
 
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("amesh-events-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let state_path = root.join("state.db");
-        Self(App {
-            inner: Arc::new(Shared::new(Hub::open(&state_path).unwrap())),
-            token: None,
-            state_path,
-        })
+        Self(
+            App {
+                inner: Arc::new(Shared::new(Hub::open(&state_path).unwrap())),
+                token: None,
+                state_path,
+            },
+            StrictTempRoot(root),
+        )
     }
 
     async fn request(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -57,12 +70,6 @@ impl Fixture {
         let response =
             mcp_call(&self.0, json!({"name": "amesh_events", "arguments": args})).await?;
         Ok(serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap())
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(self.0.state_path.parent().unwrap()).unwrap();
     }
 }
 
