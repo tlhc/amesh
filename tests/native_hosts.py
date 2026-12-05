@@ -1663,11 +1663,24 @@ def codex_auto_compaction():
         stop_hub(env)
 
 
-def codex_resume_deferred():
-    name, peer = "codex exec resume", "l2-codex-resume"
-    _, env = profile_env("codex-resume")
-    codex_home = os.path.join(root, "cr")
+def codex_resume_deferred(prune=False):
+    name = "codex exec resume after prune" if prune else "codex exec resume"
+    peer = "l2-codex-resume-pruned" if prune else "l2-codex-resume"
+    _, env = profile_env("codex-resume-pruned" if prune else "codex-resume")
+    codex_home = os.path.join(root, "cq" if prune else "cr")
     env.update(CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
+    if prune:
+        # Only this case uses a short peer lifetime. Start the private hub independently:
+        # the host's MCP subprocess does not inherit arbitrary AMESH_* settings.
+        env["AMESH_PEER_ONLINE_SECS"] = "2"
+        hub_process, _, hub_errors = start([exe, "serve"], env)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not snapshot(env).get("hub_epoch") and hub_process.poll() is None:
+            time.sleep(0.2)
+        epoch = snapshot(env).get("hub_epoch")
+        check(f"{name}: the independently started hub answers", bool(epoch), b"".join(hub_errors)[-300:])
+        if not epoch:
+            return
     script = Script(whoami_rounds={2}, holds={2})
     host = start_codex_live(name, env, script, peer, codex_home)
     if not host:
@@ -1725,6 +1738,10 @@ def codex_resume_deferred():
             release.set()
             end(process)
             return
+        if prune:
+            # The sender is sessionless and the deliberately short lifetime also applies to it.
+            # Renew its registration at the point of sending rather than rely on the exec startup time.
+            check(f"{name}: the sender is registered at delivery", register_sender(env).get("ok") is True)
         after = last_seq(model)
         ask = dict(send_ask(env, peer, "defer-resume"), label="deferred before resume", after=after)
         time.sleep(1.5)
@@ -1750,6 +1767,21 @@ def codex_resume_deferred():
         end(client.process)
         end(server)
         report_hub("after stopping App Server")
+        if prune:
+            deadline = time.monotonic() + 15
+            state, row = {}, None
+            while time.monotonic() < deadline:
+                peers(env)  # a peer read refreshes the expired row before the snapshot
+                state = snapshot(env)
+                row = next((row for row in state.get("peers") or [] if row.get("peer_id") == peer), None)
+                if state.get("hub_epoch") == epoch and row is None:
+                    break
+                time.sleep(0.2)
+            pruned = state.get("hub_epoch") == epoch and row is None
+            check(f"{name}: the peer row expires in the same hub while its session is away",
+                  pruned, f"epoch {state.get('hub_epoch')}, before {epoch}, row {row}")
+            if not pruned:
+                return
         socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
         server, _, errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
         deadline = time.monotonic() + 30
@@ -1770,6 +1802,9 @@ def codex_resume_deferred():
         resumed = exec_round(3)
         out, err = finish(resumed)
         report_hub("after exec resume")
+        if prune:
+            check(f"{name}: the resumed session still uses the same hub",
+                  snapshot(env).get("hub_epoch") == epoch)
         reported = next((json.loads(line).get("thread_id") for line in out.splitlines() if line.startswith("{")
                          and json.loads(line).get("thread_id")), None)
         check(f"{name}: resume completes the same thread with the same session id",
@@ -1793,10 +1828,11 @@ def codex_resume_deferred():
 
 
 def codex_compact_session():
-    """WP2: a pressured turn restores two deferred asks, while a separate exec resume names
-    its deferred ask without restoring the text."""
+    """WP2: a pressured turn restores two deferred asks; exec resume names a deferred ask
+    without restoring the text, both on an uninterrupted hub and after its peer row expires."""
     codex_auto_compaction()
     codex_resume_deferred()
+    codex_resume_deferred(prune=True)
 
 
 def claude_asks_codex():
