@@ -1319,7 +1319,7 @@ def start_codex_live(name, env, script, peer_id, codex_home, thread_config=None)
     if not codex:
         return None
     model = FakeModel(script, os.path.join(root, f"{peer_id}-model.jsonl")).start()
-    os.makedirs(codex_home)
+    os.makedirs(codex_home, exist_ok=True)
     env = dict(env, CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
     with open(os.path.join(codex_home, "config.toml"), "w", encoding="utf-8") as f:
         f.write('model = "stub-model"\nmodel_provider = "stub"\n\n[model_providers.stub]\nname = "stub"\n'
@@ -2663,18 +2663,25 @@ def hub_lifetime_session():
 
     def watch_outlives(env, host, starter, before):
         """the hub the host's amesh component started still answers after the host's end, same
-        pids and same epoch, for the whole observation window"""
+        pids and same epoch, for the whole observation window. The identity the window compares
+        against must itself be present: an empty one would match a hub that was never there,
+        so it fails the window as well as its own check"""
         diverged = None
+        seen = (before[0], before[1])
         deadline = time.monotonic() + LIFETIME_WINDOW_SECS
         while time.monotonic() < deadline:
-            pids, epoch = hub_identity(env)
-            if pids != before[0] or epoch != before[1]:
-                diverged = (pids, epoch)
+            seen = hub_identity(env)
+            if seen[0] != before[0] or seen[1] != before[1]:
+                diverged = seen
                 break
             time.sleep(0.2)
+        if not before[0] or not before[1]:
+            diverged = diverged or seen
+        print(f"     hub-lifetime: the hub {host} started, by {starter}", flush=True)
         check(f"hub-lifetime: the hub {host} started outlives {host}",
-              diverged is None,
-              f"before pids {before[0]}, epoch {before[1]}; starter {starter}; diverged {diverged}")
+              diverged is None and bool(before[0]) and bool(before[1]),
+              f"before pids {before[0]}, epoch {before[1]}; at the window's end pids {seen[0]}, "
+              f"epoch {seen[1]}; starter {starter}; diverged {diverged}")
 
     # Claude Code: the MCP server amesh runs in starts the hub as the session opens
     home, env = profile_env("hub-life-claude")
@@ -2684,6 +2691,10 @@ def hub_lifetime_session():
     # the run looks for leftovers
     env.update({"AMESH_UNREACHABLE_HUB_SECS": "1", "AMESH_UNANSWERED_INBOX_SECS": "1"})
     none_running(env, "Claude Code")
+    code, _, err = run([exe, "setup", "claude-code", "--peer-id", "l2-life-claude"], env)
+    check("hub-lifetime: amesh setup for Claude Code succeeds", code == 0, err[-300:])
+    # after the setup and before the host: the setup itself must not have started a hub
+    none_running(env, "Claude Code")
     host = start_claude("hub-lifetime-claude", home, env, Script(), "l2-life-claude")
     if host:
         model, process, events, errors = host
@@ -2691,6 +2702,8 @@ def hub_lifetime_session():
         check("hub-lifetime: Claude Code's own amesh component starts a hub that registers it",
               row is not None, str(peers(env))[:300])
         before = hub_identity(env)
+        check("hub-lifetime: the hub Claude Code started has a pid and an epoch",
+              bool(before[0]) and bool(before[1]), f"identity {before}")
         starter = hub_starter(before[0])
         end(process)
         watch_outlives(env, "Claude Code", starter, before)
@@ -2700,6 +2713,11 @@ def hub_lifetime_session():
     # Codex: the App Server loads amesh's MCP server into a thread, which starts the hub
     home, env = profile_env("hub-life-codex")
     none_running(env, "Codex")
+    env.update(CODEX_HOME=os.path.join(root, "cc"), STUB_API_KEY="not-a-real-key")
+    code, _, err = run([exe, "setup", "codex", "--peer-id", "l2-life-codex"], env)
+    check("hub-lifetime: amesh setup for Codex succeeds", code == 0, err[-300:])
+    # after the setup and before the host: the setup itself must not have started a hub
+    none_running(env, "Codex")
     host = start_codex_live("hub-lifetime-codex", env, Script(), "l2-life-codex", os.path.join(root, "cc"))
     if host:
         model, server, server_errors, client, thread = host
@@ -2707,6 +2725,8 @@ def hub_lifetime_session():
         check("hub-lifetime: Codex's own amesh component starts a hub that registers it",
               row is not None, str(peers(env))[:300])
         before = hub_identity(env)
+        check("hub-lifetime: the hub Codex started has a pid and an epoch",
+              bool(before[0]) and bool(before[1]), f"identity {before}")
         starter = hub_starter(before[0])
         end(client.process)
         end(server)
@@ -2728,12 +2748,16 @@ def hub_lifetime_session():
                                               "apiKey": "not-a-real-key", "models": [{"id": "stub-model"}]}}}, f)
         code, _, err = run([exe, "setup", "pi", "--peer-id", "l2-life-pi"], env)
         check("hub-lifetime: amesh setup for Pi succeeds", code == 0, err[-300:])
+        # after the setup and before the host: the setup itself must not have started a hub
+        none_running(env, "Pi")
         process, lines, errors = start([pi, "--mode", "rpc", "--provider", "stub", "--model", "stub-model",
                                         "--session-dir", os.path.join(home, "pi-sessions")], env)
         row = registered(env, peer_id="l2-life-pi")
         check("hub-lifetime: Pi's own amesh component starts a hub that registers it",
               row is not None, str(peers(env))[:300])
         before = hub_identity(env)
+        check("hub-lifetime: the hub Pi started has a pid and an epoch",
+              bool(before[0]) and bool(before[1]), f"identity {before}")
         starter = hub_starter(before[0])
         end(process)
         watch_outlives(env, "Pi", starter, before)
@@ -2759,6 +2783,8 @@ def hub_lifetime_session():
                                                                                          "output": ["text"]}}}}}}, f)
         code, _, err = run([exe, "setup", "opencode"], env)
         check("hub-lifetime: amesh setup for OpenCode succeeds", code == 0, err[-300:])
+        # after the setup and before the host: the setup itself must not have started a hub
+        none_running(env, "OpenCode")
         env["OPENCODE_PASSWORD"] = "not-a-real-password"
         port = free_port()
         server, _, server_errors = start([opencode, "serve", "--hostname", "127.0.0.1", "--port", str(port)], env)
@@ -2782,6 +2808,8 @@ def hub_lifetime_session():
         check("hub-lifetime: OpenCode's own amesh component starts a hub that registers it",
               row is not None, str(peers(env))[:300])
         before = hub_identity(env)
+        check("hub-lifetime: the hub OpenCode started has a pid and an epoch",
+              bool(before[0]) and bool(before[1]), f"identity {before}")
         starter = hub_starter(before[0])
         end(server)
         watch_outlives(env, "OpenCode", starter, before)
