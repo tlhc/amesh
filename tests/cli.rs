@@ -4842,6 +4842,8 @@ fn a_pi_hook_separates_reminders_from_delivery_and_reports_whole() {
             .iter()
             .any(|row| row == &json!({"correlation_id": third, "from_peer": "s"}))
     );
+    /* inbox is the original transport batch, deduplicated by record id in the extension
+    accept log; pending and whole are the reminder channel, filtered by shown. */
     assert_eq!(backlog["inbox"][0]["correlation_id"], third);
     assert_eq!(inbox_count(&sandbox, &peer_id), 1);
     assert!(
