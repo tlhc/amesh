@@ -73,7 +73,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: native-hosts-run
-          path: ${{ steps.hosts.outputs.temp }}\amxh-*
+          # a Codex control socket left in the run cannot be read, and stops the upload
+          path: |
+            ${{ steps.hosts.outputs.temp }}\amxh-*
+            !${{ steps.hosts.outputs.temp }}\amxh-*\**\*.sock
           if-no-files-found: ignore
           retention-days: 7
       - name: Unit tests on Windows
