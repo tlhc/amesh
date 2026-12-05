@@ -367,7 +367,7 @@ class Script:
             if "ToolSearch" in tools and name not in self.searched:
                 self.searched.add(name)
                 return Tool("ToolSearch", {"query": f"select:mcp__amesh__{name}", "max_results": 5})
-            self.problems.append(f"{name} is not among the tools offered: {sorted(tools)[:40]}")
+            self.problems.append(f"{name} is not among the tools offered: {sorted(map(str, tools))[:40]}")
             self.steps.pop(0)
         closing, self.subjects = f"done: {', '.join(self.subjects)}", []
         return Text(closing)
@@ -988,7 +988,25 @@ def start_codex_live(name, env, script, peer_id, codex_home):
     answer = client.request("thread/start", {"cwd": work})
     thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
     check(f"{name}: a thread starts", thread is not None, str(answer)[:300])
+    ready = mcp_tools_ready(client, thread, "amesh", "amesh_whoami")
+    check(f"{name}: the thread's amesh MCP server is connected and offers its tools", ready.get("ready"), str(ready)[:400])
     return model, server, server_errors, client, thread
+
+
+def mcp_tools_ready(client, thread, server, tool, seconds=60):
+    """waits for the thread's MCP server to connect and list tool: an App Server starts its MCP
+    servers alongside the thread, and a turn begun before one is up is offered none of its tools"""
+    deadline, last = time.monotonic() + seconds, {}
+    while time.monotonic() < deadline:
+        answer = client.request("mcpServerStatus/list", {"threadId": thread, "serverName": server,
+                                                         "detail": "toolsAndAuthOnly"}, seconds=10)
+        rows = (answer.get("result") or {}).get("data") or []
+        last = next((row for row in rows if row.get("name") == server), {"answer": answer})
+        if last.get("runtimeStatus") == "connected" and tool in (last.get("tools") or {}):
+            return {"ready": True}
+        time.sleep(0.5)
+    return {"ready": False, "status": last.get("runtimeStatus"), "toolsError": last.get("toolsError"),
+            "tools": sorted(last.get("tools") or {})[:8], "answer": str(last.get("answer"))[:200]}
 
 
 def user_turn(client, thread, text):
