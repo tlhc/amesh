@@ -272,6 +272,7 @@ try:
         tree.stdin.flush()
         check("a fresh mcp starts the hub again", wait_for(lambda: bool((health() or {}).get("ok")), 30),
               "no hub answered within 30 s")
+        before = listening_pid()
         if windows:
             subprocess.run(["taskkill", "/PID", str(tree.pid), "/T", "/F"], capture_output=True)
         else:
@@ -282,8 +283,10 @@ try:
         except OSError:
             pass
     time.sleep(1)
+    after = listening_pid()
     check("a hub started by mcp outlives the host ending mcp's process tree",
-          bool((health() or {}).get("ok")), "the hub went with mcp's tree")
+          bool((health() or {}).get("ok")) and before is not None and after == before,
+          f"the hub went with mcp's tree (port owner before {before}, after {after})")
 finally:
     stop_hub()
     shutil.rmtree(root, ignore_errors=True)
