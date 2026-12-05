@@ -2747,7 +2747,7 @@ fn install_hooks(
         } else if event == "PostToolUse" {
             Some("*")
         } else if backend == Backend::Codex && event == "SessionStart" {
-            Some("startup|resume|clear")
+            Some(CODEX_SESSION_START_MATCHER)
         } else {
             None
         };
@@ -2832,6 +2832,49 @@ fn forward_codex_home(server: &mut toml_edit::Item) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/* Codex queues a SessionStart for a compaction, and what a hook adds there is a developer
+fragment a compaction drops: the compact source is how the primer and an open ask's text come
+back afterwards */
+pub(super) const CODEX_SESSION_START_MATCHER: &str = "startup|resume|clear|compact";
+
+/* what an upgrade finds when it looks at a Codex SessionStart group: the trigger amesh writes
+now, the one it wrote before the compact source was added, another program's hook sharing the
+group, a trigger someone else chose, or no amesh hook at all */
+pub(super) enum SessionStartTrigger {
+    Changed,
+    Covers,
+    Shared,
+    Custom,
+    Absent,
+}
+
+/* Hands a group the compact source, and only a group that is wholly amesh's: a shared group's
+trigger also decides when another program's hook runs, and its trust hash was approved for that
+trigger. A group with no trigger already takes every source, so nothing changes there */
+pub(super) fn take_compact_source(group: &mut Value) -> SessionStartTrigger {
+    let Some(handlers) = group["hooks"].as_array() else {
+        return SessionStartTrigger::Absent;
+    };
+    let mine = handlers
+        .iter()
+        .filter(|handler| hook_line::is_amesh(handler, "session", Backend::Codex))
+        .count();
+    if mine == 0 {
+        return SessionStartTrigger::Absent;
+    }
+    if mine != handlers.len() {
+        return SessionStartTrigger::Shared;
+    }
+    match group.get("matcher").and_then(Value::as_str) {
+        None | Some(CODEX_SESSION_START_MATCHER) => SessionStartTrigger::Covers,
+        Some("startup|resume|clear") => {
+            group["matcher"] = json!(CODEX_SESSION_START_MATCHER);
+            SessionStartTrigger::Changed
+        }
+        Some(_) => SessionStartTrigger::Custom,
     }
 }
 
