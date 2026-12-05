@@ -255,10 +255,13 @@ try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline and not not_loaded():
                 time.sleep(0.2)
+            server_alive = server is not None and server.poll() is None
             check("a build without the transport does not claim it",
-                  not not_loaded() and drainer is not None and drainer.poll() is None,
-                  "the line appeared, or the drainer died: "
-                  f"line={not_loaded()} drainer={'alive' if drainer and drainer.poll() is None else 'gone'}")
+                  not not_loaded() and drainer is not None and drainer.poll() is None
+                  and server_alive and os.path.exists(sock),
+                  "the line appeared, or the drainer or the App Server did: "
+                  f"line={not_loaded()} drainer={'alive' if drainer and drainer.poll() is None else 'gone'} "
+                  f"server={'alive' if server_alive else 'gone'} socket={os.path.exists(sock)}")
         if drainer is not None:
             print(f"     the drainer is {'still running' if drainer.poll() is None else 'gone'}")
 
