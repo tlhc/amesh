@@ -35,8 +35,11 @@ import urllib.request
 
 windows = os.name == "nt"
 failures = []
-# a failure's detail holds the run's Chinese path, which a cp1252 console cannot encode
-sys.stdout.reconfigure(errors="backslashreplace")
+
+# a failing detail names a path, and this run's path carries CJK: a runner whose stdout is
+# cp1252 must lose neither the line nor the checks that follow it
+for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def check(name, ok, detail=""):
@@ -65,6 +68,7 @@ def install(directory):
 
 
 exe = install("amesh 安装")
+copies = [exe]
 home = os.path.join(root, "home")
 os.makedirs(home)
 bind = f"127.0.0.1:{free_port()}"
@@ -171,13 +175,41 @@ def naming(program):
     return counts
 
 
+MATCHERS = {("claude", "Notification"): "permission_prompt|idle_prompt",
+            ("claude", "PostToolUse"): "*",
+            ("codex", "SessionStart"): "startup|resume|clear"}
+
+
+def matcher_mismatch(settings, event, handler, expected):
+    """the matcher on the group that holds this handler, or why it is not the one expected"""
+    for group in settings.get("hooks", {}).get(event, []):
+        if handler in group.get("hooks", []):
+            return None if group.get("matcher") == expected else group.get("matcher", "<absent>")
+    return "<no group holds it>"
+
+
 def shapes(program):
-    """whether each host's amesh hook has exactly the form that host takes"""
+    """whether each host's amesh hook has exactly the form that host takes, matcher included"""
     claude, codex = read_json(files["claude"]), read_json(files["codex"])
     wrong = [f"claude {e}" for e, sub in CLAUDE_EVENTS.items()
              if claude_hook(program, sub, "win-claude") not in handlers(claude, e)]
     wrong += [f"codex {e}" for e, sub in CODEX_EVENTS.items()
               if codex_hook(program, sub, "win-codex") not in handlers(codex, e)]
+    # an event's hook only runs when the host's own condition holds, so the group's matcher is
+    # part of the form: a missing one widens when the hook fires, a wrong one can keep it from
+    # firing at all (Codex re-binds a session on resume through it)
+    for host, settings, events, hook, peer in (
+        ("claude", claude, CLAUDE_EVENTS, claude_hook, "win-claude"),
+        ("codex", codex, CODEX_EVENTS, codex_hook, "win-codex"),
+    ):
+        for event, sub in events.items():
+            handler = hook(program, sub, peer)
+            if handler not in handlers(settings, event):
+                continue
+            expected = MATCHERS.get((host, event))
+            got = matcher_mismatch(settings, event, handler, expected)
+            if got is not None:
+                wrong.append(f"{host} {event} matcher {got!r}, wanted {expected!r}")
     return wrong
 
 
@@ -253,15 +285,25 @@ def program_of(pid):
     return out or None
 
 
+def same_file(a, b):
+    """one file under two spellings: the runner's TEMP is an 8.3 short name and macOS's /var is
+    a link, while a process reports the long, resolved path"""
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 def stop_hub():
-    """stops the hub on this run's port when one of this run's copies of amesh runs it"""
+    """stops the hub on this run's port when one of this run's copies of amesh runs it; true
+    once nothing listens there"""
     pid = listening_pid()
     program = program_of(pid) if pid else None
-    inside = lambda path: os.path.normcase(os.path.realpath(path)).startswith(os.path.normcase(os.path.realpath(root)))
-    if pid and program and inside(program):
+    if pid and program and any(same_file(program, copy) for copy in copies):
         os.kill(int(pid), signal.SIGTERM)  # TerminateProcess on Windows
     elif pid:
         print(f"     left pid {pid} running {program}: it is not this run's")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and listening_pid():
+        time.sleep(0.2)
+    return listening_pid() is None
 
 
 try:
@@ -298,6 +340,7 @@ try:
           peers.get("win-claude") == "claude-code" and peers.get("win-codex") == "codex", json.dumps(peers))
 
     moved = install("第二份 amesh")
+    copies.append(moved)
     for host in ("claude-code", "codex"):
         code, _, err = run([moved, "setup", host, "--home", home, "--from", exe])
         check(f"setup {host} --from moves to another copy", code == 0, err[-400:])
@@ -306,6 +349,19 @@ try:
     wrong = shapes(moved)
     check("setup --from keeps each host's form and peer id", not wrong, str(wrong))
     foreign_kept("through setup --from")
+    moved_claude = next((h for h in handlers(read_json(files["claude"]), "SessionStart") if moved in h.get("command", "")), {})
+    code, _, err = run([moved_claude.get("command", moved), *moved_claude.get("args", [])], payload("win-claude-moved"))
+    check("the moved Claude hook runs from a path with a space", code == 0,
+          f"exit {code}, handler {moved_claude}, {err[-300:]}")
+    moved_codex = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if moved in h.get("command", "")), {})
+    moved_line = moved_codex.get("command", "")
+    if windows:
+        code, _, err = run(f'"{os.environ.get("COMSPEC", "cmd.exe")}" /C "{moved_line}"', payload("win-codex-moved"))
+    else:
+        code, _, err = run([os.environ.get("SHELL", "/bin/sh"), "-lc", moved_line], payload("win-codex-moved"))
+    check("the moved Codex hook line runs from a path with a space", code == 0,
+          f"exit {code}, line {moved_line!r}, {err[-300:]}")
+
     fresh = os.path.join(root, "fresh")
     os.makedirs(fresh)
     code, _, err = run([moved, "setup", "codex", "--home", fresh, "--peer-id", "win-codex"])
@@ -334,8 +390,9 @@ try:
             check(f"Claude Code alone takes a program under {directory}, no shell reading it",
                   code == 0 and any(h.get("command") == program for h in claude), f"exit {code}, {err[-300:]}")
 finally:
-    stop_hub()
+    check("the hub this run started is stopped", stop_hub())
     shutil.rmtree(root, ignore_errors=True)
+    check("the run's files are removed", not os.path.exists(root))
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
 sys.exit(1 if failures else 0)
