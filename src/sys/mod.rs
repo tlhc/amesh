@@ -34,8 +34,3 @@ pub(crate) fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
-
-/* whether anything is at the name a local endpoint goes by */
-pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
-    path.exists()
-}

@@ -41,6 +41,14 @@ pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
 }
 
+/* whether anything is at the name a local endpoint goes by */
+pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
+    path.exists()
+}
+
+/* Claude Code's inbox socket here takes an auth line without insisting on one */
+pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
+
 /* a child's standard descriptors are set up in the child, so it holds this process's own
 only when it is handed them */
 pub(crate) fn keep_std_handles_private() {}

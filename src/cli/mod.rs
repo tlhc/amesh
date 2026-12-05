@@ -3056,6 +3056,12 @@ fn claude_inbox_socket() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn claude_inbox_token() -> Option<String> {
+    std::env::var("CLAUDE_CODE_MESSAGING_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 pub(crate) enum DrainTarget {
     ClaudeInbox(String),
     CodexAppServer,
@@ -3064,7 +3070,11 @@ pub(crate) enum DrainTarget {
 impl DrainTarget {
     fn for_backend(backend: Backend) -> Option<Self> {
         match backend {
-            Backend::ClaudeCode => claude_inbox_socket().map(Self::ClaudeInbox),
+            /* an inbox that insists on the auth line drops a message sent without one after
+            the write went through, so a drainer there would claim what it cannot deliver */
+            Backend::ClaudeCode => claude_inbox_socket()
+                .filter(|_| !crate::sys::INBOX_REQUIRES_AUTH || claude_inbox_token().is_some())
+                .map(Self::ClaudeInbox),
             Backend::Codex => Some(Self::CodexAppServer),
             Backend::Pi | Backend::OpenCode => None,
         }
@@ -3427,7 +3437,11 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     let raw_backend = args.get("backend", Backend::ClaudeCode.as_str());
     let backend = Backend::parse(&raw_backend);
     let Some(target) = backend.and_then(DrainTarget::for_backend) else {
-        if backend == Some(Backend::ClaudeCode) {
+        if backend == Some(Backend::ClaudeCode) && claude_inbox_socket().is_some() {
+            eprintln!(
+                "amesh hook ws: no CLAUDE_CODE_MESSAGING_TOKEN, and the claude-code inbox here takes nothing without it; not draining"
+            );
+        } else if backend == Some(Backend::ClaudeCode) {
             eprintln!(
                 "amesh hook ws: no CLAUDE_CODE_MESSAGING_SOCKET for claude-code; not draining"
             );
@@ -3953,7 +3967,7 @@ async fn hook_ws_once(
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
-                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
+                    let token = claude_inbox_token();
                     enqueue_hook_inbound(queued, record, depth_warned);
                     let acked =
                         flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
@@ -3997,7 +4011,7 @@ async fn hook_ws_once(
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
-                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
+                    let token = claude_inbox_token();
                     let acked =
                         flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {

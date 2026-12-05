@@ -1,21 +1,22 @@
-/* Windows. The hub, the CLI and the TUI run here. The local channels to Claude Code and Codex
-come in a later step: until then a delivery to either reports that it is unsupported, and
-those hosts pick their messages up from the hub instead. */
+/* Windows. The hub, the CLI and the TUI run here, and Claude Code's inbox pipe is reached from
+here. The Codex App Server socket comes in a later step: until then a delivery to it reports
+that it is unsupported. */
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
-use std::task::{Context, Poll};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
+    SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
+    ERROR_SEM_TIMEOUT, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_APPEND_DATA, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
@@ -27,6 +28,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
@@ -117,39 +119,54 @@ pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>>
     }
 }
 
-/* the Codex app-server socket is not reached from here yet, so this type has no value */
-pub(crate) enum LocalStream {}
+/* a stream to a local host: Claude Code's inbox is a named pipe here */
+pub(crate) type LocalStream = Box<dyn LocalIo>;
 
-impl tokio::io::AsyncRead for LocalStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match *self {}
+pub(crate) trait LocalIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin
+{
+}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> LocalIo for T {}
+
+fn is_pipe(path: &Path) -> bool {
+    path.as_os_str()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .starts_with(r"\\.\pipe\")
+}
+
+/* a pipe whose every instance is taken opens another soon after; the caller bounds the wait */
+pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
+    if !is_pipe(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the Codex app-server socket is not supported on Windows yet",
+        ));
+    }
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return Ok(Box::new(result?)),
+        }
     }
 }
 
-impl tokio::io::AsyncWrite for LocalStream {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        match *self {}
+/* whether anything is at the name a local endpoint goes by. Opening a pipe takes one of its
+instances from the server, so a pipe is asked instead whether it has any, free or busy */
+pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
+    if !is_pipe(path) {
+        return path.exists();
     }
-
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match *self {}
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match *self {}
-    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let free = unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0;
+    free || io::Error::last_os_error().raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32)
 }
 
-pub(crate) async fn connect_local(_: &Path) -> io::Result<LocalStream> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the Codex app-server socket is not supported on Windows yet",
-    ))
-}
+/* Claude Code takes nothing on its inbox pipe here before a valid auth line */
+pub(crate) const INBOX_REQUIRES_AUTH: bool = true;
 
 /* a running program's file cannot be replaced here, so a new build takes a stop and a start */
 pub(crate) const REPLACES_PROCESS: bool = false;
