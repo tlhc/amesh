@@ -4256,10 +4256,33 @@ fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
     let payload = json!({"session_id": "listed-once", "cwd": sandbox.root});
     let peer_id = codex_hook_peer(&sandbox, &payload);
     let root = sandbox.root.to_str().unwrap().to_string();
-    sandbox.json(&["peer", "register", "--name", "s", "--peer-id", "s", "--path", &root], None);
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
     let ask = |text: &str| {
-        sandbox.json(&["peer", "ask", &peer_id, text, "--from-peer", "s", "--watch", "false"], None)
-            ["correlation_id"]
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -4280,7 +4303,10 @@ fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
     let times = |context: &str, text: &str| context.matches(text).count();
     let handed = context("hello");
     assert_eq!(
-        (times(&handed, "first question"), times(&handed, "second question")),
+        (
+            times(&handed, "first question"),
+            times(&handed, "second question")
+        ),
         (1, 1),
         "the Inbox hands both over and the list repeats neither:\n{handed}"
     );
@@ -4289,15 +4315,21 @@ fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
     );
     let steered = context(&delivered);
     assert_eq!(
-        (times(&steered, "first question"), times(&steered, "second question")),
-        (0, 1),
+        (
+            times(&steered, "first question"),
+            times(&steered, "second question")
+        ),
+        (0, 0),
         "the ask the prompt carries is not listed again:\n{steered}"
     );
     let later = context("next");
     assert_eq!(
-        (times(&later, "first question"), times(&later, "second question")),
-        (1, 1),
-        "open asks the context does not carry stay listed:\n{later}"
+        (
+            times(&later, "first question"),
+            times(&later, "second question")
+        ),
+        (0, 0),
+        "open asks the context does not carry are named:\n{later}"
     );
 }
 
@@ -4369,6 +4401,468 @@ fn a_session_start_hands_a_backlog_over_once() {
     );
     let text = look["result"]["content"][0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("the backlog question"), "the look brings the text back: {look}");
+}
+
+#[test]
+fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "reminder-context", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = send("alpha original");
+    let second = send("beta original");
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let initial = read("prompt", "");
+    assert_eq!(initial.matches("alpha original").count(), 1);
+    assert_eq!(initial.matches("beta original").count(), 1);
+    assert!(
+        !initial.contains(
+            "Rows that name only a correlation_id and from_peer are still-open asks shown earlier"
+        ),
+        "{initial}"
+    );
+    let named = read("prompt", "");
+    assert!(named.contains(&first) && named.contains(&second));
+    assert!(!named.contains("alpha original") && !named.contains("beta original"));
+    assert_eq!(
+        named
+            .matches("Rows that name only a correlation_id and from_peer are still-open asks shown earlier")
+            .count(),
+        1,
+        "{named}"
+    );
+    let rows = named.split_once("Pending asks:\n").unwrap().1;
+    let end = rows.find("\n]").unwrap() + 2;
+    let list: Value = serde_json::from_str(&rows[..end]).unwrap();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.as_object().unwrap().len() == 2));
+    for source in ["compact", "clear"] {
+        let restored = read("session", source);
+        assert_eq!(
+            restored.matches("alpha original").count(),
+            1,
+            "{source}: {restored}"
+        );
+        assert_eq!(
+            restored.matches("beta original").count(),
+            1,
+            "{source}: {restored}"
+        );
+        assert!(
+            restored.contains("context restored"),
+            "{source}: {restored}"
+        );
+        let next = read("prompt", "");
+        assert!(
+            !next.contains("alpha original") && !next.contains("beta original"),
+            "{next}"
+        );
+    }
+    for source in ["resume", "startup"] {
+        let resumed = read("session", source);
+        assert!(
+            resumed.contains(&first) && !resumed.contains("alpha original"),
+            "{source}: {resumed}"
+        );
+    }
+    let unseen = send("gamma original");
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let restored = read("session", "compact");
+    let rows = restored.split_once("Pending asks:\n").unwrap().1;
+    let end = rows.find("\n]").unwrap() + 2;
+    let list: Value = serde_json::from_str(&rows[..end]).unwrap();
+    let fresh = list.as_array().unwrap().iter().find(|a| a["correlation_id"] == unseen).unwrap();
+    assert_eq!(fresh["text"], "gamma original");
+    assert!(fresh.get("status").is_none(), "unseen asks are not restored: {fresh}");
+
+    send("delta original");
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let mixed = read("prompt", "");
+    assert!(mixed.contains(&first) && !mixed.contains("alpha original"), "{mixed}");
+    assert_eq!(mixed.matches("delta original").count(), 1, "{mixed}");
+    assert_eq!(
+        mixed.matches("Rows that name only a correlation_id and from_peer").count(),
+        1,
+        "{mixed}"
+    );
+}
+
+#[test]
+fn a_codex_prompt_reports_the_ask_it_carries() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "codex-carried", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "sender",
+            "--peer-id",
+            "sender",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "carried question",
+            "--from-peer",
+            "sender",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let read = |prompt: &str| {
+        let mut input = payload.clone();
+        input["prompt"] = json!(prompt);
+        let out = sandbox.run(&["hook", "prompt", "--backend", "codex"], Some(input));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let prompt = format!("<peer-message from=\"@sender\" to=\"@{peer_id}\" type=\"ask\" correlation-id=\"{cid}\">\ncarried question\n</peer-message>");
+    assert!(!read(&prompt).contains("carried question"));
+    let later = read("next");
+    assert!(
+        later.contains(&cid) && !later.contains("carried question"),
+        "{later}"
+    );
+}
+
+fn report_shown(sandbox: &Sandbox, peer_id: &str, session: &str, cid: &str) {
+    let body = json!({"peer_id": peer_id, "session_id": session, "correlation_ids": [cid]});
+    let (status, response) = hub_http(
+        &sandbox.bind,
+        "POST",
+        "/asks/shown",
+        Some(&body),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{response}");
+    let result: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(result["accepted"], json!([cid]), "{response}");
+}
+
+#[test]
+fn a_pi_hook_separates_reminders_from_delivery_and_reports_whole() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "pi-reminder", "cwd": sandbox.root});
+    let start = sandbox.json(
+        &["hook", "session", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    let peer_id = start["peer_id"].as_str().unwrap().to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = send("pi whole original");
+    let second = send("pi carried original");
+    let inbox = sandbox.json(
+        &["hook", "prompt", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    assert_eq!(inbox["inbox"].as_array().unwrap().len(), 2);
+    assert_eq!(inbox["whole"], json!([]));
+    assert!(!inbox["context"].as_str().unwrap().contains("Inbox:"));
+    assert_eq!(inbox["pending"], json!([]));
+    let lease = inbox["lease"].as_str().unwrap();
+    sandbox.json(&["peer", "settle", lease, "--peer-id", &peer_id], None);
+    let mut input = payload.clone();
+    input["carried"] = json!([second.clone()]);
+    let reminder = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input.clone()));
+    assert_eq!(reminder["whole"], json!([first.clone()]));
+    assert_eq!(reminder["pending"].as_array().unwrap().len(), 1);
+    let context = reminder["context"].as_str().unwrap();
+    assert!(
+        context.contains("pi whole original") && !context.contains("pi carried original"),
+        "{context}"
+    );
+    report_shown(&sandbox, &peer_id, "pi-reminder", &first);
+    let named = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input.clone()));
+    assert_eq!(named["whole"], json!([]));
+    assert_eq!(
+        named["pending"],
+        json!([{"correlation_id": first, "from_peer": "s"}])
+    );
+    let ctx = named["context"].as_str().unwrap();
+    assert_eq!(
+        ctx.matches("Rows that name only a correlation_id and from_peer")
+            .count(),
+        1,
+        "{ctx}"
+    );
+    assert!(
+        !ctx.contains("pi whole original") && !ctx.contains("pi carried original"),
+        "{ctx}"
+    );
+
+    let third = send("pi shown backlog");
+    report_shown(&sandbox, &peer_id, "pi-reminder", &third);
+    let backlog = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input));
+    assert_eq!(backlog["whole"], json!([]));
+    assert!(
+        backlog["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == &json!({"correlation_id": third, "from_peer": "s"}))
+    );
+    /* inbox is the original transport batch, deduplicated by record id in the extension
+    accept log; pending and whole are the reminder channel, filtered by shown. */
+    assert_eq!(backlog["inbox"][0]["correlation_id"], third);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    assert!(
+        !backlog["context"]
+            .as_str()
+            .unwrap()
+            .contains("pi shown backlog")
+    );
+}
+
+#[test]
+fn a_codex_compact_restores_an_open_named_ask() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "codex-compact", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "codex restore original",
+            "--from-peer",
+            "s",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "codex"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(
+        read("prompt", "").matches("codex restore original").count(),
+        1
+    );
+    let restored = read("session", "compact");
+    assert_eq!(
+        restored.matches("codex restore original").count(),
+        1,
+        "{restored}"
+    );
+    assert!(restored.contains("context restored"), "{restored}");
+    let next = read("prompt", "");
+    assert!(
+        next.contains(&cid) && !next.contains("codex restore original"),
+        "{next}"
+    );
+}
+
+#[test]
+fn a_shown_ask_in_the_inbox_is_named_or_restored_not_delivered_twice() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "shown-backlog", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let first = send("shown but still owed");
+    report_shown(&sandbox, &peer_id, "shown-backlog", &first);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    let ordinary = read("prompt", "");
+    assert!(
+        ordinary.contains(&first) && !ordinary.contains("shown but still owed"),
+        "{ordinary}"
+    );
+    assert!(!ordinary.contains("Inbox:"), "{ordinary}");
+    assert_eq!(inbox_count(&sandbox, &peer_id), 0);
+    let second = send("shown compact backlog");
+    report_shown(&sandbox, &peer_id, "shown-backlog", &second);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    let restored = read("session", "compact");
+    assert_eq!(
+        restored.matches("shown compact backlog").count(),
+        1,
+        "{restored}"
+    );
+    assert!(
+        restored.contains("context restored") && !restored.contains("Inbox:"),
+        "{restored}"
+    );
+    assert_eq!(inbox_count(&sandbox, &peer_id), 0);
+    let pending = sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    assert_eq!(pending["inbox"], json!([]));
+    assert!(
+        pending["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["correlation_id"] == second && a["open"] == true)
+    );
 }
 
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
