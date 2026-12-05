@@ -58,6 +58,10 @@ exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
 os.makedirs(os.path.dirname(exe))
 shutil.copy2(sys.argv[1], exe)
 hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3"]
+capture_hook = os.path.join(root, "capture_hook.py")
+with open(capture_hook, "w", encoding="utf-8") as f:
+    f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'stdin': sys.stdin.read()}) + '\\n')\n")
 started = []
 profiles = []
 
@@ -128,21 +132,46 @@ def peers(env):
         return []
 
 
-def stop_hub(env):
-    address = env["AMESH_BIND"]
+def program_of(pid):
+    """the program file a process runs: this run's copy of amesh sits in a directory of its own"""
+    if windows:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
+                             capture_output=True, text=True).stdout.strip()
+        return out or None
+    out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    for spelling in (exe, os.path.realpath(exe)):
+        if out.startswith(spelling):
+            return spelling
+    return out.split()[0] if out else None
+
+
+def same_file(a, b):
+    return bool(a and b) and os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def listening_pids(address):
     port = address.rsplit(":", 1)[1]
     if windows:
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
-        pids = [p[4] for p in (line.split() for line in out.splitlines())
+        return [p[4] for p in (line.split() for line in out.splitlines())
                 if len(p) >= 5 and p[1] == address and p[3] == "LISTENING"]
-    else:
-        pids = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-                              capture_output=True, text=True).stdout.split()
-    for pid in pids:
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-        except OSError:
-            pass
+    return subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                          capture_output=True, text=True).stdout.split()
+
+
+def stop_hub(env):
+    """stops the hub of a profile, the run's own copy and nothing else on its port, and waits for
+    the port to come free"""
+    address = env["AMESH_BIND"]
+    for pid in listening_pids(address):
+        if same_file(program_of(pid), exe):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and any(same_file(program_of(pid), exe) for pid in listening_pids(address)):
+        time.sleep(0.2)
 
 
 # amesh renders a peer message as <peer-message from="@a" to="@b" type="ask" correlation-id="..."
@@ -210,21 +239,38 @@ class Script:
         self.holds = {number: (threading.Event(), threading.Event()) for number in holds}
         self.lock = threading.Lock()
         self.rounds = set()
-        self.acked = {}
-        self.repeats = []
-        self.overlaps = []
+        self.handled = set()
+        self.duplicates = []
         self.steps = []
         self.searched = set()
         self.subjects = []
         self.outputs = []
         self.problems = []
 
+    def shown(self, new_text, side):
+        """the asks this input shows the model, each once, with any second showing noted"""
+        forms = {}
+        for cid, text, form in peer_asks(new_text):
+            forms.setdefault(cid, []).append((text, form))
+        fresh = {}
+        for cid, shows in forms.items():
+            where = "+".join(form for _, form in shows) + (" in a side request" if side else "")
+            if len(shows) > 1:
+                self.duplicates.append(f"{cid} shown {len(shows)} times in one input ({where})")
+            if cid in self.handled:
+                self.duplicates.append(f"{cid} shown again after the model had it ({where})")
+            elif not side:
+                fresh[cid] = shows[0][0]
+        return fresh
+
     def __call__(self, path, body):
         tools = offered_tools(body)
-        if not tools:
-            return Text("stub side answer")
         latest = latest_input(path, body)
         new_text = "\n".join(strings(latest))
+        if not tools:
+            with self.lock:
+                self.shown(new_text, side=True)
+            return Text("stub side answer")
         hold = None
         with self.lock:
             self.outputs += ["\n".join(strings(output)) for output in tool_outputs(path, latest)]
@@ -232,11 +278,8 @@ class Script:
                 if kind == "ack" and (cid, text) not in self.acks:
                     self.acks.append((cid, text))
                     self.subjects.append(f"ack {cid}")
-            for cid, (text, form) in dict((cid, (text, form)) for cid, text, form in peer_asks(new_text)).items():
-                if cid in self.acked:
-                    (self.overlaps if (self.acked[cid], form) == ("pending", "message") else self.repeats).append(cid)
-                    continue
-                self.acked[cid] = form
+            for cid, text in self.shown(new_text, side=False).items():
+                self.handled.add(cid)
                 self.subjects.append(f"ask {cid}")
                 self.steps.append(("amesh_ack", {"correlation_id": cid, "message": f"got {text}"}))
             for number in map(int, re.findall(r"\bround (\d+)\b", new_text)):
@@ -351,11 +394,10 @@ def snapshot(env):
 
 
 def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=True):
-    """the hub comes to owe the session nothing, each ask reached the model after it was sent and
-    was acked once with its own nonce, nothing came back after its ack, and the last round still
-    carries every earlier one and each ask (once, where it came as a peer message). Where asks
-    come as a hook's pending list (Codex between exec runs), the drainer may still hold the
-    record of an ask the list already closed, so only the open asks count there"""
+    """the hub comes to owe the session nothing, each ask reached the model after it was sent, was
+    shown to it once and acked once with its own nonce, and the last round still carries every
+    earlier one and each ask (once, where it came as a peer message; Codex between exec runs gets
+    them from its hooks' pending lists)"""
     # a drainer settles a record once it finds its receipt (a steered one on its next beat), so the
     # hub gets a while; anything delivered again meanwhile shows in the checks after it
     deadline = time.monotonic() + 30
@@ -363,16 +405,14 @@ def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=T
         rows = snapshot(env)
         row = next((row for row in rows.get("peers") or [] if row.get("peer_id") == peer_id), {})
         still_open = [a["correlation_id"] for a in rows.get("asks") or [] if a.get("open") and a.get("to_peer_id") == peer_id]
-        if (row.get("queued") == 0 or not as_message) and not still_open or time.monotonic() > deadline:
+        if row.get("queued") == 0 and not still_open or time.monotonic() > deadline:
             break
         time.sleep(0.5)
-    if as_message:
-        check(f"{host}: the hub owes the session nothing", row.get("queued") == 0 and not still_open,
-              f"queued {row.get('queued')}, open asks {still_open}")
-    else:
-        check(f"{host}: no ask to the session is left open", not still_open, str(still_open))
-        print(f"     {host}: the hub still queues {row.get('queued')} record(s) for the session")
+    check(f"{host}: the hub owes the session nothing", row.get("queued") == 0 and not still_open,
+          f"queued {row.get('queued')}, open asks {still_open}")
     requests = [entry for entry in model.requests() if isinstance(entry["body"], dict)]
+    check(f"{host}: the model was handed every ask the run sent", len(script.handled) >= len(asks),
+          f"{len(script.handled)} handled of {len(asks)}; the peer message or pending-list reader may not match")
     for ask in asks:
         cid, result = ask["cid"], ask.get("result") or {}
         check(f"{host}: ask {ask['label']} closes with the ack of its own nonce",
@@ -383,15 +423,11 @@ def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=T
         check(f"{host}: ask {ask['label']} reaches the model only after it was sent",
               bool(carrying) and carrying[0]["time"] >= ask["sent"],
               f"{len(carrying)} requests carry it")
-    doubled = [(entry["seq"], cid, n) for entry in requests for cid, n in asks_in(entry["body"]).items() if n > 1]
-    check(f"{host}: no request carries the same ask twice", not doubled, str(doubled[:5]))
-    check(f"{host}: no ask comes back as new after its ack", not script.repeats, str(script.repeats[:5]))
-    for cid in script.overlaps:
-        print(f"     {host}: {cid} came as a peer message after a hook had listed it and the model had acked it")
+    check(f"{host}: each ask is shown to the model once", not script.duplicates, "; ".join(script.duplicates[:6]))
     check(f"{host}: the model was offered every tool its script called", not script.problems, "; ".join(script.problems)[:600])
     last = next((entry["body"] for entry in reversed(requests) if f"round {last_round}" in json.dumps(entry["body"])), {})
     history, carried = json.dumps(last), asks_in(last)
-    missing = [n for n in range(1, last_round) if f"round {n}" not in history]
+    missing = [n for n in range(1, last_round) if not re.search(rf"\bround {n}\b", history)]
     kept = [ask["cid"] in asks_seen(last) and (carried.get(ask["cid"]) == 1 or not as_message) for ask in asks]
     check(f"{host}: round {last_round} still carries every earlier round and each ask"
           + (" once" if as_message else ""), not missing and all(kept), f"missing rounds {missing}, asks {carried}")
@@ -417,17 +453,43 @@ def start_claude(name, home, env, script, peer_id):
                 "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
     # -p has no one to ask for a tool's permission, so the three amesh tools a script calls are
     # allowed up front, and nothing else
+    # a hook of the run's own beside amesh's records what each UserPromptSubmit is handed: the
+    # prompt of a turn a peer message starts, or joins, is that message
+    env["HOOK_CAPTURE_FILE"] = os.path.join(root, f"{peer_id}-prompts.jsonl")
+    capture = {"hooks": [{"type": "command", "command": sys.executable, "args": [capture_hook]}]}
+    settings = {"crossSessionInbound": "accept", "hooks": {"UserPromptSubmit": [capture]}}
     process, lines, errors = start([claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                                    "--verbose", "--settings", json.dumps({"crossSessionInbound": "accept"}),
+                                    "--verbose", "--settings", json.dumps(settings),
                                     "--allowedTools", "mcp__amesh__amesh_whoami,mcp__amesh__amesh_ack,mcp__amesh__amesh_ask"], env)
     return model, process, Events(lines), errors
 
 
+def prompts_of(peer_id):
+    """the prompts UserPromptSubmit was handed in a Claude session of this run, in order"""
+    try:
+        with open(os.path.join(root, f"{peer_id}-prompts.jsonl"), encoding="utf-8") as f:
+            return [json.loads(json.loads(line)["stdin"]).get("prompt", "") for line in f]
+    except (OSError, ValueError):
+        return []
+
+
+def quit_claude(process):
+    """ends a stream-json session the way its user does, by closing its input, before anything
+    harder"""
+    process.stdin.close()
+    try:
+        process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    end(process)
+
+
 def claude_session():
     """eight rounds in one Claude Code session over stream-json: whoami after loading the tool
-    through ToolSearch, one ask while Claude is idle and one while a closing text is held"""
+    through ToolSearch, one ask while Claude is idle, one while a closing text is held and one
+    while a tool call is held"""
     home, env = profile_env("claude")
-    script = Script(whoami_rounds={1}, holds={4})
+    script = Script(whoami_rounds={1, 6}, holds={4, 6})
     host = start_claude("claude", home, env, script, "l2-claude")
     if not host:
         return
@@ -435,21 +497,24 @@ def claude_session():
     result = lambda event: event.get("type") == "result"
     asks, unfinished = [], []
 
-    def acked_turn(ask):
-        """waits for the hub to close the ask, then for the end of the turn that acked it"""
+    def acked_at(ask):
+        """waits for the hub to close the ask, then returns where the model's ack of it is"""
         await_ack(env, ask)
-        at = events.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
-                         and ask["cid"] in json.dumps(event), seconds=30)
-        return at is not None and events.wait(result, after=at, seconds=60) is not None
+        return events.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
+                           and ask["cid"] in json.dumps(event), seconds=30)
 
     for number in range(1, 9):
         sent_at = events.drain()
         send_user(process, f"round {number}")
+        busy = None
         hold = script.holds.get(number)
         if hold:
             holding, release = hold
-            if holding.wait(60):
-                asks.append(dict(send_ask(env, "l2-claude", "busy"), label=f"busy in round {number}"))
+            held = holding.wait(60)
+            check(f"claude: round {number}'s model call is held open", held)
+            if held:
+                busy = dict(send_ask(env, "l2-claude", f"busy-{number}"), label=f"busy in round {number}")
+                asks.append(busy)
                 time.sleep(1.5)
             release.set()
         end_at = events.wait(result, after=sent_at, seconds=90)
@@ -462,19 +527,32 @@ def claude_session():
         if number == 1:
             check("claude: the sender registers in the session's circle", register_sender(env).get("ok") is True)
         if number == 2:
-            asks.append(dict(send_ask(env, "l2-claude", "idle"), label="while Claude is idle"))
-            check("claude: an ask to an idle session is acked in a turn of its own", acked_turn(asks[-1]))
-        if hold and asks:
-            check("claude: the ask sent while busy is acked before the next round", acked_turn(asks[-1]))
+            idle = dict(send_ask(env, "l2-claude", "idle"), label="while Claude is idle")
+            asks.append(idle)
+            at = acked_at(idle)
+            check("claude: an ask to an idle session is acked in a turn of its own",
+                  at is not None and at > end_at and events.wait(result, after=at, seconds=60) is not None)
+        if busy:
+            at = acked_at(busy)
+            if number in script.whoami_rounds:
+                # a message that comes while a tool runs joins the turn after the tool's result
+                check(f"claude: the ask sent while round {number}'s tool call was held is acked in that turn",
+                      at is not None and sent_at < at < end_at)
+            else:
+                check(f"claude: the ask sent while round {number}'s closing text was held is acked before the next round",
+                      at is not None and at > sent_at and events.wait(result, after=at, seconds=60) is not None)
     check("claude: all eight rounds end with the scripted reply", not unfinished,
           f"rounds {unfinished}; last events {[event.get('type') for event in events.seen[-12:]]}; stderr {b''.join(errors)[-300:]}")
     sessions = {event.get("session_id") for event in events.seen if result(event)}
     check("claude: every turn stays in one session", len(sessions) == 1, str(sessions))
-    check("claude: whoami answers with the session's peer id", any("l2-claude" in output for output in script.outputs),
+    check("claude: whoami answers with the session's peer id", sum("l2-claude" in output for output in script.outputs) >= 2,
           str(script.outputs[:3])[:400])
+    prompts = prompts_of("l2-claude")
+    unprompted = [ask["label"] for ask in asks if not any(f'correlation-id="{ask["cid"]}"' in prompt for prompt in prompts)]
+    check("claude: each ask reached the model as the prompt of a UserPromptSubmit", not unprompted,
+          f"{unprompted}; prompts {[prompt[:60] for prompt in prompts]}")
     check_asks("claude", model, script, asks, "l2-claude", env, 8)
-    process.stdin.close()
-    end(process)
+    quit_claude(process)
     model.stop()
     stop_hub(env)
 
@@ -516,8 +594,10 @@ def codex_session():
 
     def exec_round(number):
         argv = [codex, "exec", "--remote", "unix://", "--json"] + (["resume", thread] if thread else []) + [f"round {number}"]
-        return subprocess.Popen(argv, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        process = subprocess.Popen(argv, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=not windows)
+        started.append(process)
+        return process
 
     for number in range(1, 7):
         # the thread stays loaded a while after a run, an ask can start a turn on it meanwhile, and
@@ -557,7 +637,8 @@ def codex_session():
             check("codex: the ask sent between runs is acked by the end of the next run",
                   (asks[0].get("result") or {}).get("open") is False, json.dumps(asks[0].get("result"))[:300])
         if hold and asks:
-            check("codex: the ask sent while busy is acked inside the same run", "amesh_ack" in out, out[-600:])
+            check("codex: the ask sent while busy is acked inside the same run",
+                  "amesh_ack" in out and asks[-1]["cid"] in out, out[-600:])
     check("codex: all six rounds end with the scripted reply", not unfinished,
           f"{unfinished}; server stderr {b''.join(server_errors)[-300:]}")
     for ask in asks:
@@ -693,8 +774,10 @@ def start_codex_live(name, env, script, peer_id, codex_home):
     with open(os.path.join(codex_home, "config.toml"), "a", encoding="utf-8") as f:
         f.write("".join(f'\n[mcp_servers.amesh.tools.{tool}]\napproval_mode = "approve"\n'
                         for tool in ("amesh_whoami", "amesh_ack", "amesh_ask")))
-    server, _, server_errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
     socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
+    check(f"{name}: the App Server socket path fits an AF_UNIX address", len(os.path.realpath(socket_path).encode()) < 100,
+          f"{len(os.path.realpath(socket_path).encode())} bytes: {os.path.realpath(socket_path)}")
+    server, _, server_errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not os.path.exists(socket_path) and server.poll() is None:
         time.sleep(0.2)
@@ -756,7 +839,8 @@ def codex_live_session():
                 done_at = client.wait(completed, after=started_at)
                 check("codex live: that turn acks the ask", done_at is not None and "amesh_ack" in turn_text(started_at, done_at))
         if hold and asks:
-            check("codex live: the ask sent while busy is acked inside the same turn", "amesh_ack" in turn_text(sent_at, end_at))
+            check("codex live: the ask sent while busy is acked inside the same turn",
+                  "amesh_ack" in turn_text(sent_at, end_at) and asks[-1]["cid"] in turn_text(sent_at, end_at))
     check("codex live: all six rounds end with the scripted reply", not unfinished,
           f"rounds {unfinished}; last messages {[m.get('method') for m in client.seen[-10:]]}; "
           f"server stderr {b''.join(server_errors)[-300:]}")
@@ -815,8 +899,18 @@ def claude_asks_codex():
           back_at is not None and (cid, f"got {nonce}") in claude_script.acks,
           f"acks {claude_script.acks}; last events {[event.get('type') for event in events.seen[-8:]]}")
     check("s3: Claude's turn for the answer ends", back_at is not None and events.wait(result, after=back_at) is not None)
-    process.stdin.close()
-    end(process)
+    check("s3: each ask and ack is shown to each model once", not codex_script.duplicates and not claude_script.duplicates,
+          "; ".join(codex_script.duplicates + claude_script.duplicates)[:600])
+    deadline = time.monotonic() + 30
+    owed = {}
+    while time.monotonic() < deadline:
+        owed = {row.get("peer_id"): row.get("queued") for row in snapshot(env).get("peers") or []
+                if row.get("peer_id") in ("l2-codex-s3", "l2-claude-s3")}
+        if owed and all(queued == 0 for queued in owed.values()):
+            break
+        time.sleep(0.5)
+    check("s3: the hub owes neither session anything", bool(owed) and all(queued == 0 for queued in owed.values()), str(owed))
+    quit_claude(process)
     end(client.process)
     end(server)
     codex_model.stop()
@@ -930,7 +1024,8 @@ def opencode_session():
     for number in range(1, 7):
         argv = [opencode, "run", "--server", url, "--format", "json"] + (["-s", session] if session else []) + [f"round {number}"]
         process = subprocess.Popen(argv, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
+                                   stderr=subprocess.PIPE, start_new_session=not windows)
+        started.append(process)
         hold = script.holds.get(number)
         if hold:
             holding, release = hold
@@ -957,7 +1052,8 @@ def opencode_session():
             asks.append(dict(send_ask(env, peer_id, "idle"), label="while the session is idle"))
             await_ack(env, asks[-1])
         if hold and asks:
-            check("opencode: the ask sent while busy is acked inside the same run", "amesh_ack" in out, out[-600:])
+            check("opencode: the ask sent while busy is acked inside the same run",
+                  "amesh_ack" in out and asks[-1]["cid"] in out, out[-600:])
     check("opencode: all six rounds end with the scripted reply", not unfinished,
           f"{unfinished}; server stderr {b''.join(server_errors)[-300:]}")
     for ask in asks:
@@ -977,12 +1073,36 @@ try:
             {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex, "pi": pi_session, "opencode": opencode_session}[host]()
         except Exception as error:  # a spike that breaks reports, and the next host still runs
             check(f"the {host} spike runs to its end", False, repr(error))
+    def leftovers():
+        """processes still running the run's copy of amesh"""
+        if windows:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '"
+                                  + exe.replace("'", "''") + "' } | ForEach-Object { $_.ProcessId }"],
+                                 capture_output=True, text=True).stdout.split()
+            return out
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        return [line.split(None, 1)[0] for line in out.splitlines()
+                if any(line.split(None, 1)[-1].startswith(spelling) for spelling in (exe, os.path.realpath(exe)))]
+
+    for process in started:
+        end(process)
+    for env in profiles:
+        stop_hub(env)
+    deadline = time.monotonic() + 30
+    while leftovers() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    left = leftovers()
+    check("nothing of the run's amesh outlives the hosts and hubs", not left,
+          "; ".join(f"{pid}: {program_of(pid)}" for pid in left))
+    for pid in left:
+        subprocess.run(["taskkill", "/PID", pid, "/F"] if windows else ["kill", "-9", pid], capture_output=True)
 finally:
     for process in started:
         end(process)
     for env in profiles:
         stop_hub(env)
-    if failures:
+    if failures or os.environ.get("AMESH_NATIVE_KEEP"):
         print(f"kept {root}: each host's model record and amesh state are there")
     else:
         shutil.rmtree(root, ignore_errors=True)
