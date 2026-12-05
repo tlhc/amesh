@@ -83,6 +83,8 @@ codex --remote unix:// -C "$PWD" resume --last
 
 Pass `-C "$PWD"` to both, since App Server starts in `/`. `amesh setup codex --peer-id ID` pins the name for both MCP and hooks.
 
+A thread admits one turn at a time. While a turn amesh started is running on the thread, `codex exec --remote unix:// … resume <id>` cannot start another one and exits with `already has an active turn`; wait for that turn to end and run the command again, or open a new thread. The native check retries the round on that message (`tests/native_hosts.py`, `codex_session`).
+
 ### OpenCode v2
 
 ```bash

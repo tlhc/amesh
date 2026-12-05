@@ -37,6 +37,25 @@ One-page snapshot of the hub in `src/hub/mod.rs`. CLI flags: `amesh --help`. MCP
   - `failed: true` marks the ask failed, and the asker's copy reads `[failed] <message>`
   - a second ack whose message or `failed` differs from the first is 409
 
+## Reminders
+
+How a host is reminded of an ask it has not answered yet. The host-side rendering lives in `src/cli/mod.rs` (`hook`, `pending_reminder`); the pi extension is `src/cli/pi_hook.js`.
+
+- An ask's text is given whole once, where it is delivered: the hook lists it with `text`, the inbox record carries it, or the host's own transport hands it to the model. Every later reminder names it as `{correlation_id, from_peer}` only, and a list that names asks that way adds one shared instruction (`OPEN_ASK_REMINDER`). There is no length threshold, no preview and no second full copy.
+- `shown` is evidence that the text reached the host's current input or a native entry. It is not an acknowledgement: it neither closes the ask nor retires its transport, and the record is settled, acked and expired exactly as before. The hub keeps it in memory per peer (`shown: HashMap<String, HashSet<String>>`), only for the peer's current `session_id`, and reports it on each pending row as `shown`.
+  - `POST /asks/shown` with `{peer_id, session_id, correlation_ids}` records the ids that are still open and belong to that peer and session; anything else is ignored and the reply lists what was `accepted` (`shown_asks`).
+  - Claude Code and Codex report it from their hook: the ids this output printed whole, plus the ones the prompt carried (`hook` in `src/cli/mod.rs`, `printed` and `carried`).
+  - Pi reports it from the extension once native evidence exists: a steered record whose marker is in the session's current branch (`Verify`, `MarkerIn` over `buildContextEntries`), or a custom message whose own entry landed (the presentation id in its `details`, never sent to the model).
+- A compaction or a clear drops what the model held, so the text is given whole once more with a restore annotation (`status`: `still-open old ask: context restored after compaction or clear; not a new assignment`).
+  - Claude Code and Codex restore on `SessionStart` whose `source` is `compact` or `clear` (`hook`). Codex only runs that hook for the sources its group's matcher names, so `amesh setup codex` writes `startup|resume|clear|compact` (`CODEX_SESSION_START_MATCHER`) and `setup codex --from` moves an older group to it.
+  - Pi restores on `session_compact`. A compaction inside a running chain steers the restored context into it (`deliverAs: "steer"`); the primer and the restored asks are sent as one native message when the primer is missing, because pi's queue drains one steer at a time and a separate primer would reach the model alone.
+- An ask belongs to a session. When a peer registers again under the same name with another session (a new Claude session, Claude `/clear`, pi `new_session`), the hub closes the asks the old session still owed, failed and `closed_by: "hub"`, and the asker's copy reads `[failed] amesh: recipient's session was replaced under the same name` (the `replaced` branch in `src/hub/mod.rs`, `close_open_asks`). A new session is therefore not shown the old one's asks.
+- Accepted costs and edges:
+  - `shown` lives in hub memory, so a hub restart forgets it and the next reminder gives the text once more.
+  - A host that kept an ask's own message through a compaction shows the original and the restored copy side by side.
+  - On Pi, a steer the user had already queued can make the restored context arrive one sampling after the compaction retry.
+  <!-- TODO(job-ffedb8a8): name how a Codex hook line is written for Windows, where the session shell (PowerShell) runs it. -->
+
 ## Jobs
 
 - `POST /jobs` with `assigned_peer` creates a dispatched job:

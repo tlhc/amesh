@@ -10,6 +10,28 @@ model call is held open, and the model acks each ask once with the nonce its sen
 from a Claude Code session to a Codex thread and back. The checks read what each host sent the
 model, the host's own events and the hub's state. Exit status 0 when every check holds; after a
 failure the run's directory stays for a look.
+
+Rules a scenario follows, each of them something a review has had to catch:
+
+- Take the window a reminder is looked for in (`last_seq`) before `send_ask`, never after: a host
+  can run its whole turn, reminder and all, before the command that sends the ask returns.
+- Decide that something never appeared after the last round, over the whole request body: what is
+  new in a request (`latest_input`) starts after the last assistant message, so a message kept in
+  history or a reminder that arrives a round later is not in it.
+- Match a row field by field, with the values of `correlation_id` and `from_peer`: a row that only
+  carries the right keys is not the same row.
+- Read "one list" per `Pending asks` block, not per request. A request carries one instruction per
+  list whose rows name an ask that way; Claude Code renders a Stop reason twice, so a request can
+  hold the same list twice.
+- Keep the host's behaviour apart from amesh's: a compaction keeps some messages, and a session
+  replacement closes what the old session still owed. A hub restart is neither, and no check may
+  pass because it looks like one.
+- A script subclass that overrides `Script.shown` must not take `self.lock`: the call already runs
+  under it. Serialize a whole call with a lock of its own (`HoldingScript.call_lock`).
+- Name a scenario's own classes after its host (`CodexAutoCompactScript`, `LifecycleScript`), so
+  two scenarios that grow side by side keep their names.
+- Wait for a host to be ready on the host's own report (`mcpServerStatus/list`, `hooks/list`, a
+  socket it created), never on a sleep.
 """
 import base64
 import json
