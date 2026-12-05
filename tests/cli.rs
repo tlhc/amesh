@@ -208,6 +208,149 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     );
 }
 
+/* an installation from before the compact source keeps its program but takes the trigger the
+upgrade writes, and its trust follows the trigger the hook now runs on */
+#[test]
+fn setup_from_takes_the_compact_source_and_its_trust() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let handler = |program: &str| {
+        json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10})
+    };
+    let trust = |program: &str, matcher: &str| {
+        let mut handler = handler(program);
+        handler["async"] = json!(false);
+        let identity = json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler("/old dir/amesh")]}]}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let key = format!("{}:session_start:0:0", hooks_path.display());
+    fs::write(
+        codex.join("config.toml"),
+        format!("[hooks.state.\"{key}\"]\ntrusted_hash = \"{}\"\n", trust("/old dir/amesh", old)),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!("startup|resume|clear|compact"), "{after}");
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{after}"
+    );
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let written = config["hooks"]["state"][&key]["trusted_hash"].as_str().unwrap();
+    let moved = format!("'{}' hook session --backend=codex", new.display());
+    let mut moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
+    moved_handler["async"] = json!(false);
+    let identity = json!({"matcher": "startup|resume|clear|compact", "event_name": "session_start", "hooks": [moved_handler]});
+    assert_eq!(
+        written,
+        format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&identity).unwrap())),
+        "{config}"
+    );
+}
+
+/* a SessionStart group that also holds another program's hook keeps its trigger through an
+upgrade: the trigger decides when that hook runs, and its approval named that trigger */
+#[test]
+fn setup_from_leaves_a_shared_codex_trigger_alone() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| {
+        json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10})
+    };
+    let other = json!({"type": "command", "command": "/usr/bin/true", "timeout": 5});
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity = json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh("/old dir/amesh"), other.clone()]}]}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks_path.display());
+    fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n",
+            key(0),
+            trust(&amesh("/old dir/amesh"), old),
+            key(1)
+        ),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!(old), "{after}");
+    assert_eq!(group["hooks"][1], other, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some("sha256:other"),
+        "{config}"
+    );
+    let moved = amesh(new.to_str().unwrap());
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved, old).as_str()),
+        "{config}"
+    );
+}
+
 /* setup --from moves a hook Claude Code takes as program and words by its program alone:
 the words, the timeout and every other field stay, and another program's hook stays whole */
 #[test]
