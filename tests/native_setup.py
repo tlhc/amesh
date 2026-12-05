@@ -16,19 +16,24 @@ relies on:
 - setup --from moves every entry to another copy of amesh in the same form, and the trust it
   keeps for each Codex hook is the trust a fresh setup from that copy writes;
 - on Windows a program path cmd.exe would expand is refused before setup writes anything, and
-  only where a hook line has to name it.
+  only where a hook line has to name it;
+- a real Codex (hooks/list over its app-server) trusts amesh's hooks after setup, and keeps a
+  hook the user approved and turned off approved and off when setup or uninstall moves it,
+  while a hook never approved stays so.
 Commands write to files, so a child that holds an output open cannot keep this script waiting.
 Exit status 0 when every check holds.
 """
 import ctypes
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.request
@@ -306,6 +311,69 @@ def stop_hub():
     return listening_pid() is None
 
 
+def codex_native(shim):
+    """the vendor binary npm's codex shim runs on Windows, so the run stops the real server"""
+    if not windows or not shim:
+        return None, None
+    bin_root = os.path.dirname(shim)
+    for package, triple in (("@openai/codex-win32-x64", "x86_64-pc-windows-msvc"),
+                            ("@openai/codex-win32-arm64", "aarch64-pc-windows-msvc")):
+        program = os.path.join(bin_root, "node_modules", package, "vendor", triple, "bin", "codex.exe")
+        if os.path.exists(program):
+            managed_root = os.path.realpath(os.path.join(bin_root, "node_modules", "@openai", "codex"))
+            return program, {"CODEX_MANAGED_PACKAGE_ROOT": managed_root, "CODEX_MANAGED_BY_NPM": "1"}
+    return None, None
+
+
+def codex_hooks(codex_home):
+    """the hooks a real Codex lists with their trust, from one app-server run over stdio:
+    initialize, initialized, then hooks/list; None when no answer comes"""
+    shim = shutil.which("codex") or shutil.which("codex.cmd") or shutil.which("codex.exe")
+    if not shim:
+        return None
+    program, extra = codex_native(shim)
+    server = subprocess.Popen([program or shim, "--disable", "plugins", "app-server"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=dict(env, CODEX_HOME=codex_home, **(extra or {})), cwd=work)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in server.stdout], daemon=True).start()
+
+    def send(message):
+        server.stdin.write((json.dumps(message) + "\n").encode())
+        server.stdin.flush()
+
+    def answer(number):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                message = json.loads(lines.get(timeout=1))
+            except (queue.Empty, ValueError):
+                continue
+            if message.get("id") == number:
+                return message
+        return None
+
+    try:
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "amesh-test", "version": "1"}}})
+        if not answer(1):
+            return None
+        send({"method": "initialized"})
+        send({"id": 2, "method": "hooks/list", "params": {"cwds": [work]}})
+        reply = answer(2) or {}
+        data = reply.get("result", {}).get("data")
+        return None if data is None else [hook for entry in data for hook in entry.get("hooks", [])]
+    finally:
+        server.stdin.close()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            if windows:
+                subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"], capture_output=True)
+            else:
+                server.kill()
+            server.wait(timeout=10)
+
+
 try:
     for round_ in ("once", "twice"):
         for host, peer in (("claude-code", "win-claude"), ("codex", "win-codex")):
@@ -389,10 +457,50 @@ try:
             claude = handlers(read_json(paths(bare)["claude"]), "SessionStart")
             check(f"Claude Code alone takes a program under {directory}, no shell reading it",
                   code == 0 and any(h.get("command") == program for h in claude), f"exit {code}, {err[-300:]}")
+    approved = {"type": "command", "command": "approved-and-turned-off", "timeout": 5}
+    unapproved = {"type": "command", "command": "never-approved", "timeout": 5}
+    for action in ("setup", "uninstall"):
+        base = os.path.join(root, f"codex-{action}")
+        os.makedirs(base)
+        codex_home = os.path.join(base, ".codex")
+        run([exe, "setup", "codex", "--home", base, "--peer-id", "win-codex"])
+        hooks_file = os.path.join(codex_home, "hooks.json")
+        hooks = read_json(hooks_file)
+        hooks["hooks"]["UserPromptSubmit"] += [{"hooks": [approved]}, {"hooks": [unapproved]}]
+        write(hooks_file, json.dumps(hooks))
+        listed = codex_hooks(codex_home) or []
+        user = next((h for h in listed if h.get("command") == approved["command"]), {})
+        with open(os.path.join(codex_home, "config.toml"), "a", encoding="utf-8") as config:
+            config.write(f"\n[hooks.state.{json.dumps(user.get('key', ''))}]\n"
+                         f"trusted_hash = {json.dumps(user.get('currentHash', ''))}\nenabled = false\n")
+        before = {h.get("command"): (h.get("trustStatus"), h.get("enabled")) for h in codex_hooks(codex_home) or []}
+        argv = [exe, action, "codex", "--home", base] + (
+            ["--peer-id", "win-codex"] if action == "setup" else ["--apply", "true"])
+        code, _, err = run(argv)
+        after = codex_hooks(codex_home)
+        states = {h.get("command"): (h.get("trustStatus"), h.get("enabled")) for h in after or []}
+        mine = [h for h in after or [] if exe in h.get("command", "")]
+        check(f"a real Codex lists the hooks around {action}", after is not None and code == 0
+              and before.get(approved["command"]) == ("trusted", False), f"exit {code} {err[-200:]} before {before}")
+        check(f"after {action} Codex keeps the user's approved hook approved and off",
+              states.get(approved["command"]) == ("trusted", False), json.dumps(states, ensure_ascii=False))
+        check(f"after {action} the hook never approved has no trust",
+              (states.get(unapproved["command"]) or ("?",))[0] not in ("trusted", "?"), json.dumps(states, ensure_ascii=False))
+        if action == "setup":
+            check("a real Codex trusts amesh's three hooks after setup",
+                  len(mine) == 3 and all(h.get("trustStatus") == "trusted" for h in mine),
+                  json.dumps(mine, ensure_ascii=False)[:600])
+        else:
+            check("a real Codex lists no amesh hook after uninstall", not mine, json.dumps(mine, ensure_ascii=False)[:600])
 finally:
     check("the hub this run started is stopped", stop_hub())
-    shutil.rmtree(root, ignore_errors=True)
-    check("the run's files are removed", not os.path.exists(root))
+    # a process Windows is still tearing down holds its files open for a moment
+    deadline = time.monotonic() + 10
+    while os.path.exists(root) and time.monotonic() < deadline:
+        shutil.rmtree(root, ignore_errors=True)
+        time.sleep(0.5 if os.path.exists(root) else 0)
+    check("the run's files are removed", not os.path.exists(root),
+          str([os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs][:5]))
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
 sys.exit(1 if failures else 0)
