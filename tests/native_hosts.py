@@ -1367,8 +1367,11 @@ def pi_lifecycle_session():
         return events.wait(settled, after=at, seconds=seconds) if at is not None else None
 
     def put_off(label):
-        """an ask whose text leaves the model to put it off, open after its run"""
-        ask = dict(send_ask(env, peer, label), label=label, after=last_seq(model))
+        """an ask whose text leaves the model to put it off, open after its run. The window its
+        reminders are looked for in opens before the ask goes out: the host may run its turn,
+        reminder and all, before the command that sends the ask returns"""
+        after = last_seq(model)
+        ask = dict(send_ask(env, peer, label), label=label, after=after)
         asks.append(ask)
         return ask
 
