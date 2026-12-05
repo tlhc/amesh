@@ -3080,6 +3080,36 @@ await test("manual compaction appends restored asks and only the missing primer 
   }
 });
 
+for (const [reason, willRetry] of [["overflow", true], ["threshold", false]]) {
+  await test(`a ${reason} compaction steers its missing primer and restored ask as one entry`, async () => {
+    const state = VerifySession();
+    state.ctx.isIdle = () => false;
+    const instance = VerifyInstance(state);
+    let ask;
+    try {
+      await verifyStarted(state, instance);
+      const peer = ReminderPeer(instance);
+      ask = TakeAsk(peer, `${reason} together`);
+      instance.messages.length = 0;
+      await instance.handlers.get("session_compact")({ reason, willRetry }, state.ctx);
+      assert.equal(instance.messages.length, 1, "one-at-a-time steering must deliver both in the next message");
+      const { message, options } = instance.messages[0];
+      assert.deepEqual(options, { deliverAs: "steer" });
+      assert.equal(message.customType, "amesh", "the restored primer remains recognizable later");
+      assert.match(message.content, /you are .* in circle/);
+      assert.match(message.content, /Pending asks:/);
+      assert.match(message.content, new RegExp(`${reason} together`));
+      assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "steer itself is not presentation evidence");
+      state.history.push({ type: "custom_message", ...message });
+      await instance.handlers.get("agent_end")({}, state.ctx);
+      assert.equal(PendingFor(peer, ask.correlation_id).shown, true, "the single combined native entry is evidence");
+    } finally {
+      if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+      await instance.handlers.get("session_shutdown")({}, state.ctx);
+    }
+  });
+}
+
 await test("an Esc-cleared steer is reinjected and enters the session exactly once", async () => {
   const state = VerifySession();
   const instance = VerifyInstance(state);

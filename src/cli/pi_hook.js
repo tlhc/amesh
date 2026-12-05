@@ -1653,22 +1653,23 @@ export default function AmeshHooks(pi) {
       within a running chain steer the restored context into its next model call. */
       const continuing = event.willRetry || (event.reason === "threshold" && ctx.isIdle?.() === false);
       const options = continuing ? { deliverAs: "steer" } : { triggerTurn: false };
-      if (!primerHeld) {
-        const boundary = /\n(?:Pending asks|Inbox):/;
-        const line = String(result.context || "").split(boundary)[0];
-        if (line.trim()) {
-          pi.sendMessage({ customType: "amesh", content: line, display: true }, options);
-        }
-      }
-      /* the asks the hook named whole come back inside result.context's Pending asks section,
-      the same format the model sees in any other host; the hub is told they are shown only
-      after the entry is in the session */
+      const context = String(result.context || "").split(/\nInbox:/)[0];
+      const pendingAt = context.indexOf("\nPending asks:");
+      const primer = pendingAt < 0 ? context : context.substring(0, pendingAt);
       const whole = Array.isArray(result.whole) ? result.whole : [];
-      const restore = String(result.context || "").split(/\n(?:Inbox):/)[0];
-      const pendingAt = restore.indexOf("\nPending asks:");
-      if (whole.length && pendingAt >= 0) {
-        const restoreContent = restore.substring(pendingAt + 1);
-        pi.sendMessage(WholeMessage("amesh-restore", restoreContent, whole), options);
+      const restore = whole.length && pendingAt >= 0 ? context.substring(pendingAt + 1) : "";
+      /* pi normally drains one steer at a time: placing the primer ahead of the restored
+      asks would make the retry sample before it saw the asks. Keep them in one native
+      message when continuing, without overtaking anything already in pi's queue. */
+      if (continuing && !primerHeld && primer.trim() && restore) {
+        pi.sendMessage(WholeMessage("amesh", context, whole), options);
+      } else {
+        if (!primerHeld && primer.trim()) {
+          pi.sendMessage({ customType: "amesh", content: primer, display: true }, options);
+        }
+        if (restore) {
+          pi.sendMessage(WholeMessage("amesh-restore", restore, whole), options);
+        }
       }
       Verify(ctx);
       await WaitShown();
