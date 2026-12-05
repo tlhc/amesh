@@ -1694,6 +1694,15 @@ def codex_resume_deferred():
             out, err = process.communicate()
         return out.decode(errors="replace"), err.decode(errors="replace")
 
+
+    def report_hub(stage):
+        # Use the HTTP reads directly: a diagnostic must not launch a hub that went away.
+        pids = [pid for pid in listening_pids(env["AMESH_BIND"]) if same_file(program_of(pid), exe)]
+        state = snapshot(env)
+        row = next((row for row in peers(env) if row.get("peer_id") == peer), {})
+        print(f"     {name}: hub {stage}: pids {pids}, epoch {state.get('hub_epoch')}, "
+              f"peer session {row.get('session_id')}, row {json.dumps(row, ensure_ascii=False)}", flush=True)
+
     try:
         if not thread:
             return
@@ -1735,10 +1744,12 @@ def codex_resume_deferred():
               bool(round_turn) and bool(delivered) and all(codex_model_turn(entry) == round_turn for entry in delivered),
               f"turn {round_turn}, requests {[e['seq'] for e in delivered]}")
         session = session_of(env, peer)
+        report_hub("before stopping App Server")
         # End the server so resume actually reloads the persisted thread instead of
         # merely attaching another client to one that is already loaded.
         end(client.process)
         end(server)
+        report_hub("after stopping App Server")
         socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
         server, _, errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
         deadline = time.monotonic() + 30
@@ -1754,9 +1765,11 @@ def codex_resume_deferred():
         if ready is None:
             return
         client = ready
+        report_hub("before exec resume")
         after = last_seq(model)
         resumed = exec_round(3)
         out, err = finish(resumed)
+        report_hub("after exec resume")
         reported = next((json.loads(line).get("thread_id") for line in out.splitlines() if line.startswith("{")
                          and json.loads(line).get("thread_id")), None)
         check(f"{name}: resume completes the same thread with the same session id",
