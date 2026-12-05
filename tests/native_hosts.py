@@ -1000,12 +1000,28 @@ def start_codex_live(name, env, script, peer_id, codex_home, thread_config=None)
                                                           "version": "0"}})
     check(f"{name}: the App Server takes a client through the proxy", "result" in answer, str(answer)[:300])
     client.send({"method": "initialized", "params": {}})
+    print(f"     {name}: hooks before the thread: {hooks_report(client, {'cwds': [work]})}", flush=True)
     answer = client.request("thread/start", {"cwd": work, **({"config": thread_config} if thread_config else {})})
     thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
     check(f"{name}: a thread starts", thread is not None, str(answer)[:300])
+    print(f"     {name}: hooks of the thread: {hooks_report(client, {'threadId': thread})}", flush=True)
     ready = mcp_tools_ready(client, thread, "amesh", "amesh_whoami")
     check(f"{name}: the thread's amesh MCP server is connected and offers its tools", ready.get("ready"), str(ready)[:400])
     return model, server, server_errors, client, thread
+
+
+def hooks_report(client, params):
+    """what the App Server says of its hooks: each one's event, trust and matcher, and the
+    discovery's warnings and errors, in one line for a CI log (the whole answer is in the
+    client's event log)"""
+    answer = client.request("hooks/list", params, seconds=20)
+    entries = (answer.get("result") or {}).get("data")
+    if entries is None:
+        return f"no answer: {str(answer)[:200]}"
+    hooks = [f"{hook.get('eventName')}:{hook.get('trustStatus')}:{hook.get('matcher')}"
+             for entry in entries for hook in entry.get("hooks") or []]
+    trouble = [str(item)[:160] for entry in entries for item in (entry.get("warnings") or []) + (entry.get("errors") or [])]
+    return f"{hooks}; warnings and errors {trouble}"
 
 
 def mcp_tools_ready(client, thread, server, tool, seconds=60):

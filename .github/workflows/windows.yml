@@ -59,17 +59,21 @@ jobs:
           claude --version
           pi --version
       - name: Agent hosts against a scripted model
+        id: hosts
         if: ${{ !cancelled() }}
         timeout-minutes: 20
-        env:
-          AMESH_NATIVE_ROOT: ${{ runner.temp }}\l2
-        run: python tests/native_hosts.py target\debug\amesh.exe
+        shell: pwsh
+        # the run stays where it always was, under TEMP: a Codex socket path there is what the
+        # AF_UNIX limit was sized for, and a failed run is kept for the upload below
+        run: |
+          "temp=$env:TEMP" >> $env:GITHUB_OUTPUT
+          python tests/native_hosts.py target\debug\amesh.exe
       - name: Keep the host run that failed
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-hosts-run
-          path: ${{ runner.temp }}\l2
+          path: ${{ steps.hosts.outputs.temp }}\amxh-*
           if-no-files-found: ignore
           retention-days: 7
       - name: Unit tests on Windows
