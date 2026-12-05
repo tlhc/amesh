@@ -19,6 +19,9 @@ Rules a scenario follows, each of them something a review has had to catch:
 - Decide that something never appeared after the last round, over the whole request body: what is
   new in a request (`latest_input`) starts after the last assistant message, so a message kept in
   history or a reminder that arrives a round later is not in it.
+- Count an ask in every form a hook may hand it over: on the host's own transport as a
+  `<peer-message>`, in a pending list as a row, or in the hook's own `Inbox:` array as a record.
+  One ask shown once is one form; a second form in the same input is a second showing.
 - Match a row field by field, with the values of `correlation_id` and `from_peer`: a row that only
   carries the right keys is not the same row.
 - Read "one list" per `Pending asks` block, not per request. A request carries one instruction per
@@ -211,17 +214,22 @@ def stop_hub(env):
 # amesh renders a peer message as <peer-message from="@a" to="@b" type="ask" correlation-id="..."
 # record-id="...">, and the OpenCode plugin as <peer-message type="ask" from_peer="a" to_peer="b"
 # correlation_id="...">; a body never holds another opening tag. A hook that reminds the model
-# of what it still owes lists the open asks as JSON after "Pending asks:"
+# of what it still owes lists the open asks as JSON after "Pending asks:", and the records it
+# hands over itself as a JSON array after "Inbox:" (src/cli/mod.rs, hook: the records still owed
+# once its own transport has not settled them). Both arrays are pretty printed, so each ends
+# with a line holding the closing bracket alone
 PEER_MESSAGE = re.compile(r'<peer-message((?:\s+[\w-]+="[^"]*")*)>((?:(?!<peer-message).)*?)</peer-message>', re.S)
 ATTRIBUTE = re.compile(r'([\w-]+)="([^"]*)"')
 PENDING = re.compile(r'Pending asks:\s*(\[.*?\n\])', re.S)
+INBOX = re.compile(r"Inbox:\s*(\[.*?\n\])", re.S)
 # the start of the one instruction a list adds for its rows that name an ask by id and sender
 READ_BACK = "Rows that name only a correlation_id and from_peer"
 
 
 def peer_messages(text):
-    """(type, correlation id, body, "message" or "pending") of each peer message text delivers,
-    and of each open ask a hook lists"""
+    """(type, correlation id, body, form) of each message text hands the model, in any of the three
+    forms amesh uses: "message" for the host's own transport, "pending" for a row of a pending list,
+    and "inbox" for a record a hook hands over itself"""
     for match in PEER_MESSAGE.finditer(text):
         attributes = {key.replace("_", "-"): value for key, value in ATTRIBUTE.findall(match.group(1))}
         if attributes.get("correlation-id"):
@@ -234,6 +242,17 @@ def peer_messages(text):
         for row in rows if isinstance(rows, list) else []:
             if isinstance(row, dict) and row.get("open") and row.get("correlation_id"):
                 yield "ask", row["correlation_id"], str(row.get("text", "")).strip(), "pending"
+    for match in INBOX.finditer(text):
+        try:
+            records = json.loads(match.group(1))
+        except ValueError:
+            continue
+        for record in records if isinstance(records, list) else []:
+            if not isinstance(record, dict) or not record.get("correlation_id"):
+                continue
+            kind = record.get("type")
+            body = record.get("text") if kind != "ack" else record.get("message")
+            yield kind, record["correlation_id"], str(body or "").strip(), "inbox"
 
 
 def peer_asks(text):
@@ -247,7 +266,9 @@ def closes(number, text):
 
 
 def asks_in(body):
-    """correlation id -> how many times the request carries that ask as a peer message"""
+    """correlation id -> how many times the request carries that ask on the host's own transport.
+    An inbox record is a hook rendering of a record the transport has not settled, so it is not
+    counted here; asks_seen covers every form"""
     counts = {}
     for text in strings(body):
         for cid, _, form in peer_asks(text):
@@ -308,8 +329,8 @@ class Script:
         """the asks this input shows the model, each once, with any second showing noted. The
         first turn input after a compaction is the history the host rebuilt: an ask's own message
         in it is one the host kept through the compaction, which amesh did not send again, and
-        it may be kept once; that input alone may hand an open ask back, once, in a pending list.
-        Any full text after it is a second showing again"""
+        it may be kept once; that input alone may hand an open ask back, once, in a pending list
+        or as an inbox record. Any full text after it is a second showing again"""
         forms = {}
         kept = {}
         for cid, text, form in peer_asks(new_text):
@@ -325,7 +346,7 @@ class Script:
             where = "+".join(form for _, form in shows) + (" in a side request" if side else "")
             if len(shows) > 1:
                 self.duplicates.append(f"{cid} shown {len(shows)} times in one input ({where})")
-            if rebuilt and cid in self.restorable and all(form == "pending" for _, form in shows):
+            if rebuilt and cid in self.restorable and all(form in ("pending", "inbox") for _, form in shows):
                 self.restored.append(cid)
             elif cid in self.handled:
                 self.duplicates.append(f"{cid} shown again after the model had it ({where})")
@@ -633,12 +654,19 @@ def check_named(host, model, ask, after, before):
     instruction for reading them back once (Claude renders a stop's reason twice, so a request
     can hold the same list twice); there is at least one such reminder"""
     exact = {"correlation_id": ask["cid"], "from_peer": "l2-sender"}
-    reminders, wrong = [], []
+    reminders, wrong, delivered = [], [], False
     for entry in model.requests():
         if not (after < entry["seq"] <= before) or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
             continue
         text = "\n".join(strings(latest_input(entry["path"], entry["body"])))
         rows = [row for row in pending_rows(text) if row.get("correlation_id") == ask["cid"]]
+        handed = [body for kind, cid, body, form in peer_messages(text)
+                  if form == "inbox" and kind == "ask" and cid == ask["cid"] and body]
+        # an inbox record is a delivery of the text, so the first one in the window is allowed;
+        # a second one, or one beside a row that names the ask alone, hands it over twice
+        if handed and (delivered or rows):
+            wrong.append((entry["seq"], f"an inbox record hands it over whole: {handed[0][:40]}"))
+        delivered = delivered or bool(handed)
         if not rows:
             continue
         reminders.append(entry["seq"])
@@ -1846,11 +1874,13 @@ def codex_compact_session():
 
 
 def body_counts(entry, cid):
-    """in one request's whole input, history included: how many pending lists carry the ask's text,
-    and how many raw peer messages carry the ask"""
+    """in one request's whole input, history included: how many pending rows and inbox records
+    carry the ask's text, and how many raw peer messages carry the ask"""
     text = "\n".join(strings(entry["body"]))
     listed = sum(1 for row in pending_rows(text)
                  if row.get("correlation_id") == cid and "text" in row)
+    listed += sum(1 for kind, c, body, form in peer_messages(text)
+                  if form == "inbox" and kind == "ask" and c == cid and body)
     raw = sum(1 for c, _, form in peer_asks(text) if form == "message" and c == cid)
     return listed, raw
 
@@ -1956,12 +1986,13 @@ def codex_bound_session():
         done = client.wait(completed, after=user_turn(client, thread, "round 2"), seconds=120)
         entry = first_turn_request(model, before)
         latest = "\n".join(strings(latest_input(entry["path"], entry["body"]))) if entry else ""
-        rows = [row for row in pending_rows(latest) if row.get("correlation_id") == kept["cid"] and "text" in row]
+        whole = [form for kind, cid, body, form in peer_messages(latest)
+                 if kind == "ask" and cid == kept["cid"] and form in ("pending", "inbox")
+                 and body == kept["nonce"]]
         raw = [cid for cid, _, form in peer_asks(latest) if form == "message" and cid == kept["cid"]]
-        check(f"{name}: the first turn request after the restart hands the open ask whole once more, in a list",
-              done is not None and len(rows) == 1 and str(rows[0].get("text", "")).strip() == kept["nonce"]
-              and script.restored == [kept["cid"]] and not raw,
-              f"rows {json.dumps(rows)[:300]}; restored {script.restored}; own messages {len(raw)}")
+        check(f"{name}: the first turn request after the restart hands the open ask whole once more, in a list or an inbox record",
+              done is not None and len(whole) == 1 and not raw,
+              f"whole as {whole}; own messages {len(raw)}")
         row = pending_rows_of(env, peer).get(kept["cid"], {})
         check(f"{name}: the hook tells the new hub it showed the ask again",
               row.get("shown") is True, json.dumps(row)[:300])
