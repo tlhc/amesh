@@ -2301,7 +2301,7 @@ pub(crate) fn pi_extension_build() -> &'static str {
 its persist; exec keeps the pid and closes the port and the state lock for the new image */
 fn restart_on(path: &Path) {
     eprintln!("amesh: {} was replaced, restarting on it", path.display());
-    let error = crate::sys::replace_process(path, c"serve");
+    let error = crate::sys::replace_process(path, "serve");
     eprintln!(
         "amesh: cannot restart on {}: {error}; serving on",
         path.display()

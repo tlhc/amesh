@@ -394,23 +394,6 @@ fn inject_claude_inbox_connect_times_out() {
 }
 
 #[test]
-fn open_capped_append_truncates_over_cap() {
-    let dir = std::env::temp_dir().join(format!("amesh-logcap-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("serve.log");
-    fs::write(&path, vec![b'x'; LOG_CAP as usize + 1]).unwrap();
-    let mut file = open_capped_append(&path).unwrap();
-    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
-    file.write_all(b"after\n").unwrap();
-    file.flush().unwrap();
-    assert_eq!(fs::read(&path).unwrap(), b"after\n");
-    fs::write(&path, b"keep").unwrap();
-    let _ = open_capped_append(&path).unwrap();
-    assert_eq!(fs::read(&path).unwrap(), b"keep");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn cap_log_zeroes_oversize_on_a_live_append_handle() {
     let dir = std::env::temp_dir().join(format!("amesh-logcap-live-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();

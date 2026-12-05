@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io;
@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::Duration;
 
 /* a stream to a socket file, for a caller on the runtime */
@@ -50,8 +50,11 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
     }
 }
 
-/* a child started from this command leaves the session of its starter */
-pub(crate) fn detach(command: &mut Command) {
+/* Starts the command so that it outlives this process and leaves its session. Some is the
+child, to watch and to reap; None would mean the start went through another process and no
+handle on the new one came back, which Unix never needs. Either way an error is a start that
+failed, and only /health tells that the program came up */
+pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>> {
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -60,6 +63,7 @@ pub(crate) fn detach(command: &mut Command) {
             Ok(())
         });
     }
+    command.spawn().map(Some)
 }
 
 /* whether this platform can put another program in a running process's place */
@@ -68,21 +72,29 @@ pub(crate) const REPLACES_PROCESS: bool = true;
 /* Puts the program at the path in this process's place, with one argument, and returns only
 when that failed. A bare execv: execvp hands a file it cannot load to the shell, which then
 replaces the caller, and std's exec resets SIGPIPE for the whole process before it tries */
-pub(crate) fn replace_process(path: &Path, argument: &CStr) -> io::Error {
-    match CString::new(path.as_os_str().as_bytes()) {
-        Ok(program) => {
+pub(crate) fn replace_process(path: &Path, argument: &str) -> io::Error {
+    match (
+        CString::new(path.as_os_str().as_bytes()),
+        CString::new(argument),
+    ) {
+        (Ok(program), Ok(argument)) => {
             let args = [program.as_ptr(), argument.as_ptr(), std::ptr::null()];
             unsafe { libc::execv(program.as_ptr(), args.as_ptr()) };
             io::Error::last_os_error()
         }
-        Err(error) => io::Error::new(io::ErrorKind::InvalidInput, error),
+        (Err(error), _) | (_, Err(error)) => io::Error::new(io::ErrorKind::InvalidInput, error),
     }
 }
 
-/* the file at the path by device and inode: cargo install renames a new file over it and
-keeps the build's mtime, while a rewrite in place keeps the inode and goes unnoticed */
-pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+/* which file a path names, by device and inode: cargo install renames a new file over it
+and keeps the build's mtime, while a rewrite in place keeps the inode and goes unnoticed */
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileId(u64, u64);
+
+pub(crate) fn file_identity(path: &Path) -> Option<FileId> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| FileId(meta.dev(), meta.ino()))
 }
 
 /* size and mtime join the inode the restart watches, so a rewrite in place, which keeps
@@ -115,6 +127,28 @@ pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
         && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/* The process that started this one. Unix gives an orphan to another parent, so the starter
+is gone once this process has a parent other than the one it started with */
+pub(crate) struct Starter(u32);
+
+/* The starter its token names, or else this process's parent now. None would mean that the
+platform cannot watch a starter at all: a starter already gone is one whose gone() is true */
+pub(crate) fn watch_starter(named: Option<&str>) -> Option<Starter> {
+    Some(Starter(
+        named
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(std::os::unix::process::parent_id),
+    ))
+}
+
+impl Starter {
+    pub(crate) fn gone(&self) -> bool {
+        std::os::unix::process::parent_id() != self.0
+    }
+}
+
+/* the parent's process id, a number to show; whether the parent is still there is Starter's
+question */
 pub(crate) fn parent_id() -> Option<u32> {
     Some(std::os::unix::process::parent_id())
 }

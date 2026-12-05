@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -361,7 +361,7 @@ fn bind_occupied(addr: SocketAddr, budget: Duration) -> bool {
     TcpStream::connect_timeout(&addr, budget.min(Duration::from_millis(100))).is_ok()
 }
 
-fn spawn_serve() -> Result<Child> {
+fn spawn_serve() -> Result<Option<Child>> {
     let exe = std::env::current_exe()?;
     let file = state_file();
     let dir = match file.parent() {
@@ -369,7 +369,7 @@ fn spawn_serve() -> Result<Child> {
         _ => PathBuf::from("."),
     };
     fs::create_dir_all(&dir)?;
-    let log = open_capped_append(&dir.join("serve.log"))?;
+    let log = crate::sys::open_capped_append(&dir.join("serve.log"), LOG_CAP)?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .current_dir(&dir)
@@ -377,8 +377,7 @@ fn spawn_serve() -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
-    crate::sys::detach(&mut cmd);
-    Ok(cmd.spawn()?)
+    Ok(crate::sys::spawn_detached(&mut cmd)?)
 }
 
 fn remaining(deadline: Instant) -> Duration {
@@ -405,14 +404,20 @@ fn ensure_daemon() {
             break;
         }
         /* a hub that ended at startup is not coming, unless another one took the port */
-        if matches!(child.try_wait(), Ok(Some(_))) && !bind_occupied(addr, remaining(deadline)) {
+        if child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            && !bind_occupied(addr, remaining(deadline))
+        {
             break;
         }
         std::thread::sleep(remaining(deadline).min(Duration::from_millis(50)));
     }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    if let Some(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 fn mcp(raw: &[String]) -> Result<()> {
@@ -432,7 +437,9 @@ fn mcp(raw: &[String]) -> Result<()> {
     /* an App Server can name the thread before any tool call; without one, the first tool
     call's _meta names it */
     let probing = Arc::new(AtomicBool::new(
-        deferred && codex_thread_env().is_none() && crate::bridge::app_server_socket().exists(),
+        deferred
+            && codex_thread_env().is_none()
+            && crate::sys::local_endpoint_exists(&crate::bridge::app_server_socket()),
     ));
     let identity = Arc::new(Mutex::new(if deferred { None } else { claimed.clone() }));
     let nonce = format!("amesh:bind:{}", uuid::Uuid::new_v4().simple());
@@ -752,14 +759,13 @@ fn resolve_registered_peer(derived: &str, cwd: &Path, backend: &str) -> String {
     {
         return derived.into();
     }
-    let path = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let path = crate::sys::canonical(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let matches: Vec<&Value> = arr
         .iter()
         .filter(|p| {
             p["backend"] == backend && {
                 let raw = p["path"].as_str().unwrap_or("");
-                Path::new(raw)
-                    .canonicalize()
+                crate::sys::canonical(raw)
                     .map(|c| c == path)
                     .unwrap_or_else(|_| Path::new(raw) == path)
             }
@@ -992,7 +998,7 @@ fn derived_peer_id(path: &Path, backend: &str) -> String {
 }
 
 fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = crate::sys::program("git")
         .current_dir(cwd)
         .args(["rev-parse", "--git-common-dir"])
         .stdin(Stdio::null())
@@ -1013,7 +1019,7 @@ fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(candidate)
     };
-    Some(abs.canonicalize().unwrap_or(abs))
+    Some(crate::sys::canonical(&abs).unwrap_or(abs))
 }
 
 /* the circle hashes the directory that holds .git, which is the directory itself before
@@ -1023,7 +1029,7 @@ pub(crate) fn project_circle(path: &Path) -> String {
     let root = match git_common_dir(path) {
         Some(dir) if dir.ends_with(".git") => dir.parent().unwrap_or(&dir).to_path_buf(),
         Some(dir) => dir,
-        None => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        None => crate::sys::canonical(path).unwrap_or_else(|_| path.to_path_buf()),
     };
     let hex = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
     format!("project-{}", &hex[..12])
@@ -1222,7 +1228,7 @@ fn peer(raw: &[String]) -> Result<Value> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("attach requires a filename")?;
-            let encoded = Command::new("base64")
+            let encoded = crate::sys::program("base64")
                 .stdin(fs::File::open(path)?)
                 .output()?;
             if !encoded.status.success() {
@@ -1691,7 +1697,7 @@ fn home(args: &Args) -> Result<PathBuf> {
         .cloned()
         .or_else(|| crate::sys::home_dir()?.into_os_string().into_string().ok())
         .ok_or("HOME is unset; supply --home")?;
-    Ok(PathBuf::from(path).canonicalize()?)
+    Ok(crate::sys::canonical(PathBuf::from(path))?)
 }
 
 fn configured_profile(args: &Args, key: &str) -> Option<PathBuf> {
@@ -1828,7 +1834,7 @@ fn doctor(args: &Args) -> Result<Value> {
         if backend == Backend::OpenCode {
             runtime["path"] = json!(path);
             runtime["version"] = (move || -> io::Result<std::process::Output> {
-                let mut child = Command::new("opencode")
+                let mut child = crate::sys::program("opencode")
                     .arg("--version")
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -1935,7 +1941,7 @@ pub(crate) fn gc_candidates(
         return out;
     };
     let runtime = drainer_dir(state);
-    let runtime = if fs::canonicalize(dir).is_ok_and(|real| real == runtime) {
+    let runtime = if crate::sys::canonical(dir).is_ok_and(|real| real == runtime) {
         dir.to_path_buf()
     } else {
         runtime
@@ -2280,7 +2286,7 @@ fn read_optional(path: &Path) -> Result<String> {
 /* a symlinked config, as in a dotfiles checkout, is written through to its target, even a
 target that does not exist yet; a file that exists keeps its mode, a new one is private */
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| match fs::read_link(path) {
+    let path = crate::sys::canonical(path).unwrap_or_else(|_| match fs::read_link(path) {
         Ok(link) => path.parent().unwrap_or(Path::new("")).join(link),
         Err(_) => path.to_path_buf(),
     });
@@ -2301,7 +2307,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &path)
+            crate::sys::replace_file(&temporary, &path)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -2409,8 +2415,8 @@ pub(crate) fn refresh_opencode_plugin() -> Result<()> {
         return Ok(());
     };
     let configured = Path::new(&executable);
-    let current = std::env::current_exe()?.canonicalize()?;
-    if !configured.is_absolute() || configured.canonicalize().ok() != Some(current) {
+    let current = crate::sys::canonical(std::env::current_exe()?)?;
+    if !configured.is_absolute() || crate::sys::canonical(configured).ok() != Some(current) {
         return Ok(());
     }
     let build = serde_json::to_string(&crate::hub::own_build())?;
@@ -2504,7 +2510,7 @@ fn setup(args: &Args) -> Result<()> {
                 let mut profile = codex_profile(args, &root);
                 if configured_profile(args, "CODEX_HOME").is_some() {
                     fs::create_dir_all(&profile)?;
-                    profile = profile.canonicalize()?;
+                    profile = crate::sys::canonical(&profile)?;
                 }
                 install_hooks(&profile.join("hooks.json"), backend, &executable, peer_id)?;
                 println!("installed {backend} hooks under {}", profile.display());
@@ -3433,7 +3439,7 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     /* taken first, so a binary replaced before the first connect is not the one named, and a
     parent that dies before the drainer parks is still told apart from the one that started it */
     crate::hub::own_build();
-    started_parent();
+    starter();
     let args = Args::parse(raw, &["peer-id", "backend"])?;
     args.count(0, 0)?;
     let raw_backend = args.get("backend", Backend::ClaudeCode.as_str());
@@ -3607,14 +3613,11 @@ const DRAINER_PARENT: &str = "AMESH_DRAINER_PARENT";
 /* the process that started this drainer. The spawner names itself, so one that died even
 before the drainer ran is still noticed; a drainer started by hand takes its parent as it
 starts */
-fn started_parent() -> Option<u32> {
-    static PARENT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *PARENT.get_or_init(|| {
-        std::env::var(DRAINER_PARENT)
-            .ok()
-            .and_then(|pid| pid.parse().ok())
-            .or_else(crate::sys::parent_id)
-    })
+fn starter() -> Option<&'static crate::sys::Starter> {
+    static STARTER: std::sync::OnceLock<Option<crate::sys::Starter>> = std::sync::OnceLock::new();
+    STARTER
+        .get_or_init(|| crate::sys::watch_starter(std::env::var(DRAINER_PARENT).ok().as_deref()))
+        .as_ref()
 }
 
 /* nothing reaches a thread that takes no direct input, so the drainer has let go of the hub
@@ -3629,7 +3632,7 @@ async fn park_drainer(peer_id: &str, served: &str) {
     let beat = Duration::from_secs(env_secs("AMESH_WS_BEAT_SECS", 10));
     loop {
         tokio::time::sleep(beat).await;
-        if crate::sys::parent_id().is_some_and(|now| Some(now) != started_parent()) {
+        if starter().is_some_and(crate::sys::Starter::gone) {
             return;
         }
         let taken = request("GET", "/peers", None).is_ok_and(|peers| {
@@ -3741,7 +3744,9 @@ async fn drain_peer(
 leaves nobody to report it, so the outer path checks the same liveness the frame path does */
 fn target_gone(target: &DrainTarget, peer_id: &str) -> bool {
     match target {
-        DrainTarget::ClaudeInbox(socket) => !claude_inbox_path(socket).exists(),
+        DrainTarget::ClaudeInbox(socket) => {
+            !crate::sys::local_endpoint_exists(claude_inbox_path(socket))
+        }
         DrainTarget::CodexAppServer => peer_identity(peer_id).is_ok_and(|row| {
             row["session_id"].as_str().unwrap_or("").is_empty() && codex_thread_env().is_none()
         }),
@@ -3962,7 +3967,7 @@ async fn hook_ws_once(
                     ask_id: ask_id.map(str::to_string),
                 };
                 if let DrainTarget::ClaudeInbox(socket) = target {
-                    if !claude_inbox_path(socket).exists() {
+                    if !crate::sys::local_endpoint_exists(claude_inbox_path(socket)) {
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
@@ -4006,7 +4011,7 @@ async fn hook_ws_once(
                 }
                 cap_log(&drainer_file(&drainer_dir(&state_file()), peer_id, "log"));
                 if let DrainTarget::ClaudeInbox(socket) = target {
-                    if !claude_inbox_path(socket).exists() {
+                    if !crate::sys::local_endpoint_exists(claude_inbox_path(socket)) {
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
@@ -4125,7 +4130,7 @@ fn announce_runtime_peer(
     claimed: Option<&str>,
     thread: Option<&str>,
 ) -> Option<String> {
-    let path = cwd.canonicalize().ok()?;
+    let path = crate::sys::canonical(cwd).ok()?;
     let circle = std::env::var("AMESH_CIRCLE")
         .ok()
         .filter(|value| !value.is_empty())
@@ -4160,7 +4165,7 @@ fn hook_ws_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn drainer_dir(state: &Path) -> PathBuf {
-    let real = fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
+    let real = crate::sys::canonical(state).unwrap_or_else(|_| state.to_path_buf());
     if let Some(name) = real.file_name().filter(|name| *name != "state.db") {
         let mut name = name.to_os_string();
         name.push(".drainers");
@@ -4187,7 +4192,7 @@ fn legacy_stamp_socket(path: &Path) -> Option<String> {
     let socket = lines.next()?;
     let pid = lines.next()?.trim().parse().ok()?;
     (lines.next().is_none()
-        && Path::new(socket.strip_prefix("uds:").unwrap_or(socket)).exists()
+        && crate::sys::local_endpoint_exists(claude_inbox_path(socket))
         && !crate::sys::pid_confirmed_dead(pid))
     .then(|| socket.to_owned())
 }
@@ -4238,20 +4243,12 @@ pub(crate) fn cap_runtime_logs(dir: &Path) {
     }
 }
 
-fn open_capped_append(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    if file.metadata()?.len() > LOG_CAP {
-        file.set_len(0)?;
-    }
-    Ok(file)
-}
-
 fn hook_ws_log(peer_id: &str) -> Stdio {
     let dir = drainer_dir(&state_file());
     if fs::create_dir_all(&dir).is_err() {
         return Stdio::null();
     }
-    open_capped_append(&drainer_file(&dir, peer_id, "log"))
+    crate::sys::open_capped_append(&drainer_file(&dir, peer_id, "log"), LOG_CAP)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null())
 }
@@ -4319,7 +4316,7 @@ fn spawn_peer_ws(peer_id: &str, backend: Backend) -> Option<Child> {
         .ok()
 }
 
-/* the spawner names itself in the drainer's environment, where started_parent reads it */
+/* the spawner names itself in the drainer's environment, where starter reads it */
 fn drainer_command(executable: &Path, peer_id: &str, backend: Backend) -> Command {
     let mut command = Command::new(executable);
     command
@@ -4331,7 +4328,7 @@ fn drainer_command(executable: &Path, peer_id: &str, backend: Backend) -> Comman
             "--backend",
             backend.as_str(),
         ])
-        .env(DRAINER_PARENT, std::process::id().to_string());
+        .env(DRAINER_PARENT, crate::sys::starter_token());
     command
 }
 
@@ -4621,9 +4618,7 @@ fn hook(raw: &[String]) -> Result<()> {
         .as_str()
         .filter(|cwd| !cwd.is_empty())
         .ok_or("hook requires cwd")?;
-    let path = Path::new(path)
-        .canonicalize()
-        .map_err(|error| format!("cwd {path}: {error}"))?;
+    let path = crate::sys::canonical(path).map_err(|error| format!("cwd {path}: {error}"))?;
     let circle = std::env::var("AMESH_CIRCLE")
         .ok()
         .filter(|v| !v.is_empty())

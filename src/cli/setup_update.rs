@@ -10,9 +10,8 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
     let owned = |path: &str| {
         path == from
             || (Path::new(path).is_absolute()
-                && Path::new(from)
-                    .canonicalize()
-                    .is_ok_and(|old| Path::new(path).canonicalize().is_ok_and(|path| path == old)))
+                && crate::sys::canonical(from)
+                    .is_ok_and(|old| crate::sys::canonical(path).is_ok_and(|path| path == old)))
     };
     for &backend in runtimes {
         match backend {
@@ -68,7 +67,7 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
             }
             Backend::Codex => {
                 let configured = configured_profile(args, "CODEX_HOME")
-                    .map(|path| path.canonicalize().unwrap_or(path));
+                    .map(|path| crate::sys::canonical(&path).unwrap_or(path));
                 for codex in config_dirs(root.join(".codex"), configured)
                     .into_iter()
                     .rev()

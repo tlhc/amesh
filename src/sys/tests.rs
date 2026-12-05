@@ -2,10 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /* The words that give a line away when it reaches for one platform: a call or a type of its
-own, or a switch between platforms. This looks for these words and nothing else: a comment
-that carries one is reported too, and a name broken over two lines is not. */
+own, a call whose result differs between platforms (a canonical path, a rename over a file,
+a program started by a name written out), or a switch between platforms. This looks for these
+words and nothing else: a comment that carries one is reported too, a name broken over two
+lines is not, and a program named through a variable is not either. */
 fn platform_named(line: &str) -> Option<&'static str> {
-    const CALLS: [&str; 9] = [
+    const CALLS: [&str; 12] = [
+        "canonicalize(",
+        "fs::rename",
+        "Command::new(\"",
         "libc::",
         "use libc",
         "unix::",
@@ -78,4 +83,44 @@ fn the_platform_is_named_only_in_sys() {
         named.len(),
         named.join("\n")
     );
+}
+
+/* a hub started in the background has to outlive the terminal of the agent that started it */
+#[cfg(unix)]
+#[test]
+fn a_detached_child_leads_a_session_of_its_own() {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("sleep");
+    command
+        .arg("5")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = super::spawn_detached(&mut command)
+        .unwrap()
+        .expect("Unix hands back the child");
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    let session = unsafe { libc::getsid(pid) };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(session, pid, "the child leads a session of its own");
+}
+
+#[test]
+fn open_capped_append_truncates_over_cap() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("amesh-logcap-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("serve.log");
+    let cap = super::open_capped_append;
+    fs::write(&path, vec![b'x'; 9]).unwrap();
+    let mut file = cap(&path, 8).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    file.write_all(b"after\n").unwrap();
+    file.flush().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"after\n");
+    fs::write(&path, b"keep").unwrap();
+    let _ = cap(&path, 8).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+    let _ = fs::remove_dir_all(&dir);
 }
