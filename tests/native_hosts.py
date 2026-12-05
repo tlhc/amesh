@@ -1956,6 +1956,10 @@ def codex_bound_session():
         # the ask the old thread left open belongs to it: the hub closes it, so no round of the
         # new thread may ack it on the old model's behalf. What the old thread showed twice was
         # reported by its own settlement; the new thread's report must speak only for itself
+        # what the old thread showed twice is its own finding: it is reported here, before the
+        # new thread's account starts
+        check(f"{name}: the old thread is shown the second ask once", not script.duplicates,
+              "; ".join(script.duplicates))
         with script.lock:
             script.deferred = []
             script.duplicates = []
@@ -1964,6 +1968,14 @@ def codex_bound_session():
         b_after = last_seq(model)
         print(f"     {name}: boundary 2: moved {moved['cid']} {moved['nonce']}, the new thread's requests start after "
               f"{b_after}", flush=True)
+        # the old thread's whole input, its history included: the second ask's own message is one
+        # record, so a second copy in a later request is a repeated delivery
+        counted = [(entry["seq"],) + body_counts(entry, moved["cid"]) for entry in model.requests()
+                   if after < entry["seq"] <= b_after and entry["path"] in ROUTES
+                   and isinstance(entry["body"], dict)]
+        over = [row for row in counted if row[2] > 1]
+        check(f"{name}: no request of the old thread carries the second ask's message twice", not over,
+              f"{{seq: (lists, messages)}} over {over[:4]}; counted {counted[:6]}")
         second = codex_start_thread(name, env, codex_home, watch=watch)
         check(f"{name}: a new thread can take the peer's name", second is not None,
               "the second App Server never took a client")
