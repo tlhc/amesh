@@ -1659,6 +1659,10 @@ fn windows_codex_program_word_uses_a_safe_short_alias() {
         crate::sys::windows_program_word(long, |_| Some(long.into())).as_deref(),
         Some(r"& 'C:\my tools\工作\amesh.exe'")
     );
+    assert_eq!(
+        crate::sys::windows_program_word(long, |_| Some(r"~\AMESH.EXE".into())).as_deref(),
+        Some(r"& 'C:\my tools\工作\amesh.exe'")
+    );
 }
 
 #[test]
@@ -1667,6 +1671,7 @@ fn windows_codex_program_word_quotes_powershell_literals() {
         (r"C:\it's & tools\amesh.exe", r"& 'C:\it''s & tools\amesh.exe'"),
         (r"C:\100%\wow!\amesh.exe", r"& 'C:\100%\wow!\amesh.exe'"),
         (r"C:\it’s\‘tools’\amesh.exe", r"& 'C:\it’’s\‘‘tools’’\amesh.exe'"),
+        (r"C:\‚tools‛\amesh.exe", r"& 'C:\‚‚tools‛‛\amesh.exe'"),
     ] {
         assert_eq!(
             crate::sys::windows_program_word(program, |_| None).as_deref(),
@@ -1678,6 +1683,42 @@ fn windows_codex_program_word_quotes_powershell_literals() {
         );
     }
     assert!(crate::sys::windows_program_word(r#"C:\"bad\amesh.exe"#, |_| None).is_none());
+}
+
+#[test]
+fn windows_codex_program_word_rejects_home_expansion() {
+    assert!(
+        crate::sys::windows_program_word(r"~\tools\amesh.exe", |_| {
+            panic!("a home-relative path must be rejected before lookup")
+        }).is_none()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_legacy_cmd_codex_hook_moves_to_the_new_shell_form() {
+    let old = r"C:\old tools\amesh.exe";
+    let handler = json!({
+        "type": "command",
+        "command": r#""C:\old tools\amesh.exe" hook session --backend=codex --peer-id="peer-1""#
+    });
+    assert_eq!(
+        hook_line::amesh_program(&handler, "session", Backend::Codex).as_deref(),
+        Some(old)
+    );
+    let moved = hook_line::moved(
+        &handler,
+        "session",
+        Backend::Codex,
+        |path| path == old,
+        r"C:\bin\amesh.exe",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        moved,
+        r"C:\bin\amesh.exe hook session --backend=codex --peer-id=peer-1"
+    );
 }
 
 /* setup, migration and uninstall recognise the invocation form they write */

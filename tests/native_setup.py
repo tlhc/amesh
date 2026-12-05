@@ -171,9 +171,9 @@ def claude_hook(program, subcommand, peer):
 def codex_program(line):
     """read the program of a Codex hook (including legacy quoted cmd lines for ownership tests)"""
     if windows:
-        quoted = re.match(r"^& '((?:[^'‘’]|''|‘‘|’’)*)'(?: |$)", line)
+        quoted = re.match(r"^& '((?:[^'‘’‚‛]|''|‘‘|’’|‚‚|‛‛)*)'(?: |$)", line)
         if quoted:
-            return quoted[1].replace("''", "'").replace("‘‘", "‘").replace("’’", "’")
+            return quoted[1].replace("''", "'").replace("‘‘", "‘").replace("’’", "’").replace("‚‚", "‚").replace("‛‛", "‛")
         if line.startswith('"'):
             return line[1:].split('"', 1)[0] if '"' in line[1:] else None
         return line.split(" ", 1)[0] or None
@@ -197,8 +197,8 @@ def codex_hook_shape(handler, program, subcommand, peer):
     if not line.endswith(suffix) or not codex_names(handler, program):
         return False
     word = line[:-len(suffix)]
-    bare = all(c.isalnum() or c in "\\/:._-~" for c in word)
-    literal = bool(re.fullmatch(r"& '((?:[^'‘’]|''|‘‘|’’)*)'", word))
+    bare = bool(word) and not word.startswith("~") and all(c.isalnum() or c in "\\/:._-~" for c in word)
+    literal = bool(re.fullmatch(r"& '((?:[^'‘’‚‛]|''|‘‘|’’|‚‚|‛‛)*)'", word))
     return (bare or literal) and handler == {"type": "command", "command": line, "timeout": 10}
 
 
@@ -585,7 +585,7 @@ try:
     foreign_kept("through uninstall")
 
     if windows:
-        for index, directory in enumerate(("100%", "wow!", "it's & tools")):
+        for index, directory in enumerate(("100%", "wow!", "it's & tools", "quotes ‚‛")):
             program = install(directory)
             copies.append(program)
             base = os.path.join(root, f"special-home-{index}")
@@ -606,7 +606,8 @@ try:
             if not line.startswith("& "):
                 # The volume may supply short names for every path used here. Exercise the
                 # literal fallback in the actual shell as well, without changing its policy.
-                literal = "& '" + program.replace("'", "''") + f"' hook session --backend=codex --peer-id={peer}"
+                quoted = "".join(c * 2 if c in "'‘’‚‛" else c for c in program)
+                literal = "& '" + quoted + f"' hook session --backend=codex --peer-id={peer}"
                 code, out, err = run_codex_hook(literal, payload(f"special-session-{index}"))
                 check(f"the PowerShell literal under {directory} also runs", codex_hook_ran(code, out),
                       f"exit {code}, line {literal!r}, {err[-300:]}")

@@ -35,14 +35,16 @@ pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/* PowerShell's CharTraits.cs IsSingleQuote treats all five as single quote delimiters. */
 #[cfg(any(windows, test))]
 fn powershell_quote(c: char) -> bool {
-    matches!(c, '\'' | '\u{2018}' | '\u{2019}')
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
 }
 
 #[cfg(any(windows, test))]
 fn windows_bare_word(text: &str) -> bool {
     !text.is_empty()
+        && !text.starts_with('~')
         && text
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-' | '~'))
@@ -56,7 +58,10 @@ pub(crate) fn windows_program_word(
     text: &str,
     short_path: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    if text.is_empty() || text.chars().any(|c| c == '"' || c.is_control()) {
+    if text.is_empty()
+        || text.starts_with('~')
+        || text.chars().any(|c| c == '"' || c.is_control())
+    {
         return None;
     }
     if windows_bare_word(text) {
