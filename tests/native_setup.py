@@ -354,6 +354,36 @@ def amesh_plugin(path):
     return text.startswith("/* amesh-plugin:opencode:v1 */") or "export default function AmeshHooks" in text
 
 
+def within(place, folder):
+    """whether a path lies in a folder, compared a directory at a time, never by its spelling's
+    prefix: opencode-paths-other is not inside opencode-paths"""
+    place, folder = (os.path.normcase(os.path.realpath(path)) for path in (place, folder))
+    try:
+        return os.path.commonpath([place, folder]) == folder
+    except ValueError:
+        return False
+
+
+def pi_sessions(address):
+    """the peers the hub on a port holds for the stand-in Pi's session"""
+    try:
+        with urllib.request.urlopen(f"http://{address}/peers", timeout=2) as answer:
+            return sorted(row.get("peer_id") for row in json.loads(answer.read())
+                          if row.get("session_id") == "native-pi-session")
+    except (OSError, ValueError):
+        return []
+
+
+def end_tree(process):
+    """ends a child of this run's and everything it started that is still in its tree"""
+    if process.poll() is None:
+        if windows:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    process.wait(timeout=10)
+
+
 def wait_line(lines, marker, seconds):
     """the lines a child printed until one holds the marker, and whether one did in time"""
     seen = []
@@ -433,6 +463,7 @@ def codex_hooks(codex_home):
 
 
 pi_binds = []
+pi_starters = []
 try:
     for round_ in ("once", "twice"):
         for host, peer in (("claude-code", "win-claude"), ("codex", "win-codex")):
@@ -594,23 +625,42 @@ try:
         code, _, err = run([exe, "setup", "opencode"], environment=opencode_env)
         check("setup opencode into the default profile succeeds", code == 0, err[-300:])
         code, out, err = run([opencode, "debug", "paths"], environment=opencode_env)
-        config = next((line.split(None, 1)[1].strip() for line in out.splitlines()
-                       if line.split(None, 1)[:1] == ["config"]), None)
+        paths = dict(line.split(None, 1) for line in out.splitlines() if len(line.split(None, 1)) == 2)
+        paths = {name: place.strip() for name, place in paths.items()}
+        config = paths.get("config")
         check("OpenCode's own config directory holds the plugin setup wrote",
               code == 0 and config is not None
-              and plugin_program(os.path.join(config, "plugins", "amesh", "server.js")) == exe,
+              and plugin_program(os.path.join(config, "plugins", "amesh", "server.js")) == exe
+              and amesh_plugin(os.path.join(config, "plugins", "amesh", "tui.js")),
               f"exit {code}, config {config!r}, {err[-200:]}")
+        check("OpenCode keeps its data, state and cache under the run's profile",
+              all(name in paths and within(paths[name], base) for name in ("data", "state", "cache")),
+              str({name: paths.get(name) for name in ("data", "state", "cache")}))
 
-    # Pi's extension starts a hub itself when none answers: that hub keeps its state and log under
-    # the profile Pi itself uses, whatever HOME says, and outlives the end of Pi's process tree
+    # Pi's extension starts a hub itself when none answers: that hub runs this copy of amesh,
+    # registers the session, keeps its state and log under the profile Pi itself uses, whatever
+    # HOME says, cuts a log over its cap, and outlives the end of Pi's process tree
     driver = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native_pi.mjs")
-    pi_cases = [("the default home", None)]
+    if node:
+        # what Pi's extension once did with its log: open it to append, then shorten it there
+        code, out, err = run([node, "-e", "const fs = require('node:fs'), path = require('node:path');"
+                              "const file = path.join(require('node:os').tmpdir(), 'amesh-append-cut-' + process.pid);"
+                              "fs.writeFileSync(file, 'xx'); const fd = fs.openSync(file, 'a');"
+                              "try { fs.ftruncateSync(fd, 0); console.log('works'); }"
+                              "catch (error) { console.log('fails with ' + error.code); }"
+                              "finally { fs.closeSync(fd); fs.rmSync(file, { force: true }); }"])
+        print(f"     node {subprocess.run([node, '--version'], capture_output=True, text=True).stdout.strip()} here: "
+              f"shortening a file through a handle opened to append {(out or err).strip()[-120:]}")
+    pi_cases = [("the default home", None, False), ("a log over its cap", None, True)]
     if windows:
-        pi_cases.append(("HOME at another Windows path", os.path.join(root, "home-elsewhere")))
-    for label, other_home in pi_cases if node else []:
+        pi_cases.append(("HOME at another Windows path", os.path.join(root, "home-elsewhere"), False))
+    for label, other_home, long_log in pi_cases if node else []:
         profile = os.path.join(root, f"pi-profile-{len(pi_binds)}")
         os.makedirs(profile)
         run([exe, "setup", "pi", "--home", profile])
+        log = os.path.join(profile, ".amesh", "serve.log")
+        if long_log:
+            write(log, "x" * 1_000_001)
         address = f"127.0.0.1:{free_port()}"
         pi_binds.append(address)
         pi_env = {k: v for k, v in env.items() if k not in ("PI_CODING_AGENT_DIR", "AMESH_STATE", "HOME")}
@@ -622,35 +672,42 @@ try:
         starter = subprocess.Popen([node, driver, os.path.join(profile, ".pi", "agent", "extensions", "amesh.ts"), work],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env=pi_env, cwd=work, start_new_session=not windows)
+        pi_starters.append(starter)
         lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(line) for line in starter.stdout], daemon=True).start()
-        printed, started = wait_line(lines, b"session started", 60)
+        printed, returned = wait_line(lines, b"session start returned", 60)
         hub = listening_pid(address)
-        check(f"Pi's extension starts a hub of this copy of amesh ({label})",
-              started and hub is not None and same_file(program_of(hub) or root, exe),
-              f"hub {hub} runs {program_of(hub) if hub else None}; the extension printed {printed[-5:]}")
+        sessions = pi_sessions(address)
+        check(f"Pi's extension starts a hub of this copy of amesh and registers the session ({label})",
+              returned and hub is not None and same_file(program_of(hub) or root, exe) and len(sessions) == 1,
+              f"hub {hub} runs {program_of(hub) if hub else None}, sessions {sessions}; the extension printed {printed[-5:]}")
         check(f"Pi's extension keeps amesh's state and log under Pi's own profile ({label})",
               os.path.exists(os.path.join(profile, ".amesh", "state.db"))
               and os.path.isdir(os.path.join(profile, ".pi", "agent", "amesh-inbox"))
               and not (other_home and os.listdir(other_home)),
               str({place: os.listdir(place) for place in (profile, other_home) if place}))
-        if other_home is None:
-            if windows:
-                subprocess.run(["taskkill", "/PID", str(starter.pid), "/T", "/F"], capture_output=True)
-            else:
-                os.killpg(starter.pid, signal.SIGKILL)
-            starter.wait(timeout=10)
+        if long_log:
+            check("Pi's extension cuts a hub log over its cap and starts the hub itself",
+                  os.path.exists(log) and os.path.getsize(log) < 1_000_000
+                  and "Pi directly spawned serve" in printed,
+                  f"{os.path.getsize(log) if os.path.exists(log) else None} bytes; the extension printed {printed[-5:]}")
+        if label == "the default home":
+            running = starter.poll() is None
+            end_tree(starter)
             time.sleep(2)
-            check("a hub Pi's extension started outlives the end of Pi's process tree",
-                  hub is not None and listening_pid(address) == hub and answers(address),
-                  f"the hub was {hub}, the port's owner now {listening_pid(address)}")
-        if starter.poll() is None:
-            starter.kill()
-            starter.wait(timeout=10)
-        stop_hub(address)
+            check("a hub Pi's extension started outlives the end of Pi's process tree, the session still on it",
+                  running and hub is not None and listening_pid(address) == hub and answers(address)
+                  and sessions and pi_sessions(address) == sessions,
+                  f"the stand-in {'ran' if running else 'had already exited'} when its tree was ended; "
+                  f"the hub was {hub} with {sessions}, the port's owner now {listening_pid(address)}")
+        end_tree(starter)
+        check(f"the hub Pi's extension started stops ({label})", stop_hub(address))
 finally:
+    for starter in pi_starters:
+        end_tree(starter)
     for address in pi_binds:
-        stop_hub(address)
+        if listening_pid(address):
+            check(f"the hub left on {address} stops", stop_hub(address))
     check("the hub this run started is stopped", stop_hub())
     # a process Windows is still tearing down holds its files open for a moment
     deadline = time.monotonic() + 10
