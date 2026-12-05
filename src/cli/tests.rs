@@ -1877,6 +1877,48 @@ fn a_second_setup_keeps_the_compact_trigger_and_its_trust() {
 
 /* an installation written before the compact source existed keeps the same program but learns
 the trigger an upgrade writes, and its trust follows the trigger it now runs on */
+/* The trust records of a config.toml, built through toml_edit: Codex keys a record by a path,
+and a Windows run spells that path with backslashes a hand-built basic string would read as
+escapes. A `None` leaves the record's enabled flag out, as a fresh setup writes it */
+fn trust_config(records: &[(&str, &str, Option<bool>)]) -> String {
+    let mut state = toml_edit::Table::new();
+    state.set_implicit(true);
+    for (key, hash, enabled) in records {
+        let mut record = toml_edit::Table::new();
+        record.insert("trusted_hash", toml_edit::value(*hash));
+        if let Some(enabled) = enabled {
+            record.insert("enabled", toml_edit::value(*enabled));
+        }
+        state.insert(key, toml_edit::Item::Table(record));
+    }
+    let mut hooks = toml_edit::Table::new();
+    hooks.set_implicit(true);
+    hooks.insert("state", toml_edit::Item::Table(state));
+    let mut config = DocumentMut::new();
+    config.insert("hooks", toml_edit::Item::Table(hooks));
+    config.to_string()
+}
+
+/* Codex keys a record by a path, and a Windows run spells that path with backslashes: what these
+tests write has to read back unchanged. A hand-built basic string did not (\U opened a unicode
+escape, and setup refused the config a test had written) */
+#[test]
+fn trust_records_survive_a_windows_path() {
+    let key = r"C:\Users\RUNNER~1\AppData\Local\Temp\.codex\hooks.json:session_start:0:0";
+    let written = trust_config(&[(key, "sha256:0123", Some(false))]);
+    let parsed: DocumentMut = written.parse().unwrap();
+    assert_eq!(
+        parsed["hooks"]["state"][key]["trusted_hash"].as_str(),
+        Some("sha256:0123"),
+        "{written}"
+    );
+    assert_eq!(
+        parsed["hooks"]["state"][key]["enabled"].as_bool(),
+        Some(false),
+        "{written}"
+    );
+}
+
 #[test]
 fn an_installed_codex_hook_learns_the_compact_source() {
     let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
@@ -1891,11 +1933,13 @@ fn an_installed_codex_hook_learns_the_compact_source() {
     fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
     fs::write(
         &config,
-        format!(
-            "[hooks.state.\"{key}\"]\ntrusted_hash = \"{}\"\n",
+        trust_config(&[(
+            key.as_str(),
             codex_trust_hash(&settings["hooks"]["SessionStart"][0], &handler, "session_start")
                 .unwrap()
-        ),
+                .as_str(),
+            None,
+        )]),
     )
     .unwrap();
     setup_update::update_hooks(
@@ -1942,12 +1986,16 @@ fn a_shared_codex_group_keeps_its_trigger_when_the_hook_moves() {
     let key = |index: usize| format!("{}:session_start:0:{index}", hooks.display());
     fs::write(
         &config,
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n",
-            key(0),
-            codex_trust_hash(&shared, &shared["hooks"][0], "session_start").unwrap(),
-            key(1)
-        ),
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(&shared, &shared["hooks"][0], "session_start")
+                    .unwrap()
+                    .as_str(),
+                None,
+            ),
+            (key(1).as_str(), "sha256:other", None),
+        ]),
     )
     .unwrap();
     setup_update::update_hooks(
@@ -1998,13 +2046,18 @@ fn a_from_upgrade_leaves_another_installations_session_start_group_alone() {
     let key = |group: usize| format!("{}:session_start:{group}:0", hooks.display());
     fs::write(
         &config,
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            codex_trust_hash(&settings["hooks"]["SessionStart"][0], &settings["hooks"]["SessionStart"][0]["hooks"][0], "session_start").unwrap(),
-            key(1),
-            codex_trust_hash(&other, &other["hooks"][0], "session_start").unwrap()
-        ),
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(&settings["hooks"]["SessionStart"][0], &settings["hooks"]["SessionStart"][0]["hooks"][0], "session_start").unwrap().as_str(),
+                None,
+            ),
+            (
+                key(1).as_str(),
+                codex_trust_hash(&other, &other["hooks"][0], "session_start").unwrap().as_str(),
+                None,
+            ),
+        ]),
     )
     .unwrap();
     let other_hash = codex_trust_hash(&other, &other["hooks"][0], "session_start").unwrap();
@@ -2063,13 +2116,14 @@ fn a_from_upgrade_shares_the_trigger_with_another_installations_hook_in_its_grou
     let other_hash = codex_trust_hash(&group, &group["hooks"][1], "session_start").unwrap();
     fs::write(
         &config,
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            codex_trust_hash(&group, &group["hooks"][0], "session_start").unwrap(),
-            key(1),
-            other_hash
-        ),
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(&group, &group["hooks"][0], "session_start").unwrap().as_str(),
+                None,
+            ),
+            (key(1).as_str(), other_hash.as_str(), None),
+        ]),
     )
     .unwrap();
     setup_update::update_hooks(
@@ -2118,10 +2172,11 @@ fn a_codex_trigger_amesh_did_not_write_is_left_alone() {
     let key = format!("{}:session_start:0:0", hooks.display());
     fs::write(
         &config,
-        format!(
-            "[hooks.state.\"{key}\"]\ntrusted_hash = \"{}\"\n",
-            codex_trust_hash(&group, &group["hooks"][0], "session_start").unwrap()
-        ),
+        trust_config(&[(
+            key.as_str(),
+            codex_trust_hash(&group, &group["hooks"][0], "session_start").unwrap().as_str(),
+            None,
+        )]),
     )
     .unwrap();
     setup_update::update_hooks(
