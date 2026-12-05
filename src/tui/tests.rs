@@ -2,9 +2,10 @@ use crate::tui::input::{self, Act, Input, Mode, HINT_KEYS};
 use crate::tui::layout::{self, width, Fit, Grid, Tone, View};
 use crate::tui::model::{self, Activity, Ask, Job, Numbers, Peer, Snapshot};
 use crate::tui::{
-    ascii, asks, base64, decoded, draw, feed, knowledge, row_width, send_clipboard, strip, theme,
-    App, Opts, Pick, Want, PEER_HOLD,
+    ascii, asks, decoded, draw, feed, knowledge, row_width, send_clipboard, strip, theme, App,
+    Opts, Pick, Want, PEER_HOLD,
 };
+use crate::wire::base64;
 use crate::wire::{
     BlockReason, DispatchState, IdleWhy, JobAction, JobProgress, JobRelation, Liveness, Progress,
 };

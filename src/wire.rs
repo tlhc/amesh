@@ -469,5 +469,25 @@ impl SnapshotView {
     }
 }
 
+/* standard base64 with padding: how a file travels in an upload and a copy in an OSC 52
+sequence. The hub reads an upload back with base64_decode, which skips whitespace */
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for b in bytes.chunks(3) {
+        let n = (u32::from(b[0]) << 16)
+            | (u32::from(*b.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*b.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i > b.len() {
+                '='
+            } else {
+                DIGITS[((n >> (18 - i * 6)) & 63) as usize] as char
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

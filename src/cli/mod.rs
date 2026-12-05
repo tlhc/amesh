@@ -1222,22 +1222,25 @@ fn peer(raw: &[String]) -> Result<Value> {
             if !metadata.is_file() {
                 return Err("attach requires a regular file".into());
             }
-            if metadata.len() > 10 * 1024 * 1024 {
+            let cap: u64 = 10 * 1024 * 1024;
+            if metadata.len() > cap {
                 return Err("max 10MB".into());
             }
             let filename = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("attach requires a filename")?;
-            let encoded = crate::sys::program("base64")
-                .stdin(fs::File::open(path)?)
-                .output()?;
-            if !encoded.status.success() {
-                return Err(format!("base64: {}", String::from_utf8_lossy(&encoded.stderr)).into());
+            /* one byte past the cap tells a file that grew after the check */
+            let mut content = Vec::new();
+            fs::File::open(path)?
+                .take(cap + 1)
+                .read_to_end(&mut content)?;
+            if content.len() as u64 > cap {
+                return Err("max 10MB".into());
             }
             let body = json!({
                 "filename": filename,
-                "content_base64": String::from_utf8(encoded.stdout)?,
+                "content_base64": crate::wire::base64(&content),
             });
             request("POST", "/attachments", Some(body))
         }

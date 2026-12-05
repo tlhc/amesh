@@ -1040,3 +1040,45 @@ async fn thread_readiness_reaches_all_peer_views_and_follows_the_session_and_soc
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/* the CLI sends a file as base64 and the hub reads it back: every byte value, and every tail a
+last group of three can leave */
+#[test]
+fn an_upload_survives_the_trip_through_base64() {
+    let every_byte: Vec<u8> = (0..=255).collect();
+    for length in [0, 1, 2, 3, 4, 5, 256] {
+        let content: Vec<u8> = every_byte.iter().copied().cycle().take(length).collect();
+        let encoded = crate::wire::base64(&content);
+        assert_eq!(encoded.len() % 4, 0, "padded to whole groups: {encoded}");
+        assert_eq!(base64_decode(&encoded).unwrap(), content, "length {length}");
+    }
+}
+
+/* the encoder writes standard base64, the form a terminal reading an OSC 52 copy decodes too:
+the test vectors of RFC 4648 section 10, and every byte value as Python's base64 module
+encodes it */
+#[test]
+fn uploads_and_copies_are_standard_base64() {
+    let vectors = [
+        ("", ""),
+        ("f", "Zg=="),
+        ("fo", "Zm8="),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg=="),
+        ("fooba", "Zm9vYmE="),
+        ("foobar", "Zm9vYmFy"),
+    ];
+    for (input, encoded) in vectors {
+        assert_eq!(crate::wire::base64(input.as_bytes()), encoded, "{input:?}");
+        assert_eq!(
+            base64_decode(encoded).unwrap(),
+            input.as_bytes(),
+            "{encoded:?}"
+        );
+    }
+    let every_byte: Vec<u8> = (0..=255).collect();
+    assert_eq!(
+        crate::wire::base64(&every_byte),
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+    );
+}
