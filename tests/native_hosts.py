@@ -51,7 +51,12 @@ def free_port():
 # short on purpose: Codex's App Server socket is CODEX_HOME + the 42 characters of
 # app-server-control/app-server-control.sock, which an AF_UNIX address holds only up to 104
 # bytes on macOS and 108 on Windows
-root = tempfile.mkdtemp(prefix="amxh-", dir=(None if windows else "/tmp"))
+# AMESH_NATIVE_ROOT names a directory the run's own one goes into, so a CI job can keep it when a
+# check fails
+native_root = os.environ.get("AMESH_NATIVE_ROOT")
+if native_root:
+    os.makedirs(native_root, exist_ok=True)
+root = tempfile.mkdtemp(prefix="amxh-", dir=native_root or (None if windows else "/tmp"))
 work = os.path.join(root, "工作区")
 os.makedirs(work)
 exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
@@ -856,7 +861,8 @@ class AppClient:
     the run needs no AF_UNIX of its own. Holding the connection holds the thread loaded between
     turns, which is what lets amesh start a turn on it"""
 
-    def __init__(self, codex, env, socket_path):
+    def __init__(self, codex, env, socket_path, log_path=None):
+        self.log_path = log_path
         self.process = subprocess.Popen([codex, "app-server", "proxy", "--sock", socket_path], env=env, cwd=work,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         start_new_session=not windows)
@@ -924,6 +930,10 @@ class AppClient:
         except queue.Empty:
             return None
         self.seen.append(message)
+        if self.log_path:
+            # every server message, hooks' own events among them, kept beside the model's record
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(message, ensure_ascii=False) + "\n")
         if "method" in message and "id" in message:
             self.send({"id": message["id"], "error": {"code": -32601, "message": "this client approves nothing"}})
         return message
@@ -980,7 +990,7 @@ def start_codex_live(name, env, script, peer_id, codex_home):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not os.path.exists(socket_path) and server.poll() is None:
         time.sleep(0.2)
-    client = AppClient(codex, env, socket_path)
+    client = AppClient(codex, env, socket_path, os.path.join(root, f"{peer_id}-app-events.jsonl"))
     answer = client.request("initialize", {"clientInfo": {"name": "amesh-native-check", "title": "amesh native check",
                                                           "version": "0"}})
     check(f"{name}: the App Server takes a client through the proxy", "result" in answer, str(answer)[:300])
