@@ -2803,6 +2803,14 @@ fn install_hooks(
             &["mcp_servers", "amesh", "env", "AMESH_BACKEND"],
             value("codex"),
         )?;
+        /* Codex starts the server without CODEX_HOME, and its drainer finds the App Server
+        socket under it */
+        let home = path.parent().map(Path::to_string_lossy).unwrap_or_default();
+        set_toml(
+            &mut config,
+            &["mcp_servers", "amesh", "env", "CODEX_HOME"],
+            value(home.as_ref()),
+        )?;
         if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
             set_toml(
                 &mut config,

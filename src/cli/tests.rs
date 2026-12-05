@@ -1555,6 +1555,27 @@ fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/* Codex starts an MCP server with HOME, PATH and a few more, never CODEX_HOME, and the server's
+drainer finds the App Server socket under CODEX_HOME, so the entry names the directory its
+config lives in */
+#[test]
+fn a_codex_mcp_entry_names_the_codex_directory_it_lives_in() {
+    let dir = std::env::temp_dir().join(format!("amesh-codex-home-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
+    let config = fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .parse::<DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        config["mcp_servers"]["amesh"]["env"]
+            .get("CODEX_HOME")
+            .and_then(|item| item.as_str()),
+        Some(dir.to_string_lossy().as_ref())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /* cmd.exe expands %NAME%, and !NAME! with delayed expansion on, even inside double quotes, so
 a Codex hook whose program path holds either character is refused before anything is
 written */
