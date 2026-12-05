@@ -61,7 +61,17 @@ jobs:
       - name: Agent hosts against a scripted model
         if: ${{ !cancelled() }}
         timeout-minutes: 20
+        env:
+          AMESH_NATIVE_ROOT: ${{ runner.temp }}\l2
         run: python tests/native_hosts.py target\debug\amesh.exe
+      - name: Keep the host run that failed
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-hosts-run
+          path: ${{ runner.temp }}\l2
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Unit tests on Windows
         # 1317 unit tests minus those that ride Unix-domain socket fixtures
         # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
