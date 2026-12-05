@@ -230,8 +230,9 @@ def asks_seen(body):
 
 class Script:
     """the model of one session, answering each request from what is new in it: a new round
-    asks for whoami when listed and asks a peer when asks_out says so, a new ask is acked once,
-    an ack handed back is noted, and a tool's output leads to the next step or to the closing text. A round listed in holds keeps its first answer until the run
+    asks for whoami when listed and asks a peer when asks_out says so, a new ask is acked once
+    (one whose text says defer at the next round), an ack handed back is noted, and a tool's
+    output leads to the next step or to the closing text. A round listed in holds keeps its first answer until the run
     releases it, so the host stays busy in a model call meanwhile. Requests without tools are a
     host's side calls (a title, say) and get a plain answer."""
 
@@ -244,6 +245,7 @@ class Script:
         self.rounds = set()
         self.handled = set()
         self.duplicates = []
+        self.deferred = []
         self.steps = []
         self.searched = set()
         self.subjects = []
@@ -284,7 +286,11 @@ class Script:
             for cid, text in self.shown(new_text, side=False).items():
                 self.handled.add(cid)
                 self.subjects.append(f"ask {cid}")
-                self.steps.append(("amesh_ack", {"correlation_id": cid, "message": f"got {text}"}))
+                if "defer" in text:
+                    # put off, the way a model busy with something else leaves an ask open
+                    self.deferred.append((cid, text))
+                else:
+                    self.steps.append(("amesh_ack", {"correlation_id": cid, "message": f"got {text}"}))
             for number in map(int, re.findall(r"\bround (\d+)\b", new_text)):
                 # a round asked again, its first answer dropped (Codex restarts a sampling a steer
                 # lands in), is named again in the closing text
@@ -293,6 +299,9 @@ class Script:
                 if number in self.rounds:
                     continue
                 self.rounds.add(number)
+                for cid, text in self.deferred:
+                    self.steps.append(("amesh_ack", {"correlation_id": cid, "message": f"got {text}"}))
+                self.deferred = []
                 if number in self.whoami_rounds:
                     self.steps.append(("amesh_whoami", {}))
                 if number in self.asks_out:
@@ -489,8 +498,9 @@ def quit_claude(process):
 
 def claude_session():
     """eight rounds in one Claude Code session over stream-json: whoami after loading the tool
-    through ToolSearch, one ask while Claude is idle, one while a closing text is held and one
-    while a tool call is held"""
+    through ToolSearch, one ask while Claude is idle, one while a closing text is held, one while
+    a tool call is held, and one the model puts off to the next round, which the Stop hook's
+    reminder names without its text"""
     home, env = profile_env("claude")
     script = Script(whoami_rounds={1, 6}, holds={4, 6})
     host = start_claude("claude", home, env, script, "l2-claude")
@@ -535,6 +545,13 @@ def claude_session():
             at = acked_at(idle)
             check("claude: an ask to an idle session is acked in a turn of its own",
                   at is not None and at > end_at and events.wait(result, after=at, seconds=60) is not None)
+        if number == 7:
+            deferred = dict(send_ask(env, "l2-claude", "defer"), label="put off to the next round")
+            asks.append(deferred)
+            started_at = events.wait(lambda event: event.get("type") == "assistant"
+                                     and deferred["cid"] in json.dumps(event), after=end_at, seconds=60)
+            check("claude: an ask the model puts off ends its turn open", started_at is not None
+                  and events.wait(result, after=started_at, seconds=60) is not None)
         if busy:
             at = acked_at(busy)
             if number in script.whoami_rounds:
@@ -550,6 +567,15 @@ def claude_session():
     check("claude: every turn stays in one session", len(sessions) == 1, str(sessions))
     check("claude: whoami answers with the session's peer id", sum("l2-claude" in output for output in script.outputs) >= 2,
           str(script.outputs[:3])[:400])
+    for ask in asks:
+        if "result" not in ask:
+            await_ack(env, ask)
+    deferred = next(ask for ask in asks if ask["label"] == "put off to the next round")
+    reminded = [entry["seq"] for entry in model.requests() if isinstance(entry["body"], dict)
+                and deferred["cid"] in "\n".join(strings(latest_input(entry["path"], entry["body"])))
+                and deferred["nonce"] not in "\n".join(strings(latest_input(entry["path"], entry["body"])))]
+    check("claude: a reminder names the ask put off without its text", bool(reminded),
+          "no request carries its id alone")
     prompts = prompts_of("l2-claude")
     unprompted = [ask["label"] for ask in asks if not any(f'correlation-id="{ask["cid"]}"' in prompt for prompt in prompts)]
     check("claude: each ask reached the model as the prompt of a UserPromptSubmit", not unprompted,
