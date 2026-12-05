@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   fsyncSync,
@@ -299,6 +300,7 @@ export default function AmeshHooks(pi) {
   let inflightText = null;
   let reminded = false;
   let pendingSeen = false;
+  let landedAsk = false;
   let warned = false;
   let localSession;
   let inboundSessionId;
@@ -466,15 +468,22 @@ export default function AmeshHooks(pi) {
   }
 
   function Verify(ctx) {
-    const entries = ctx?.sessionManager?.getEntries?.();
+    if (dead || !ctx?.sessionManager || ctx.sessionManager.getSessionId() !== localSession) {
+      return;
+    }
+    const entries = ctx.sessionManager.getEntries?.();
     if (!Array.isArray(entries)) {
       return;
     }
-    const landed = (item) => !item.id || MarkerIn(entries, item.id);
+    const landed = (item) => Mine(item) && (!item.id || MarkerIn(entries, item.id));
     const batch = inflightBatch ? inflightBatch.filter(landed) : [];
     const waiting = awaitingQueue.filter(landed);
+    const cids = [...batch, ...waiting].filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
+    if (cids.length) {
+      landedAsk = true;
+      ReportShown(cids);
+    }
     if (batch.length) {
-      ReportShown(batch);
       Complete(batch);
       inflightBatch = inflightBatch.filter((item) => !batch.includes(item));
       if (!inflightBatch.length) {
@@ -482,60 +491,58 @@ export default function AmeshHooks(pi) {
       }
     }
     if (waiting.length) {
-      ReportShown(waiting);
       Complete(waiting);
       awaitingQueue = awaitingQueue.filter((item) => !waiting.includes(item));
     }
-    ReportWhole();
+    ReportWhole(entries);
   }
 
-  /* the asks the model has now been shown whole, told to the hub so later lists name them only;
-  the hub takes it from the peer's current session, so a stale session id reports nothing */
-  function ReportShown(items) {
-    const cids = items.filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
-    if (!cids.length || !selfId || !localSession) {
+  /* a hook that reads pending must wait for native presentations already proved here to
+  reach the hub; the model and the next hook can both run before a timer fires */
+  let showing = Promise.resolve();
+  function ReportShown(cids) {
+    const peer = selfId;
+    const session = localSession;
+    if (!cids.length || !peer || !session) {
       return;
     }
-    PostHub("/asks/shown", {
-      peer_id: selfId,
-      session_id: localSession,
-      correlation_ids: cids,
-    }, 5000).then(
-      () => {},
-      (error) => console.error(`[amesh] report shown: ${error.message}`),
-    );
+    showing = showing.then(async () => {
+      if (!dead && peer === selfId && session === localSession) {
+        await PostHub("/asks/shown", {
+          peer_id: peer,
+          session_id: session,
+          correlation_ids: cids,
+        }, 5000);
+      }
+    }).catch((error) => console.error(`[amesh] report shown: ${error.message}`));
   }
 
-  /* a custom message carrying ask text the model was shown: reported once its entry is in
-  the session, not when sendMessage returns */
+  /* a draft can be discarded, or appended after the hook returns. Only its own entry
+  proves presentation; an older reminder of the same kind cannot prove this one. */
   let wholePending = [];
-  function ReportWhole() {
-    if (!wholePending.length || !lastCtx?.sessionManager?.getEntries) {
-      return;
+  function WholeMessage(customType, content, cids) {
+    const message = { customType, content, display: true };
+    if (cids.length) {
+      const id = randomUUID();
+      message.details = { ameshPresentation: id };
+      wholePending.push({ id, cids, customType, content });
     }
-    const entries = lastCtx.sessionManager.getEntries();
-    if (!Array.isArray(entries)) {
-      return;
-    }
+    return message;
+  }
+
+  function ReportWhole(entries) {
+    const waiting = [];
     const cids = [];
-    for (const wait of wholePending.splice(0)) {
-      const found = entries.findLast((entry) =>
-        entry?.type === "custom_message" && entry.customType === wait.customType &&
-        typeof entry.content === "string" && entry.content.includes(wait.match));
-      if (found) {
-        cids.push(...wait.cids);
+    for (const item of wholePending) {
+      if (entries.some((entry) => entry?.type === "custom_message" && entry.customType === item.customType &&
+          entry.details?.ameshPresentation === item.id && entry.content === item.content)) {
+        cids.push(...item.cids);
+      } else {
+        waiting.push(item);
       }
     }
-    if (cids.length && selfId && localSession) {
-      PostHub("/asks/shown", {
-        peer_id: selfId,
-        session_id: localSession,
-        correlation_ids: cids,
-      }, 5000).then(
-        () => {},
-        (error) => console.error(`[amesh] report whole: ${error.message}`),
-      );
-    }
+    wholePending = waiting;
+    ReportShown(cids);
   }
 
   function SettleUnverified(batch, ctx) {
@@ -690,6 +697,8 @@ export default function AmeshHooks(pi) {
       }
       reminded = false;
       pendingSeen = false;
+      landedAsk = false;
+      wholePending = [];
     }
     return session;
   }
@@ -698,7 +707,7 @@ export default function AmeshHooks(pi) {
   in the verify queue — the hook will not list these again while they are being handed over */
   function Carried() {
     const items = [...pending, ...(inflightBatch || []), ...awaitingQueue];
-    return items.filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
+    return items.filter((item) => Mine(item) && item.type === "ask" && item.cid).map((item) => item.cid);
   }
 
   async function Invoke(event, ctx, extra = {}) {
@@ -708,6 +717,11 @@ export default function AmeshHooks(pi) {
       return PostHub("/activity", {
         session_id: session, state: "work", source: "pi-work", ends_wait: false,
       }, 1000);
+    }
+    Verify(ctx);
+    await showing;
+    if (dead || session !== localSession) {
+      return { session_id: session };
     }
     const carried = Carried();
     const payload = JSON.stringify({
@@ -739,6 +753,8 @@ export default function AmeshHooks(pi) {
     awaitingQueue = [];
     reminded = false;
     pendingSeen = false;
+    landedAsk = false;
+    wholePending = [];
     warned = false;
     pending.length = 0;
     CloseSocket();
@@ -809,6 +825,9 @@ export default function AmeshHooks(pi) {
     const immediate = batch.filter((item) => !item.id || !readable);
     if (immediate.length) {
       Complete(immediate);
+    }
+    if (inflightBatch) {
+      awaitingQueue.push(...inflightBatch);
     }
     inflightBatch = verifiable.length ? verifiable : null;
     ScheduleVerify(25);
@@ -1579,14 +1598,17 @@ export default function AmeshHooks(pi) {
   /* the session compacted away what the model had: the hook is asked for a fresh view, the
   primer goes back if it was lost, and open asks whose text the model no longer holds come
   back as a custom message that is verified before the hub is told they are shown */
-  async function SessionCompact(_event, ctx) {
+  async function SessionCompact(event, ctx) {
     if (dead) {
       return;
     }
-    UseSession(ctx);
+    const session = UseSession(ctx);
     lastCtx = ctx;
     try {
       const result = await Invoke("session", ctx, { source: "compact" });
+      if (dead || localSession !== session) {
+        return;
+      }
       selfId = result.peer_id || selfId;
       EnqueueInbox(result);
       Connect(result.peer_id);
@@ -1597,11 +1619,14 @@ export default function AmeshHooks(pi) {
         (entry) => entry?.type === "custom_message" && entry.customType === "amesh",
       );
       const primerHeld = typeof previous?.content === "string" && previous.content.includes("amesh:");
+      /* manual compact appends without starting a run; an overflow retry is already a
+      running chain and must steer the restored context into its next model call. */
+      const options = event.willRetry ? { deliverAs: "steer" } : { triggerTurn: false };
       if (!primerHeld) {
         const boundary = /\n(?:Pending asks|Inbox):/;
         const line = String(result.context || "").split(boundary)[0];
         if (line.trim()) {
-          pi.sendMessage({ customType: "amesh", content: line, display: true }, { triggerTurn: true });
+          pi.sendMessage({ customType: "amesh", content: line, display: true }, options);
         }
       }
       /* the asks the hook named whole come back inside result.context's Pending asks section,
@@ -1612,17 +1637,10 @@ export default function AmeshHooks(pi) {
       const pendingAt = restore.indexOf("\nPending asks:");
       if (whole.length && pendingAt >= 0) {
         const restoreContent = restore.substring(pendingAt + 1);
-        pi.sendMessage({
-          customType: "amesh-restore",
-          content: restoreContent,
-          display: true,
-        }, { triggerTurn: true });
-        wholePending.push({
-          customType: "amesh-restore",
-          match: "Pending asks:",
-          cids: whole,
-        });
+        pi.sendMessage(WholeMessage("amesh-restore", restoreContent, whole), options);
       }
+      Verify(ctx);
+      await showing;
     } catch (error) {
       console.error(`[amesh] ${error.message}`);
       if (!dead) {
@@ -1641,6 +1659,7 @@ export default function AmeshHooks(pi) {
     place a new chain starts: remind at most once per chain */
     reminded = false;
     pendingSeen = false;
+    landedAsk = false;
     CancelIdle();
     await settling;
     /* the session can shut down while an idle report is still landing */
@@ -1714,7 +1733,11 @@ export default function AmeshHooks(pi) {
   /* one reminder per chain: read the asks again so a late ack is not reported as pending,
   and keep whatever inbox the read took, or a message that arrived in between is lost */
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (!pendingSeen || reminded || dead || event.outcome !== "completed") {
+    if (reminded || dead || event.outcome !== "completed") {
+      return;
+    }
+    Verify(ctx);
+    if (!pendingSeen && !landedAsk) {
       return;
     }
     /* the re-read awaits a process: a session switch can land in between, and the reminder
@@ -1736,17 +1759,10 @@ export default function AmeshHooks(pi) {
     /* the whole cids the hook named are in this custom message: the hub is told they are
     shown once the entry lands in the session, not when this handler returns */
     const whole = Array.isArray(result.whole) ? result.whole : [];
-    if (whole.length) {
-      wholePending.push({
-        customType: "amesh-reminder",
-        match: "Pending asks:",
-        cids: whole,
-      });
-    }
     return {
       entries: [
         ...(event.entries ?? []),
-        { type: "custom_message", customType: "amesh-reminder", content: result.context ?? "", display: true },
+        { type: "custom_message", ...WholeMessage("amesh-reminder", result.context ?? "", whole) },
       ],
       continue: true,
     };
@@ -1773,6 +1789,7 @@ export default function AmeshHooks(pi) {
     }
     inflight = false;
     inflightText = null;
+    landedAsk = false;
     Flush();
     const use = ctx ?? lastCtx;
     if (use && !dead) {
