@@ -12,8 +12,9 @@ looks like from amesh's side (a known limit: there is no receipt), that a write 
 never written is not acknowledged, the two arms of the recv gate, a socket path that is a plain
 file, and a write-only open on an inbound-only pipe. Whether a record was acknowledged is read
 from the hub's own queue count for the peer, which recv does not hide. Commands write to files,
-so a child holding an output open cannot keep this script waiting. Exit status 0 when every
-check holds.
+so a child holding an output open cannot keep this script waiting. At the end it stops the hub
+it started, after checking the listening process is this run's own copy, releases its stand-in
+threads, and only then removes the directory. Exit status 0 when every check holds.
 
 The stand-in is the only Windows API here: CreateNamedPipeW, ConnectNamedPipe, ReadFile,
 DisconnectNamedPipe, CreateFileW, PeekNamedPipe and CloseHandle. Nothing about amesh's internals is assumed
@@ -167,6 +168,28 @@ def wait_until(predicate, seconds, step=0.1):
     return False
 
 
+def listening_pid():
+    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[1] == bind and parts[3] == "LISTENING":
+            return parts[4]
+    return None
+
+
+def program_of(pid):
+    """the program file a process runs: this run's copy sits in a directory no other run uses"""
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
+                         capture_output=True, text=True).stdout.strip()
+    return out or None
+
+
+def same_file(a, b):
+    """one file under two spellings: the runner's TEMP is an 8.3 short name while a process
+    reports the long, resolved path"""
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 def register(peer, session=None):
     payload = {"session_id": session or uuid.uuid4().hex, "cwd": work}
     return amesh("hook", "session", "--backend", "claude-code", "--peer-id", peer,
@@ -256,6 +279,9 @@ def read_until_closed(handle, seconds=30):
     return b"".join(chunks)
 
 
+standins = []
+
+
 class StandIn:
     """the host's end of one pipe name: accept a connection, read what amesh wrote, keep it"""
 
@@ -271,7 +297,10 @@ class StandIn:
         self.received = []      # each entry: (frames, dropped_reason)
         self.error = None
         self.closed = threading.Event()
+        self.pending = None      # the handle a thread is waiting on, if it is waiting
+        self.lock = threading.Lock()
         self._thread = None
+        standins.append(self)
 
     def start(self):
         self._thread = threading.Thread(target=self._serve, daemon=True)
@@ -282,6 +311,10 @@ class StandIn:
         try:
             following = self.handle
             for index in range(self.connections):
+                if self.closed.is_set():
+                    if following is not None:
+                        k32.CloseHandle(following)
+                    return
                 handle = following
                 following = None
                 while handle is None and not self.closed.is_set():
@@ -290,13 +323,19 @@ class StandIn:
                         time.sleep(0.05)
                 if handle is None:
                     return
+                with self.lock:
+                    self.pending = handle
                 if not accept(handle):
                     self.error = f"ConnectNamedPipe failed {last_error()}"
+                    with self.lock:
+                        self.pending = None
                     k32.CloseHandle(handle)
                     return
                 if index == 0 and self.read_delay:
                     time.sleep(self.read_delay)
                 data = read_until_closed(handle)
+                with self.lock:
+                    self.pending = None
                 # the next instance exists before this one goes: the drainer probes the name on
                 # every record and every beat, and a name with no instance reads as gone, so a
                 # gap would make it yield instead of writing the next record. A host keeps
@@ -327,6 +366,21 @@ class StandIn:
 
     def stop(self):
         self.closed.set()
+
+    def release(self, seconds=3.0):
+        """nothing leaves holding a pipe or a directory: a client that connects and closes gives
+        a thread blocked in ConnectNamedPipe an end of file, so it can close its handles and
+        return. The drainers are stopped first, which ends a read that has a client."""
+        self.closed.set()
+        client = k32.CreateFileW(self.name, 0x40000000, 0, None, 3, 0, None)
+        if client != INVALID_HANDLE:
+            k32.CloseHandle(client)
+        if self._thread is not None:
+            self._thread.join(seconds)
+        with self.lock:
+            hanging = self.pending
+        if hanging is not None:
+            note(f"a stand-in thread is still waiting on its pipe: {self.name}")
 
 
 def hold_instance(name):
@@ -696,6 +750,8 @@ try:
 except Exception as error:  # noqa: BLE001 - a crashed script must still report
     check("the run reached its end", False, f"{type(error).__name__}: {error}")
 finally:
+    # drainers first: stopping one ends a read a stand-in is waiting on, which is what lets that
+    # thread close its handles instead of sitting in ReadFile while the run tears down
     for process, out, err in drainers:
         if process.poll() is None:
             process.kill()
@@ -705,6 +761,25 @@ finally:
                 pass
         out.close()
         err.close()
+    for side in standins:
+        side.release()
+    # the hub this run started, and only that one: the port is this run's own, and the process
+    # has to be the copy this run made before anything is stopped
+    pid = listening_pid()
+    program = program_of(pid) if pid else None
+    stopped = False
+    if pid and program and same_file(program, exe):
+        subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
+        stopped = True
+    elif pid:
+        check("the process on this run's port is this run's hub", False,
+              f"pid {pid} runs {program}, left running")
+    for _ in range(50):
+        if http("/health") is None:
+            break
+        time.sleep(0.1)
+    if stopped and http("/health") is not None:
+        note("the hub on this run's port still answers after it was stopped")
     if os.path.exists(state_dir):
         log = drainer_log_text("cc-frames")
         if log.strip():

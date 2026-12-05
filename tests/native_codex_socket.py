@@ -287,7 +287,13 @@ finally:
         if health() is None:
             break
         time.sleep(0.1)
-    shutil.rmtree(root, ignore_errors=True)
+    check("this run's hub is gone", health() is None, "the port still answers after the cleanup")
+    for _ in range(3):
+        shutil.rmtree(root, ignore_errors=True)
+        if not os.path.exists(root):
+            break
+        time.sleep(0.5)
+    check("this run's files are gone", not os.path.exists(root), f"{root} is still held")
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
 sys.exit(1 if failures else 0)
