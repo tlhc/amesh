@@ -1,6 +1,7 @@
 """Real agent hosts in sessions against a scripted model, Windows above all.
 
 usage: python tests/native_hosts.py <path to amesh or amesh.exe> [claude] [codex] [codex-live] [pi] [opencode] [s3]
+       [claude-life] [codex-compact] [pi-life] [boundaries] [pi-bound]
 
 Each host runs in a profile of its own (home, config, data and sessions under the run's root),
 against tests/fake_model.py on a loopback port, with amesh set up for it the way a user sets it
@@ -86,7 +87,7 @@ exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
 os.makedirs(os.path.dirname(exe))
 shutil.copy2(sys.argv[1], exe)
 hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
-                         "claude-life", "codex-compact", "pi-life", "boundaries"]
+                         "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound"]
 capture_hook = os.path.join(root, "capture_hook.py")
 with open(capture_hook, "w", encoding="utf-8") as f:
     f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
@@ -2296,6 +2297,111 @@ def pi_lifecycle_session():
         stop_hub(env)
 
 
+def pi_bound_session():
+    """WP5 (Pi): a hub restarted while an ask it showed is open forgets that it showed it, so the
+    next turn is handed the ask whole once more, the at-least-once the design accepts, and the
+    reminders after that name it alone again, the same boundary WP4 measured on Claude Code"""
+    pi = program("pi")
+    if not pi:
+        return
+    home, env = profile_env("pi-bound")
+    script = PiRestartScript(release_at=4)
+    model = FakeModel(script, os.path.join(root, "pi-bound-model.jsonl")).start()
+    agent = os.path.join(home, ".pi", "agent")
+    os.makedirs(agent)
+    env["PI_CODING_AGENT_DIR"] = agent
+    with open(os.path.join(agent, "models.json"), "w", encoding="utf-8") as f:
+        json.dump({"providers": {"stub": {"baseUrl": f"http://127.0.0.1:{model.port}/v1", "api": "openai-completions",
+                                          "apiKey": "not-a-real-key", "models": [{"id": "stub-model"}]}}}, f)
+    peer = "l2-pi-bound"
+    code, _, err = run([exe, "setup", "pi", "--peer-id", peer], env)
+    check("pi-bound: amesh setup succeeds", code == 0, err[-300:])
+    process, lines, errors = start([pi, "--mode", "rpc", "--provider", "stub", "--model", "stub-model",
+                                    "--session-dir", os.path.join(home, "pi-sessions")], env)
+    events = Events(lines)
+    settled = lambda event: event.get("type") == "agent_settled"
+
+    def prompt(number, seconds=180):
+        at = len(events.seen)
+        process.stdin.write((json.dumps({"id": f"req-{number}", "type": "prompt", "message": f"round {number}"})
+                             + "\n").encode())
+        process.stdin.flush()
+        return at, events.wait(settled, after=at, seconds=seconds)
+
+    def run_after(index, seconds=120):
+        """the run an ask starts on an idle session, waited for its settle"""
+        at = events.wait(lambda event: event.get("type") == "agent_start", after=index + 1, seconds=60)
+        return events.wait(settled, after=at, seconds=seconds) if at is not None else None
+
+    try:
+        first_at, first_end = prompt(1)
+        check("pi-bound: round 1 settles", first_end is not None,
+              f"{[event.get('type') for event in events.seen[first_at:]][:12]}")
+        check("pi-bound: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        # the ask the model puts off: taken, shown whole once, and still open when the hub goes
+        after = last_seq(model)
+        ask = dict(send_ask(env, peer, "defer"), label="put off across a hub restart", after=after)
+        run_end = run_after(first_end if first_end is not None else len(events.seen))
+        look = amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", "0")
+        check("pi-bound: the ask sent to the idle session runs and leaves the ask open",
+              run_end is not None and ask["cid"] in script.handled and look.get("open") is True,
+              f"{[event.get('type') for event in events.seen[-12:]]}; {json.dumps(look)[:200]}")
+        listed = amesh_json(env, "peer", "asks", "--peer-id", peer)
+        row = next((row for row in (listed.get("asks") or []) if row.get("correlation_id") == ask["cid"]), {})
+        check("pi-bound: the hub has the ask shown when it restarts", row.get("shown") is True,
+              json.dumps(row)[:300])
+        # the restart itself: what the hub kept in memory is gone
+        before_restart = last_seq(model)
+        script.watch_for([ask["cid"]])
+        old, new, answered = restart_hub(env)
+        check("pi-bound: the hub restarts as another process that answers",
+              bool(old) and bool(new) and not (old & new) and answered,
+              f"before {old}, after {new}, answered {answered}")
+        second_at, second_end = prompt(2)
+        check("pi-bound: the round after the restart settles", second_end is not None,
+              f"{[event.get('type') for event in events.seen[second_at:]][:16]}")
+        # the copy it is handed back: whole, once, in a list, never as its own message again. The
+        # count is over what each request newly carries: the copy kept in a later request's
+        # history is that same handing, and the ask's own delivery belongs to before the restart
+        handed = []
+        for entry in model.requests():
+            if entry["seq"] <= before_restart or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
+                continue
+            latest = "\n".join(strings(latest_input(entry["path"], entry["body"])))
+            rows = [row for row in pending_rows(latest) if row.get("correlation_id") == ask["cid"] and "text" in row]
+            raw = [cid for cid, _, form in peer_asks(latest) if form == "message" and cid == ask["cid"]]
+            if rows or raw:
+                handed.append((entry["seq"], rows, raw))
+        check("pi-bound: the restarted hub hands the open ask back whole once, in a list",
+              len(handed) == 1 and len(handed[0][1]) == 1 and str(handed[0][1][0].get("text", "")).strip() == ask["nonce"]
+              and not handed[0][2] and script.restored == [ask["cid"]],
+              f"handed {[(seq, [str(r.get('text')) for r in rows], raw) for seq, rows, raw in handed]}; "
+              f"restored {script.restored}")
+        re_shown = handed[0][0] if len(handed) == 1 and len(handed[0][1]) == 1 else before_restart
+        # the reminders after that name it alone again: the shown report found the new hub
+        third_at, third_end = prompt(3)
+        check("pi-bound: the round the reminders go back to names settles", third_end is not None,
+              f"{[event.get('type') for event in events.seen[third_at:]][:16]}")
+        fourth_at, fourth_end = prompt(4)
+        check("pi-bound: the release round settles", fourth_end is not None,
+              f"{[event.get('type') for event in events.seen[fourth_at:]][:16]}")
+        check_named("pi-bound", model, ask, re_shown, last_seq(model))
+        await_ack(env, ask)
+        told = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
+        acks = [record for record in (told.get("inbox") or []) if isinstance(record, dict)
+                and record.get("type") == "ack" and record.get("correlation_id") == ask["cid"]]
+        check("pi-bound: the asker is told once, of the answer and its own nonce",
+              len(acks) == 1 and acks[0].get("failed") is False
+              and str(acks[0].get("message") or acks[0].get("text") or "") == f"got {ask['nonce']}",
+              json.dumps(acks)[:300])
+        check_asks("pi-bound", model, script, [ask], peer, env, 4)
+    finally:
+        process.stdin.close()
+        end(process)
+        model.stop()
+        stop_hub(env)
+
+
 def opencode_session():
     """six rounds of one OpenCode session on a real `opencode serve`, one `opencode run --server`
     per round: whoami, one ask while the session is idle between rounds and one while a closing
@@ -2444,6 +2550,35 @@ def claude_round(process, events, number, seconds=90):
     return sent_at, end_at, closed
 
 
+class PiRestartScript(HoldingScript):
+    """holds the put-off ask like HoldingScript, and recognizes the copy a restarted hub hands
+    back: a Pi reminder reaches the model in the turn's own continuation, so the rebuilt flags
+    land on the request that actually carries the whole row, not on a clock"""
+
+    def __init__(self, release_at):
+        super().__init__(release_at)
+        self.watch = set()
+        self.handed = False
+
+    def watch_for(self, cids):
+        with self.lock:
+            self.watch = set(cids)
+
+    def __call__(self, path, body):
+        if not self.handed and self.watch:
+            latest = "\n".join(strings(latest_input(path, body)))
+            with self.lock:
+                if not self.handed and any(row.get("correlation_id") in self.watch and "text" in row
+                                           for row in pending_rows(latest)):
+                    # the copy the restarted hub hands back arrives in this request: its own
+                    # shown() call counts it as the one restore
+                    self.handed = True
+                    self.restorable = self.watch & self.handled
+                    self.rebuilt = True
+                    self.restarted = True
+        return super().__call__(path, body)
+
+
 def boundaries_session():
     """WP4: two boundaries of handing an ask whole once, on Claude Code. A hub restarted while an
     ask it showed is open forgets that it showed it, so the next turn is handed the ask whole once
@@ -2569,7 +2704,7 @@ try:
             {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex,
              "pi": pi_session, "opencode": opencode_session, "claude-life": claude_lifecycle_session,
              "codex-compact": codex_compact_session, "pi-life": pi_lifecycle_session,
-             "boundaries": boundaries_session}[host]()
+             "boundaries": boundaries_session, "pi-bound": pi_bound_session}[host]()
         except Exception as error:  # a spike that breaks reports, and the next host still runs
             check(f"the {host} spike runs to its end", False, repr(error))
     def leftovers():
