@@ -1,0 +1,20 @@
+name: windows (temporary)
+
+# Runs only for the temporary branch that carries the Windows port. ci.yml and release.yml
+# stay untouched: neither is triggered by a push to this branch.
+on:
+  push:
+    branches: [tmp/windows-ci]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: rustc -vV
+      - name: Build for x86_64-pc-windows-msvc
+        run: cargo build --locked --bins --keep-going
