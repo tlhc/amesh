@@ -184,11 +184,11 @@ pub(super) fn update_hooks(
                 fresh setup already writes it */
                 let mut trigger = SessionStartTrigger::Absent;
                 if backend == Backend::Codex && event == "SessionStart" {
-                    trigger = take_compact_source(group);
+                    trigger = take_compact_source(group, owned);
                     match trigger {
                         SessionStartTrigger::Changed => hooks_changed = true,
                         SessionStartTrigger::Shared => eprintln!(
-                            "amesh: {}: the {event} group also holds another program's hook, so its trigger keeps the sources it had; run amesh setup {backend} to give amesh's hook a group of its own",
+                            "amesh: {}: the {event} group also holds a hook of another program or another amesh install, so its trigger keeps the sources it had; run amesh setup {backend} to give amesh's hook a group of its own",
                             path.display()
                         ),
                         SessionStartTrigger::Custom => eprintln!(
@@ -199,8 +199,9 @@ pub(super) fn update_hooks(
                     }
                 }
                 let mut touched = matches!(trigger, SessionStartTrigger::Changed);
+                let mut moved = vec![false; group["hooks"].as_array().map_or(0, Vec::len)];
                 if let Some(handlers) = group["hooks"].as_array_mut() {
-                    for handler in handlers.iter_mut() {
+                    for (handler_index, handler) in handlers.iter_mut().enumerate() {
                         let Some(replacement) =
                             hook_line::moved(handler, subcommand, backend, owned, executable)?
                         else {
@@ -209,6 +210,7 @@ pub(super) fn update_hooks(
                         handler["command"] = json!(replacement);
                         hooks_changed = true;
                         touched = true;
+                        moved[handler_index] = true;
                     }
                 }
                 if backend != Backend::Codex || !touched {
@@ -216,10 +218,16 @@ pub(super) fn update_hooks(
                 }
                 /* a trust record follows both the program and the trigger: only one that named
                 the earlier handler in the earlier group is rewritten, so a reviewer's own
-                change is never replaced by amesh's idea of it */
+                change is never replaced by amesh's idea of it. A handler this upgrade neither
+                moved nor handed a new trigger keeps its record as it is, which is what a group
+                shared with another installation of amesh comes down to */
                 let earlier = before["hooks"].as_array().cloned().unwrap_or_default();
                 let handlers = group["hooks"].as_array().cloned().unwrap_or_default();
+                let changed_trigger = matches!(trigger, SessionStartTrigger::Changed);
                 for (handler_index, handler) in handlers.iter().enumerate() {
+                    if !changed_trigger && !moved.get(handler_index).copied().unwrap_or(false) {
+                        continue;
+                    }
                     if !hook_line::is_amesh(handler, subcommand, backend) {
                         continue;
                     }

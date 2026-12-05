@@ -4545,6 +4545,164 @@ fn a_session_start_hands_a_backlog_over_once() {
     let text = look["result"]["content"][0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("the backlog question"), "the look brings the text back: {look}");
 }
+/* Another installation of amesh owns its own SessionStart group: an upgrade that moves one
+program leaves that group's trigger and its approval exactly as they were, and the group is not
+rewritten at all */
+#[test]
+fn setup_from_leaves_another_installations_codex_group_alone() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| {
+        json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10})
+    };
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity = json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let elsewhere = json!({"matcher": old, "hooks": [amesh("/other dir/amesh")]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [
+            {"matcher": old, "hooks": [amesh("/old dir/amesh")]},
+            elsewhere.clone()
+        ]}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let key = |group: usize| format!("{}:session_start:{group}:0", hooks_path.display());
+    let elsewhere_hash = trust(&elsewhere["hooks"][0], old);
+    fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
+            key(0),
+            trust(&amesh("/old dir/amesh"), old),
+            key(1),
+            elsewhere_hash
+        ),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!("startup|resume|clear|compact"), "{after}");
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{after}"
+    );
+    assert_eq!(after["hooks"]["SessionStart"][1], elsewhere, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(elsewhere_hash.as_str()),
+        "{config}"
+    );
+    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved_handler, "startup|resume|clear|compact").as_str()),
+        "{config}"
+    );
+}
+
+/* another installation's amesh hook in the same group makes the trigger shared: the trigger and
+that hook's approval are kept, and only the moved hook's trust follows its command */
+#[test]
+fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| {
+        json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10})
+    };
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity = json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let theirs = amesh("/other dir/amesh");
+    let group = json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), theirs.clone()]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
+    )
+    .unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks_path.display());
+    let theirs_hash = trust(&theirs, old);
+    fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
+            key(0),
+            trust(&group["hooks"][0], old),
+            key(1),
+            theirs_hash
+        ),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group_after = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group_after["matcher"], json!(old), "{after}");
+    assert_eq!(group_after["hooks"][1], theirs, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(theirs_hash.as_str()),
+        "{config}"
+    );
+    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved_handler, old).as_str()),
+        "{config}"
+    );
+}
 
 #[test]
 fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset() {

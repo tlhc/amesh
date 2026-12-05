@@ -2841,8 +2841,8 @@ back afterwards */
 pub(super) const CODEX_SESSION_START_MATCHER: &str = "startup|resume|clear|compact";
 
 /* what an upgrade finds when it looks at a Codex SessionStart group: the trigger amesh writes
-now, the one it wrote before the compact source was added, another program's hook sharing the
-group, a trigger someone else chose, or no amesh hook at all */
+now, the one it wrote before the compact source was added, another program's or another
+installation's hook sharing the group, a trigger someone else chose, or no amesh hook at all */
 pub(super) enum SessionStartTrigger {
     Changed,
     Covers,
@@ -2851,21 +2851,26 @@ pub(super) enum SessionStartTrigger {
     Absent,
 }
 
-/* Hands a group the compact source, and only a group that is wholly amesh's: a shared group's
-trigger also decides when another program's hook runs, and its trust hash was approved for that
-trigger. A group with no trigger already takes every source, so nothing changes there */
-pub(super) fn take_compact_source(group: &mut Value) -> SessionStartTrigger {
+/* Hands a group the compact source, and only a group whose handlers all belong to the
+installation this upgrade moves: a group that another program's or another installation's hook
+shares runs on this trigger too, and its approval named that trigger. A group with no trigger
+already takes every source, so nothing changes there */
+pub(super) fn take_compact_source(
+    group: &mut Value,
+    owned: &impl Fn(&str) -> bool,
+) -> SessionStartTrigger {
     let Some(handlers) = group["hooks"].as_array() else {
         return SessionStartTrigger::Absent;
     };
-    let mine = handlers
+    let mine: Vec<Option<String>> = handlers
         .iter()
-        .filter(|handler| hook_line::is_amesh(handler, "session", Backend::Codex))
-        .count();
-    if mine == 0 {
+        .map(|handler| hook_line::amesh_program(handler, "session", Backend::Codex))
+        .collect();
+    let amesh = mine.iter().filter(|program| program.is_some()).count();
+    if amesh == 0 {
         return SessionStartTrigger::Absent;
     }
-    if mine != handlers.len() {
+    if amesh != handlers.len() || mine.iter().flatten().any(|program| !owned(program)) {
         return SessionStartTrigger::Shared;
     }
     match group.get("matcher").and_then(Value::as_str) {
