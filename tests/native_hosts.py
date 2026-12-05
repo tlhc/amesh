@@ -772,42 +772,49 @@ class ClaudeLifecycleScript(Script):
         self.fail_once = False
         self.still_open = []
         self.marks = {}
+        self.call_lock = threading.Lock()
 
     def forget(self, cid):
-        """a cleared session starts the ask over — the model may be handed it whole again — and
-        puts the host's deferred tools back behind ToolSearch, the way a new session does"""
+        """a cleared session starts the tool state over: the deferred asks and pending steps of
+        the old one are gone and the host's tools sit behind ToolSearch again, while what the
+        model was handed stays recorded, so an ask that should not come back is caught if it
+        does"""
         with self.lock:
-            self.handled.discard(cid)
             self.deferred = [(held, text) for held, text in self.deferred if held != cid]
+            self.steps = [step for step in self.steps
+                          if not (isinstance(step[1], dict) and step[1].get("correlation_id") == cid)]
             self.searched = set()
 
     def __call__(self, path, body):
-        latest = latest_input(path, body)
-        if self.fail_once and tool_outputs(path, latest):
-            self.fail_once = False
-            self.begin_compaction()
-            self.marks["from_seq"] = last_seq(self.model)
-            return Failure(400, {"type": "error", "error": {"type": "prompt_too_long",
-                                                            "message": "prompt is too long: 100000 tokens > 100 maximum"}})
-        if self.compacting:
-            if "Respond with TEXT ONLY" in "\n".join(strings(latest)):
-                self.summaries += 1
-                self.marks["to_seq"] = last_seq(self.model)
-                return Text("summary: the session went through numbered rounds")
-            self.end_compaction(self.still_open)
-        text = "\n".join(strings(latest))
-        numbers = [n for n in map(int, re.findall(r"\bround (\d+)\b", text)) if n not in self.rounds]
-        stash = self.deferred if (numbers and self.ack_from and max(numbers) < self.ack_from) else None
-        if stash is not None:
-            self.deferred = []
-        try:
-            reply = super().__call__(path, body)
-        finally:
+        # one call at a time: the fail marker, the window marks and the compacting flag belong
+        # to whichever request sees them, and a second request in flight must not race them
+        with self.call_lock:
+            latest = latest_input(path, body)
+            if self.fail_once and tool_outputs(path, latest):
+                self.fail_once = False
+                self.begin_compaction()
+                self.marks["from_seq"] = last_seq(self.model)
+                return Failure(400, {"type": "error", "error": {"type": "prompt_too_long",
+                                                                "message": "prompt is too long: 100000 tokens > 100 maximum"}})
+            if self.compacting:
+                if "Respond with TEXT ONLY" in "\n".join(strings(latest)):
+                    self.summaries += 1
+                    self.marks["to_seq"] = last_seq(self.model)
+                    return Text("summary: the session went through numbered rounds")
+                self.end_compaction(self.still_open)
+            text = "\n".join(strings(latest))
+            numbers = [n for n in map(int, re.findall(r"\bround (\d+)\b", text)) if n not in self.rounds]
+            stash = self.deferred if (numbers and self.ack_from and max(numbers) < self.ack_from) else None
             if stash is not None:
-                self.deferred = stash + self.deferred
-        if isinstance(reply, (Text, Tool)) and getattr(reply, "usage", None) is None:
-            reply.usage = self.usage
-        return reply
+                self.deferred = []
+            try:
+                reply = super().__call__(path, body)
+            finally:
+                if stash is not None:
+                    self.deferred = stash + self.deferred
+            if isinstance(reply, (Text, Tool)) and getattr(reply, "usage", None) is None:
+                reply.usage = self.usage
+            return reply
 
 
 def claude_lifecycle_session():
@@ -844,23 +851,27 @@ def claude_lifecycle_session():
         return end_at
 
     def inject(label, nonce_text):
-        """an ask to the idle session: its own turn takes it, defers it and ends open"""
+        """an ask to the idle session: its own turn takes it and defers it, leaving it open"""
         at = events.drain()
         ask = dict(send_ask(env, "l2-life", nonce_text), label=label)
-        end_at = events.wait(result, after=at, seconds=120)
-        look = amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", "0")
-        check(f"claude-life: the ask {label} ends its turn open", end_at is not None and look.get("open") is True,
-              json.dumps(look)[:300])
+        events.wait(result, after=at, seconds=120)
         return ask
 
     try:
-        turn("round 1", 1)
+        first_end = turn("round 1", 1)
+        # the session the compaction must keep: the hub's and the stream's own, before any of it
+        sessions["before"] = session_of(env, "l2-life")
+        sessions["stream"] = events.seen[first_end].get("session_id") if first_end is not None else None
         check("claude-life: the sender registers in the session's circle", register_sender(env).get("ok") is True)
         asks.append(inject("put off before the compaction", "defer A"))
         b_before = last_seq(model)
         asks.append(inject("put off beside the first", "defer B"))
         # the turn that crosses the limit: its tool loop answers with the error the host recovers
         # from, and the recovery compacts while both asks are open and already shown
+        looks = {ask["cid"]: amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", "0") for ask in asks[:2]}
+        check("claude-life: both asks are shown and still open when the compacting round starts",
+              all(ask["cid"] in script.handled for ask in asks[:2]) and all(look.get("open") is True for look in looks.values()),
+              json.dumps({cid: look.get("open") for cid, look in looks.items()})[:300])
         script.fail_once = True
         script.still_open = [ask["cid"] for ask in asks[:2]]
         boundary_at = events.drain()
@@ -872,11 +883,16 @@ def claude_lifecycle_session():
               boundary is not None and boundary.get("compact_metadata", {}).get("trigger") == "auto",
               str([(event.get("type"), event.get("subtype")) for event in events.seen[boundary_at:]][:12]))
         starts = [given for given in hook_inputs("l2-life", "SessionStart") if given.get("source") == "compact"]
-        sessions["before"] = starts[0].get("session_id") if starts else None
         boundary_session = str(boundary.get("session_id", "")) if boundary else None
-        check("claude-life: the auto compaction runs SessionStart with source compact in the session's own id",
-              len(starts) == 1 and boundary_session == str(sessions["before"]),
-              f"boundary {boundary_session}; starts {[(g.get('source'), str(g.get('session_id'))[:16]) for g in starts]}")
+        round2_session = events.seen[end_at].get("session_id") if end_at is not None else None
+        check("claude-life: the auto compaction keeps the session it started in, hook, boundary and round alike",
+              bool(sessions["before"]) and sessions["before"] == sessions["stream"] and len(starts) == 1
+              and str(starts[0].get("session_id")) == sessions["before"] and boundary_session == sessions["before"]
+              and round2_session == sessions["before"],
+              f"hub {sessions['before']}; stream {sessions['stream']}; boundary {boundary_session}; "
+              f"round 2 {round2_session}; starts {[(g.get('source'), str(g.get('session_id'))[:16]) for g in starts]}")
+        check("claude-life: the hub still holds a session after the compaction",
+              bool(session_of(env, "l2-life")), str(session_of(env, "l2-life")))
         turn("round 3", 3)
         turn("round 4", 4)
         asks.append(inject("put off before the clear", "defer C"))
@@ -887,6 +903,7 @@ def claude_lifecycle_session():
               deferred_c["cid"] in script.handled and look.get("open") is True, json.dumps(look)[:300])
         # the user clears the session while the ask is open
         clear_at = events.drain()
+        clear_seq = last_seq(model)
         send_user(process, "/clear")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -903,16 +920,21 @@ def claude_lifecycle_session():
               sessions.get("after") is not None and session_of(env, "l2-life") == sessions.get("after"),
               str(session_of(env, "l2-life")))
         script.forget(deferred_c["cid"])
-        clear_seq = last_seq(model)
-        # a drainer must be running for the new session: an ask to the idle session starts a
-        # turn of its own, the way the asks before the clear did
+        # a drainer must be running for the new session: an ask to the idle session is taken,
+        # acked and closed with no user input at all — anything less is a delivery defect
         at = events.drain()
         asks.append(dict(send_ask(env, "l2-life", "fresh after the clear"), label="after the clear"))
-        spoke = events.wait(lambda event: event.get("type") == "assistant", after=at, seconds=30)
-        fresh_end = events.wait(result, after=at, seconds=30)
+        fresh = asks[-1]
+        acked = events.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
+                            and fresh["cid"] in json.dumps(event), after=at, seconds=30)
+        fresh_end = events.wait(result, after=acked, seconds=30) if acked is not None else None
+        look = amesh_json(env, "peer", "wait", fresh["cid"], "--timeout-seconds", "0") if acked is not None else {}
+        carried = any(fresh["nonce"] in "\n".join(strings(entry["body"]))
+                      for entry in model.requests() if isinstance(entry["body"], dict))
         detail = ""
-        if spoke is None or fresh_end is None:
-            locks = sorted(name for name in os.listdir(os.path.join(home, ".amesh", "drainers")))
+        if acked is None or fresh_end is None or look.get("open") is not False:
+            drainers = os.path.join(home, ".amesh", "drainers")
+            locks = sorted(os.listdir(drainers)) if os.path.isdir(drainers) else []
             log = ""
             try:
                 with open(os.path.join(home, ".amesh", "hook-ws-l2-life.log"), encoding="utf-8", errors="replace") as f:
@@ -920,11 +942,14 @@ def claude_lifecycle_session():
             except OSError:
                 pass
             row = next((row for row in (snapshot(env).get("peers") or []) if row.get("peer_id") == "l2-life"), {})
-            detail = f"drainer files {locks}; ws log {log!r}; hub queued {row.get('queued')}"
-        check("claude-life: an ask after the clear starts a turn of its own while the session is idle",
-              spoke is not None and fresh_end is not None, detail)
-        turn("round 5", 5)
-        turn("round 6", 6)
+            detail = f"drainer files {locks}; ws log {log!r}; hub queued {row.get('queued')}; {json.dumps(look)[:200]}"
+        check("claude-life: an ask after the clear is taken, acked and closed while the session stays idle",
+              acked is not None and fresh_end is not None and look.get("open") is False
+              and look.get("closed_by") == "recipient" and look.get("reply") == f"got {fresh['nonce']}" and carried,
+              detail)
+        if acked is not None and fresh_end is not None:
+            turn("round 5", 5)
+            turn("round 6", 6)
         for ask in asks:
             await_ack(env, ask)
         # the asker's own record of the retired ask: exactly one failed ack
@@ -978,26 +1003,36 @@ def claude_lifecycle_session():
           sorted(script.restored) == sorted([deferred_a["cid"], deferred_b["cid"]]),
           f"restored {script.restored}")
 
-    # reminders while both asks are open name both by id and sender alone
+    # reminders while both asks are open name both by id and sender alone: every row equals
+    # that ask's two keys with the sender's own name, both asks are named somewhere, one list
+    # holds both, and each request's lists carrying such rows match its reading instructions
     both = (deferred_a, deferred_b)
-    reminders, wrong = [], []
+    exact = {ask["cid"]: {"correlation_id": ask["cid"], "from_peer": "l2-sender"} for ask in both}
+    named = {ask["cid"]: 0 for ask in both}
+    reminders, wrong, together = [], [], 0
     for req in requests:
         if not (b_before < req["seq"] <= compaction["from_seq"]) or req["path"] not in ROUTES:
             continue
         text = "\n".join(strings(latest_input(req["path"], req["body"])))
-        rows = [row for row in pending_rows(text) if row.get("correlation_id") in {ask["cid"] for ask in both}]
+        rows = [row for row in pending_rows(text) if row.get("correlation_id") in exact]
         if not rows:
             continue
         reminders.append(req["seq"])
+        for row in rows:
+            named[row["correlation_id"]] += 1
         naming = sum(1 for match in PENDING.finditer(text)
-                     if any(set(row) == {"correlation_id", "from_peer"} for row in pending_rows(match.group(0))))
+                     if any(row == exact[row.get("correlation_id")] for row in pending_rows(match.group(0))
+                            if row.get("correlation_id") in exact))
         named_whole = [ask["label"] for ask in both
                        if any(row.get("correlation_id") == ask["cid"] for row in rows) and ask["nonce"] in text]
-        if not (all(set(row) == {"correlation_id", "from_peer"} for row in rows)
+        if not (all(row == exact[row.get("correlation_id")] for row in rows)
                 and not named_whole and text.count(READ_BACK) == naming):
             wrong.append((req["seq"], rows[:2], named_whole, text.count(READ_BACK), naming))
+        if {deferred_a["cid"], deferred_b["cid"]} <= {row.get("correlation_id") for row in rows}:
+            together += 1
     check("claude-life: every reminder while both asks are open names both by id and sender alone, with one reading instruction a list",
-          bool(reminders) and not wrong, f"reminders {reminders}; wrong {json.dumps(wrong)[:400]}")
+          bool(reminders) and not wrong and all(count >= 1 for count in named.values()) and together >= 1,
+          f"reminders {reminders}; named {named}; together {together}; wrong {json.dumps(wrong)[:400]}")
 
     # a clear moves Claude Code to a session of its own, and the hub then retires the open ask
     # under the replaced name instead of handing it back: no request after the clear carries it,
