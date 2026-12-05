@@ -35,6 +35,8 @@ import urllib.request
 
 windows = os.name == "nt"
 failures = []
+# a failure's detail holds the run's Chinese path, which a cp1252 console cannot encode
+sys.stdout.reconfigure(errors="backslashreplace")
 
 
 def check(name, ok, detail=""):
