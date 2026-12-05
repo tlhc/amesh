@@ -148,16 +148,37 @@ def amesh(*args, timeout=60):
     return code, stdout, stderr
 
 
-def start(log_name, argv, new_session=False):
+def start(log_name, argv, new_session=False, extra_env=None):
     """a long-running child of this run: output to files, the pid returned for the cleanup"""
     out_path, err_path = os.path.join(root, f"{log_name}.out"), os.path.join(root, f"{log_name}.err")
     log_paths[log_name] = (out_path, err_path)
-    options = {"stdin": subprocess.DEVNULL, "env": env, "cwd": work}
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    options = {"stdin": subprocess.DEVNULL, "env": run_env, "cwd": work}
     if new_session and not windows:
         options["start_new_session"] = True
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         options["stdout"], options["stderr"] = out, err
         return subprocess.Popen(argv, **options)
+
+
+def codex_native(shim):
+    """the vendor binary the official 0.172.0 shim runs, when the install is npm's: its
+    bin/codex.js spawns <platform package>/vendor/<triple>/bin/codex.exe with the arguments
+    it was given, unchanged, adding only CODEX_MANAGED_PACKAGE_ROOT and
+    CODEX_MANAGED_BY_NPM=1 to the environment. Spawning that binary here gives the run the
+    server's real pid instead of the shim chain's, so the cleanup reaches it"""
+    if not windows or not shim:
+        return None, None
+    bin_root = os.path.dirname(shim)
+    for package, triple in (("@openai/codex-win32-x64", "x86_64-pc-windows-msvc"),
+                            ("@openai/codex-win32-arm64", "aarch64-pc-windows-msvc")):
+        exe = os.path.join(bin_root, "node_modules", package, "vendor", triple, "bin", "codex.exe")
+        if os.path.exists(exe):
+            managed_root = os.path.realpath(os.path.join(bin_root, "node_modules", "@openai", "codex"))
+            return exe, {"CODEX_MANAGED_PACKAGE_ROOT": managed_root, "CODEX_MANAGED_BY_NPM": "1"}
+    return None, None
 
 
 def read_log(log_name):
@@ -166,8 +187,11 @@ def read_log(log_name):
         return f.read().decode(errors="replace")
 
 
-def stop(process):
+def stop(process, label, notes):
+    """ends this run's child and records how it ended, so a leftover can be told apart from
+    a process the run never held"""
     if process.poll() is not None:
+        notes.append(f"{label} pid {process.pid} had already exited (code {process.poll()})")
         return
     if windows:
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
@@ -182,6 +206,35 @@ def stop(process):
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
         process.kill()
+        process.wait()
+    notes.append(f"{label} pid {process.pid} stopped (code {process.poll()})")
+
+
+def remaining_files(base, limit=8):
+    """a few paths still under the root, files first: a leftover names what holds it"""
+    found = []
+    for dirpath, _, files in os.walk(base):
+        for name in files:
+            found.append(os.path.relpath(os.path.join(dirpath, name), base))
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def remove_tree(path):
+    """rmtree that records the errors instead of swallowing them, so a leftover can be
+    told apart from a path the run never wrote"""
+    errors = []
+
+    def record(function, target, excinfo):
+        if len(errors) < 4:
+            errors.append(f"{target}: {excinfo}")
+
+    try:
+        shutil.rmtree(path, onexc=record)
+    except TypeError:
+        shutil.rmtree(path, onerror=record)
+    return errors
 
 
 def program_of(pid):
@@ -223,7 +276,13 @@ drainer = None
 server = None
 try:
     if codex_bin:
-        server = start("app-server", [codex_bin, "app-server", "--listen", "unix://"], new_session=True)
+        native_bin, native_env = codex_native(codex_bin)
+        if native_bin:
+            print(f"     the App Server runs its vendor binary {native_bin} (the shim's own target)")
+        else:
+            print(f"     the App Server runs the shim {codex_bin}; no vendor binary was found beside it")
+        server = start("app-server", [native_bin or codex_bin, "app-server", "--listen", "unix://"],
+                       new_session=True, extra_env=native_env)
         check("the App Server binds its control socket",
               wait_for("sock", lambda: os.path.exists(sock), 30) is not None,
               f"{sock} never appeared; stderr: {read_log('app-server')[-300:]}")
@@ -270,10 +329,11 @@ try:
         print(f"     pending while the drainer is live: inbox {len(inbox)}, lease {lease} "
               f"(recorded, not asserted: the recv promise holds the inbox)")
 finally:
+    notes = []
     if drainer is not None:
-        stop(drainer)
+        stop(drainer, "drainer", notes)
     if server is not None:
-        stop(server)
+        stop(server, "app-server", notes)
     pid = listening_pid()
     program = program_of(pid) if pid else None
     if pid and program and same_file(program, exe):
@@ -287,13 +347,21 @@ finally:
         if health() is None:
             break
         time.sleep(0.1)
-    check("this run's hub is gone", health() is None, "the port still answers after the cleanup")
-    for _ in range(3):
-        shutil.rmtree(root, ignore_errors=True)
+    check("this run's hub is gone", health() is None,
+          f"pid {pid} still answers; " + "; ".join(notes))
+    errors = []
+    for _ in range(20):
         if not os.path.exists(root):
             break
-        time.sleep(0.5)
-    check("this run's files are gone", not os.path.exists(root), f"{root} is still held")
+        errors = remove_tree(root)
+        if os.path.exists(root):
+            time.sleep(0.6)
+    held = remaining_files(root)
+    sock_note = ("the control socket is still bound" if os.path.exists(sock)
+                 else "the control socket is gone")
+    check("this run's files are gone", not os.path.exists(root),
+          f"{root} is still held; {sock_note}; "
+          + "; ".join(notes + [f"left behind: {name}" for name in held] + errors))
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
 sys.exit(1 if failures else 0)
