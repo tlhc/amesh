@@ -1,18 +1,18 @@
-/* Windows. The hub, the CLI and the TUI run here, and Claude Code's inbox pipe is reached from
-here. The Codex App Server socket comes in a later step: until then a delivery to it reports
-that it is unsupported. */
+/* Windows. The hub, the CLI and the TUI run here, and both local hosts are reached from here:
+Claude Code's inbox pipe and the Codex App Server socket. */
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsRawHandle, AsSocket, BorrowedSocket, FromRawHandle, OwnedHandle, RawHandle,
+};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
-use std::time::Instant;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
@@ -121,15 +121,9 @@ pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>>
     }
 }
 
-/* a stream to a local host; the Codex App Server socket is reached in a later step */
-pub(crate) type LocalStream = Box<dyn LocalIo>;
-
-pub(crate) trait LocalIo:
-    tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin
-{
-}
-
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> LocalIo for T {}
+/* a stream to a local host: the Codex App Server socket. Claude Code's inbox takes whole
+messages through send_local instead */
+pub(crate) type LocalStream = tokio_util::compat::Compat<async_io::Async<UnixSocket>>;
 
 fn is_pipe(path: &Path) -> bool {
     path.as_os_str()
@@ -138,11 +132,18 @@ fn is_pipe(path: &Path) -> bool {
         .starts_with(r"\\.\pipe\")
 }
 
-pub(crate) async fn connect_local(_: &Path) -> io::Result<LocalStream> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the Codex app-server socket is not supported on Windows yet",
-    ))
+/* tokio has no AF_UNIX here, so async-io drives the socket and tokio-util hands it to tokio */
+pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+    let address = socket2::SockAddr::unix(path)?;
+    let socket = tokio::task::spawn_blocking(move || {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&address, Duration::from_secs(2))?;
+        Ok::<_, io::Error>(socket)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    Ok(async_io::Async::new(UnixSocket(socket))?.compat())
 }
 
 /* One whole message to Claude Code's inbox pipe, sent once Windows has finished the write.
@@ -238,6 +239,34 @@ fn send_pipe(path: &Path, message: &[u8], limit: Duration) -> io::Result<()> {
     }
     Ok(())
 }
+
+/* async-io drives a socket only through a type that promises to keep it open */
+pub(crate) struct UnixSocket(socket2::Socket);
+
+impl io::Read for UnixSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut &self.0, buf)
+    }
+}
+
+impl io::Write for UnixSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut &self.0, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut &self.0)
+    }
+}
+
+impl AsSocket for UnixSocket {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        self.0.as_socket()
+    }
+}
+
+/* SAFETY: the reads and writes above only borrow the socket, so none of them drops it */
+unsafe impl async_io::IoSafe for UnixSocket {}
 
 /* whether anything is at the name a local endpoint goes by. Opening a pipe takes one of its
 instances from the server, so a pipe is asked instead whether it has any, free or busy */
