@@ -81,6 +81,8 @@ jobs:
         with:
           name: native-hosts-run
           path: ${{ steps.hosts.outputs.temp }}\amxh-*
+          # each profile's .amesh holds the hub's serve.log and state
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
       - name: Unit tests on Windows
