@@ -1262,9 +1262,309 @@ def pi_session():
     stop_hub(env)
 
 
+class LifecycleScript(Script):
+    """A script that answers one round's first turn request with the error a host reads as a
+    context overflow, so the host summarizes and retries that prompt. The failing request never
+    reaches the base script, so its round has not started yet and the retry's ack steps come
+    first. The window opens on that error and closes on the first tool-offering request after the
+    summaries: that request is the retry, and it is where a compaction hands the asks still open
+    back. An ask kept open stays out of the ack steps a new round would otherwise hand out."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.overflow_on_round = None
+        self.overflowed = 0
+        self.still_open = []
+        self.kept_open = set()
+
+    def overflow(self, number, still_open):
+        """the round whose next attempt fails, and the asks open when the host compacts"""
+        self.overflow_on_round = number
+        self.still_open = list(still_open)
+
+    def settle_later(self, cid):
+        """a round that starts from now on does not hand out an ack for this ask by itself"""
+        self.kept_open.add(cid)
+
+    def __call__(self, path, body):
+        if self.kept_open:
+            with self.lock:
+                self.deferred = [pair for pair in self.deferred if pair[0] not in self.kept_open]
+                self.steps = [step for step in self.steps
+                              if not (step[0] == "amesh_ack"
+                                      and step[1].get("correlation_id") in self.kept_open)]
+        turn = path in ROUTES and bool(offered_tools(body))
+        if self.compacting and turn:
+            still_open, self.still_open = self.still_open, []
+            self.end_compaction(still_open)
+        if self.overflow_on_round is not None and turn and not self.compacting:
+            latest = "\n".join(strings(latest_input(path, body)))
+            if re.search(rf"\bround {self.overflow_on_round}\b", latest):
+                self.overflow_on_round = None
+                self.overflowed += 1
+                self.begin_compaction()
+                return Failure(413, {"error": {"message": "Request exceeds the maximum size",
+                                                "type": "request_too_large"}})
+        return super().__call__(path, body)
+
+
+def overflow_window(model, began, round_number):
+    """where a compaction the host ran on its own began and ended. Every request past began that
+    offers no tools is a summary, so the last request before the first of them is the turn as it
+    stood, and the retry is the first turn request after them"""
+    quiet = sorted(entry["seq"] for entry in model.requests()
+                   if entry["seq"] > began and entry["path"] in ROUTES
+                   and isinstance(entry["body"], dict) and not offered_tools(entry["body"]))
+    return {"from_seq": max(began, quiet[0] - 1) if quiet else began, "began": time.time(),
+            "to_seq": quiet[-1] if quiet else began, "round": round_number}
+
+
 def pi_lifecycle_session():
     """WP3 (Pi): a context overflow that compacts and retries, a switch to another session, and two
     asks open at once"""
+    pi = program("pi")
+    if not pi:
+        return
+    home, env = profile_env("pi-life")
+    script = LifecycleScript(holds={4})
+    model = FakeModel(script, os.path.join(root, "pi-life-model.jsonl")).start()
+    agent = os.path.join(home, ".pi", "agent")
+    os.makedirs(agent)
+    env["PI_CODING_AGENT_DIR"] = agent
+    with open(os.path.join(agent, "models.json"), "w", encoding="utf-8") as f:
+        json.dump({"providers": {"stub": {"baseUrl": f"http://127.0.0.1:{model.port}/v1", "api": "openai-completions",
+                                          "apiKey": "not-a-real-key", "models": [{"id": "stub-model"}]}}}, f)
+    # the summary really stands in for the rest, so a compaction can drop an ask's own turn
+    with open(os.path.join(agent, "settings.json"), "w", encoding="utf-8") as f:
+        json.dump({"compaction": {"keepRecentTokens": 50}}, f)
+    peer = "l2-pi-life"
+    code, _, err = run([exe, "setup", "pi", "--peer-id", peer], env)
+    check("pi-life: amesh setup succeeds", code == 0, err[-300:])
+    process, lines, errors = start([pi, "--mode", "rpc", "--provider", "stub", "--model", "stub-model",
+                                    "--session-dir", os.path.join(home, "pi-sessions")], env)
+    events = Events(lines)
+    settled = lambda event: event.get("type") == "agent_settled"
+    asks, compactions = [], []
+
+    def send(number):
+        """hand Pi one user round and return where its events start, without waiting"""
+        at = len(events.seen)
+        process.stdin.write((json.dumps({"id": f"req-{number}", "type": "prompt", "message": f"round {number}"})
+                             + "\n").encode())
+        process.stdin.flush()
+        return at
+
+    def wait_settle(at, seconds=180):
+        return events.wait(settled, after=at, seconds=seconds)
+
+    def prompt(number, seconds=180):
+        at = send(number)
+        return at, wait_settle(at, seconds)
+
+    def run_after(index, seconds=120):
+        """the run an ask starts on an idle session, waited for its settle"""
+        at = events.wait(lambda event: event.get("type") == "agent_start", after=index + 1, seconds=60)
+        return events.wait(settled, after=at, seconds=seconds) if at is not None else None
+
+    def put_off(label):
+        """an ask whose text leaves the model to put it off, open after its run"""
+        ask = dict(send_ask(env, peer, label), label=label, after=last_seq(model))
+        asks.append(ask)
+        return ask
+
+    def open_ask(ask):
+        return amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", "0").get("open") is True
+
+    def new_input(entry):
+        return "\n".join(strings(latest_input(entry["path"], entry["body"])))
+
+    def where_restored(start, stop, cids):
+        """the requests between two seqs that name an ask of cids whole, with its marker"""
+        found = []
+        for entry in model.requests():
+            if not start < entry["seq"] <= stop or entry["path"] not in ROUTES:
+                continue
+            for row in pending_rows(new_input(entry)):
+                if row.get("correlation_id") in cids and "text" in row:
+                    found.append((entry["seq"], row))
+        return found
+
+    def settled_without_debt(name, closed):
+        """the hub owes the session nothing and each ask closed once with its own nonce"""
+        deadline = time.monotonic() + 30
+        row = {}
+        while time.monotonic() < deadline:
+            row = next((row for row in snapshot(env).get("peers") or [] if row.get("peer_id") == peer), {})
+            if row.get("queued") == 0:
+                break
+            time.sleep(0.25)
+        check(f"{name}: the hub owes the session nothing", row.get("queued") == 0, str(row)[:300])
+        for ask in closed:
+            result = ask.get("result") or {}
+            check(f"{name}: ask {ask['label']} closes with the ack of its own nonce",
+                  result.get("open") is False and result.get("reply") == f"got {ask['nonce']}"
+                  and result.get("closed_by") == "recipient", json.dumps(result)[:300])
+        check(f"{name}: no ask is shown to the model twice", not script.duplicates,
+              "; ".join(script.duplicates[:6]))
+
+    try:
+        first_at, first_end = prompt(1)
+        check("pi-life: round 1 settles", first_end is not None,
+              f"{[event.get('type') for event in events.seen[first_at:]][:12]}")
+        check("pi-life: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+
+        # 1. one ask put off, then a context overflow: the host summarizes and retries that prompt
+        deferred = put_off("defer overflow")
+        run_end = run_after(first_end if first_end is not None else len(events.seen))
+        check("pi-life: the ask sent to the idle session runs and leaves the ask open",
+              run_end is not None and deferred["cid"] in script.handled and open_ask(deferred),
+              f"{[event.get('type') for event in events.seen[-12:]]}")
+        began = last_seq(model)
+        script.overflow(2, [deferred["cid"]])
+        second_at, second_end = prompt(2)
+        compactions.append(overflow_window(model, began, 2))
+        settled_at = last_seq(model)
+        check("pi-life: the overflowing request is answered with the error a host compacts on",
+              script.overflowed == 1, f"overflowed {script.overflowed}")
+        check("pi-life: the host summarizes after the error and the retried round settles",
+              script.summaries >= 1 and second_end is not None,
+              f"summaries {script.summaries}; {[event.get('type') for event in events.seen[second_at:]][:16]}")
+        retried = first_turn_request(model, compactions[0]["to_seq"])
+        retried_text = new_input(retried) if retried else ""
+        check("pi-life: the retried round carries the prompt the user sent",
+              "round 2" in retried_text, retried_text[-300:])
+        rows = [row for row in pending_rows(retried_text) if "text" in row
+                and row.get("correlation_id") == deferred["cid"]]
+        check("pi-life: the retried request hands the open ask back once, whole and marked restored",
+              len(rows) == 1 and rows[0].get("text") == deferred["nonce"]
+              and "context restored" in str(rows[0].get("status", "")),
+              f"rows {json.dumps(rows)[:300]}; elsewhere {where_restored(compactions[0]['to_seq'], settled_at, {deferred['cid']})}")
+        check("pi-life: the retried request carries the mesh's rules again",
+              f"you are {peer} in circle" in retried_text, retried_text[-400:])
+        check("pi-life: the script saw the restored ask in the retried request",
+              script.restored == [deferred["cid"]], str(script.restored))
+        check_named("pi-life", model, deferred, deferred["after"], compactions[0]["from_seq"])
+        await_ack(env, deferred)
+        check_asks("pi-life", model, script, [deferred], peer, env, 2, compaction=compactions[0])
+
+        # 2. two asks open at once: one list naming both, and the next overflow hands each back once
+        third_at, third_end = prompt(3)
+        check("pi-life: round 3 settles", third_end is not None,
+              f"{[event.get('type') for event in events.seen[third_at:]][:12]}")
+        holding, release = script.holds[4]
+        fourth_at = send(4)
+        held = holding.wait(60)
+        one, two = put_off("defer two one"), put_off("defer two two")
+        time.sleep(1.5)
+        release.set()
+        fourth_end = wait_settle(fourth_at) if held else None
+        check("pi-life: the round that carried two asks settles with both still open",
+              held and fourth_end is not None and {one["cid"], two["cid"]} <= script.handled
+              and all(open_ask(ask) for ask in (one, two)),
+              f"held {held}; {[event.get('type') for event in events.seen[fourth_at:]][:16]}")
+        began = last_seq(model)
+        restored_before = list(script.restored)
+        script.overflow(5, [one["cid"], two["cid"]])
+        fifth_at, fifth_end = prompt(5)
+        compactions.append(overflow_window(model, began, 5))
+        check("pi-life: the second overflow is answered once and its round settles",
+              script.overflowed == 2 and fifth_end is not None,
+              f"overflowed {script.overflowed}; {[event.get('type') for event in events.seen[fifth_at:]][:16]}")
+        for ask in (one, two):
+            check_named("pi-life", model, ask, ask["after"], compactions[1]["from_seq"])
+        exact = [{"correlation_id": ask["cid"], "from_peer": "l2-sender"} for ask in (one, two)]
+        together = []
+        for entry in model.requests():
+            if entry["seq"] >= compactions[1]["from_seq"] or entry["path"] not in ROUTES:
+                continue
+            text = new_input(entry)
+            for match in PENDING.finditer(text):
+                rows = pending_rows(match.group(0))
+                if len(rows) == len(exact) and all(row in rows for row in exact):
+                    together.append((entry["seq"], text[match.end():].count(READ_BACK)))
+        check("pi-life: both open asks appear in one list with exactly one reading instruction",
+              bool(together) and all(count == 1 for _, count in together), str(together)[:300])
+        want = {one["cid"], two["cid"]}
+        retried = first_turn_request(model, compactions[1]["to_seq"])
+        retried_text = new_input(retried) if retried else ""
+        rows = [row for row in pending_rows(retried_text) if "text" in row
+                and row.get("correlation_id") in want]
+        for ask in (one, two):
+            mine = [row for row in rows if row.get("correlation_id") == ask["cid"]]
+            check(f"pi-life: the retried request hands the ask of {ask['label']} back once, whole and marked restored",
+                  len(mine) == 1 and mine[0].get("text") == ask["nonce"]
+                  and "context restored" in str(mine[0].get("status", "")), str(mine)[:300])
+        check("pi-life: the retried request after the second compaction carries the mesh's rules again",
+              f"you are {peer} in circle" in retried_text, retried_text[-400:])
+        check("pi-life: the script saw both asks come back in the retried request",
+              sorted(script.restored[len(restored_before):]) == sorted(want),
+              str(script.restored[len(restored_before):]))
+        for ask in (one, two):
+            await_ack(env, ask)
+        settled_without_debt("pi-life", [one, two])
+
+        # 3. a switch of sessions: the hub closes what the old session still owed, and an ask sent
+        #    after the switch is delivered and settled on its own
+        gate = put_off("defer switch")
+        script.settle_later(gate["cid"])
+        run_end = run_after(fifth_end if fifth_end is not None else len(events.seen))
+        check("pi-life: the ask meant for the switch is shown in the old session and still open",
+              run_end is not None and gate["cid"] in script.handled and open_ask(gate))
+        old_session = session_of(env, peer)
+        before_switch = last_seq(model)
+        switch_at = len(events.seen)
+        process.stdin.write((json.dumps({"id": "switch-1", "type": "new_session"}) + "\n").encode())
+        process.stdin.flush()
+        answer_at = events.wait(lambda event: event.get("type") == "response"
+                                and event.get("command") == "new_session", after=switch_at, seconds=60)
+        answer = events.seen[answer_at] if answer_at is not None else {}
+        check("pi-life: the session switches",
+              answer.get("success") is True and not (answer.get("data") or {}).get("cancelled"),
+              json.dumps(answer)[:300])
+        # the switch registers the new session with the hub on its own: only then is the ask of the
+        # old one closed, and only then can a prompt be asked what the new session is owed
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and session_of(env, peer) in (None, old_session):
+            time.sleep(0.2)
+        sixth_at, sixth_end = prompt(6)
+        check("pi-life: the round in the new session settles", sixth_end is not None,
+              f"{[event.get('type') for event in events.seen[sixth_at:]][:16]}")
+        check("pi-life: the hub holds the session that replaced the old one",
+              bool(session_of(env, peer)) and session_of(env, peer) != old_session,
+              f"{old_session} -> {session_of(env, peer)}")
+        closed = await_ack(env, gate, seconds=30)
+        check("pi-life: a session switch closes the ask the old one still owed, as failed, and says why",
+              closed.get("open") is False and closed.get("failed") is True
+              and closed.get("closed_by") == "hub" and "session was replaced" in str(closed.get("reply", "")),
+              json.dumps(closed)[:300])
+        quiet = [entry["seq"] for entry in model.requests() if entry["seq"] > before_switch
+                 and entry["path"] in ROUTES
+                 and (gate["nonce"] in new_input(entry) or gate["cid"] in new_input(entry))]
+        check("pi-life: the new session sees neither the ask's text nor its id", not quiet, str(quiet))
+        sender = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
+        acks = [row for row in sender.get("inbox") or [] if row.get("correlation_id") == gate["cid"]]
+        check("pi-life: the sender holds exactly one ack for it, marked failed",
+              len(acks) == 1 and acks[0].get("failed") is True, json.dumps(acks)[:300])
+        fresh = put_off("defer after switch")
+        run_end = run_after(sixth_end if sixth_end is not None else len(events.seen))
+        check("pi-life: an ask sent after the switch reaches the new session",
+              run_end is not None and fresh["cid"] in script.handled and open_ask(fresh))
+        seventh_at, seventh_end = prompt(7)
+        check("pi-life: the round after it settles", seventh_end is not None,
+              f"{[event.get('type') for event in events.seen[seventh_at:]][:16]}")
+        result = await_ack(env, fresh)
+        check("pi-life: the ask sent after the switch closes with the ack of its own nonce",
+              result.get("open") is False and result.get("reply") == f"got {fresh['nonce']}"
+              and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer,
+              json.dumps(result)[:300])
+        check("pi-life: no ask is shown to the model twice", not script.duplicates,
+              "; ".join(script.duplicates[:6]))
+    finally:
+        script.holds[4][1].set()
+        process.stdin.close()
+        end(process)
+        model.stop()
+        stop_hub(env)
 
 
 def opencode_session():
