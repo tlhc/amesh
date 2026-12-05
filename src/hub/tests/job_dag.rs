@@ -2777,9 +2777,12 @@ async fn config_file_overrides_defaults() {
 async fn failed_gc_write_keeps_asks_inbox_and_batches() {
     let f = team("one", &["boss", "w1"]).await;
     let cid = f.open_ask("boss", "w1").await;
+    let held = f.0.inner.lock().await.inbox.records("w1").to_vec();
     f.ack(&cid, json!({"message": "ok"})).await;
     {
         let mut hub = f.0.inner.lock().await;
+        /* the copy a state file from before acks retired them still holds */
+        hub.inbox.put("w1", held);
         hub.asks.get_mut(&cid).unwrap().closed_at = Some(1);
         hub.batches.insert("batch".into(), vec![cid.clone()]);
         persist(&mut hub).unwrap();
@@ -4536,7 +4539,10 @@ async fn job_create_dispatches_a_ready_job_in_the_call() {
     f.advance().await;
     let id = job["job_id"].as_str().unwrap();
     assert_eq!(f.row(id).await.state, "done");
-    assert_eq!(f.inbox("w1").await.len(), 1, "a second ask was sent");
+    assert!(
+        f.inbox("w1").await.iter().all(|record| record["type"] != "ask"),
+        "a second ask was sent"
+    );
 }
 
 #[tokio::test]

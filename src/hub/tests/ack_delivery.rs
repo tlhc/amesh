@@ -173,8 +173,8 @@ async fn a_pending_read_drops_an_ask_closed_since_it_was_queued() {
     assert_eq!(status, StatusCode::OK, "{closed}");
     assert_eq!(
         hub.lock().await.inbox.count("w"),
-        1,
-        "the ask is still queued"
+        0,
+        "the ack takes the ask's copy out of the queue at once"
     );
     let read = read_pending(&app).await;
     assert!(
@@ -2166,5 +2166,56 @@ async fn later_rollback_keeps_an_inbox_notification_that_was_committed() {
         hub.inbox.records("worker"),
         expected,
         "the old rollback image must not discard the notification"
+    );
+}
+
+/* an ack closes the ask for good, so the copy still owed to the recipient, on an attached
+acknowledger or in a queue the hook reads, goes with it: it would be new work for the model
+again, and it would count against the queue forever where no receipt can be found */
+#[tokio::test]
+async fn an_acked_ask_leaves_the_recipients_queue() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _rx = recv_peer(&mut *inner.lock().await, "worker");
+    let (_, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "question"}),
+    )
+    .await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    let (_, notify) = json_req(
+        app.clone(),
+        "POST",
+        "/notify",
+        json!({"from_peer": "boss", "to_peer": "worker", "message": "unrelated"}),
+    )
+    .await;
+    assert_eq!(notify["ok"], true, "{notify}");
+    let owed = |hub: &Hub| {
+        hub.inbox
+            .records("worker")
+            .iter()
+            .map(|record| record.event()["type"].as_str().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owed(&*inner.lock().await), ["ask", "notify"]);
+    let (status, body) = json_req(
+        app.clone(),
+        "POST",
+        "/ack",
+        json!({"correlation_id": cid, "message": "answer", "from_peer": "worker"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hub = inner.lock().await;
+    assert_eq!(owed(&hub), ["notify"], "the closed ask's copy goes, the rest stays");
+    assert!(
+        hub.inbox
+            .records("boss")
+            .iter()
+            .any(|record| record.event()["type"] == "ack" && record.event()["correlation_id"] == cid.as_str()),
+        "the ack still travels to the asker"
     );
 }

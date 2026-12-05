@@ -4246,6 +4246,61 @@ fn a_hook_settles_the_inbox_it_showed() {
     );
 }
 
+/* an ask shows its text to the model once: a hook that hands records over in its Inbox does not
+list the same asks again, and a prompt that is the ask's own peer message (a drainer started
+or steered the turn with it) leaves it out of the list; the rest stay listed */
+#[test]
+fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "listed-once", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(&["peer", "register", "--name", "s", "--peer-id", "s", "--path", &root], None);
+    let ask = |text: &str| {
+        sandbox.json(&["peer", "ask", &peer_id, text, "--from-peer", "s", "--watch", "false"], None)
+            ["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = ask("first question");
+    ask("second question");
+    let context = |prompt: &str| {
+        let shown = sandbox.run(
+            &["hook", "prompt", "--backend", "codex"],
+            Some(json!({"session_id": "listed-once", "cwd": sandbox.root, "prompt": prompt})),
+        );
+        let value: Value = serde_json::from_slice(&shown.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let times = |context: &str, text: &str| context.matches(text).count();
+    let handed = context("hello");
+    assert_eq!(
+        (times(&handed, "first question"), times(&handed, "second question")),
+        (1, 1),
+        "the Inbox hands both over and the list repeats neither:\n{handed}"
+    );
+    let delivered = format!(
+        "<peer-message from=\"@s\" to=\"@{peer_id}\" type=\"ask\" correlation-id=\"{first}\">\nfirst question\n</peer-message>"
+    );
+    let steered = context(&delivered);
+    assert_eq!(
+        (times(&steered, "first question"), times(&steered, "second question")),
+        (0, 1),
+        "the ask the prompt carries is not listed again:\n{steered}"
+    );
+    let later = context("next");
+    assert_eq!(
+        (times(&later, "first question"), times(&later, "second question")),
+        (1, 1),
+        "open asks the context does not carry stay listed:\n{later}"
+    );
+}
+
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
 read whole, framed by Content-Length, so the settle is told by its exact path before any byte
 of it is forwarded, whether the client opens a connection per request or keeps one open */

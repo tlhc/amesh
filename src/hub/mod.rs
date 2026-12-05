@@ -3208,6 +3208,7 @@ async fn ack_ask(
         let named = req.from_peer.as_deref().is_some_and(|id| !id.is_empty());
         row.closed_by = Some(if named { "recipient" } else { "hand" }.into());
     }
+    retire_ask_copies(&mut hub, &ask.to_peer_id, &req.correlation_id);
     /* every runtime renders the text alone, so the outcome travels inside it */
     let message = match (&req.message, req.failed) {
         (Some(text), true) => Some(format!("[failed] {text}")),
@@ -4893,12 +4894,17 @@ fn close_job_ask(hub: &mut Hub, job: &Job, reply: String, failed: bool) -> Optio
         "message": ask.reply,
         "failed": failed,
     });
-    /* a copy the worker has not taken yet would still be replayed to it and worked on */
-    hub.inbox.retain(&worker, |record| {
+    retire_ask_copies(hub, &worker, cid);
+    Some(ack)
+}
+
+/* a copy the recipient has not taken yet would still be replayed to it and worked on, and
+one an attached acknowledger holds would count against the queue where no receipt comes */
+fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
+    hub.inbox.retain(recipient, |record| {
         let held = record.event();
         !(held["type"] == "ask" && held["correlation_id"] == cid)
     });
-    Some(ack)
 }
 
 async fn list_jobs(

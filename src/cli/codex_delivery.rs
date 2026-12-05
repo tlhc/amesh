@@ -1,6 +1,6 @@
 use super::{
-    app_rpc, ask_open, env_secs, remember_hook_inbound, AppRejected, AppSink, Queued, Result,
-    SinkState, NO_DIRECT_INPUT,
+    app_rpc, ask_open, env_secs, remember_hook_inbound, still_wanted, AppRejected, AppSink, Queued,
+    Result, SinkState, NO_DIRECT_INPUT,
 };
 use crate::bridge::{inject_method, inject_params, turn_is_over};
 use serde_json::{json, Value};
@@ -421,6 +421,15 @@ impl CodexDelivery {
         anchor: Option<Anchor>,
         mode: InputMode<'_>,
     ) -> Result<bool> {
+        let record = queued.front().unwrap();
+        match still_wanted(record).await {
+            Some(true) => {}
+            Some(false) => {
+                queued.pop_front();
+                return Ok(true);
+            }
+            None => return Ok(false),
+        }
         let record = queued.front().unwrap();
         match sink.submit(&record.text, record.id.as_deref(), mode).await {
             Ok(Submission::Busy) => Ok(false),

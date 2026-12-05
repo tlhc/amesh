@@ -3690,6 +3690,17 @@ async fn flush_claude_inbox(
             queued.push_front(record);
             return acked;
         }
+        match still_wanted(&record).await {
+            Some(true) => {}
+            Some(false) => {
+                acked.extend(record.id);
+                continue;
+            }
+            None => {
+                queued.push_front(record);
+                return acked;
+            }
+        }
         match inject_claude_inbox(socket, token, &record.text).await {
             Ok(()) => {
                 *inbox_fail = 0;
@@ -3925,6 +3936,19 @@ fn refused_handshake(error: &(dyn std::error::Error + 'static)) -> bool {
             }
             _ => false,
         })
+}
+
+/* whether a queued record still carries work when it is about to go to the host: the ask may
+have closed since the drainer took it, and a closed or unknown one is new work for nobody.
+None when the hub could not say, so the record waits for another try */
+async fn still_wanted(record: &Queued) -> Option<bool> {
+    let Some(cid) = record.ask_id.clone() else {
+        return Some(true);
+    };
+    tokio::task::spawn_blocking(move || ask_open(&cid))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn ask_open(cid: &str) -> Option<bool> {
@@ -4890,6 +4914,26 @@ fn hook(raw: &[String]) -> Result<()> {
         .or_else(|| pending["asks"].as_array())
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
+    /* an ask shows its text to the model once: the records this hook hands over in Inbox carry
+    their asks, and a prompt that is an ask's own peer message, as a drainer starts or steers a
+    turn with it, carries that one, so neither is listed again */
+    let prompt = payload["prompt"].as_str().unwrap_or("");
+    let carried = |ask: &Value| {
+        let cid = ask["correlation_id"].as_str().unwrap_or("");
+        inbox.is_some_and(|records| {
+            records
+                .iter()
+                .any(|record| record["type"] == "ask" && record["correlation_id"] == cid)
+        }) || (!prompt.is_empty()
+            && prompt.contains(&crate::bridge::format_inbound(
+                ask["from_peer"].as_str().unwrap_or(""),
+                &peer_id,
+                "ask",
+                cid,
+                ask["text"].as_str().unwrap_or(""),
+            )))
+    };
+    let listed: Vec<&Value> = asks.iter().filter(|ask| !carried(ask)).collect();
     let mut context = if event == "SessionStart" {
         let mut text = mesh_primer(&peer_id, backend, &circle);
         text.push_str(&circle_roster(&peer_id, &circle));
@@ -4899,10 +4943,10 @@ fn hook(raw: &[String]) -> Result<()> {
     } else {
         pending_reminder(&peer_id)
     };
-    if !asks.is_empty() {
+    if !listed.is_empty() {
         context.push_str(&format!(
             "\nPending asks:\n{}",
-            serde_json::to_string_pretty(asks)?
+            serde_json::to_string_pretty(&listed)?
         ));
     }
     if let Some(inbox) = inbox {
@@ -4919,17 +4963,17 @@ fn hook(raw: &[String]) -> Result<()> {
             json!({"peer_id": peer_id, "context": context, "pending": asks, "inbox": inbox.cloned().unwrap_or_else(Vec::new), "lease": pending["lease"]})
         );
     } else if event == "Stop" {
-        if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
             println!("{}", json!({"decision": "block", "reason": context}));
         } else {
             report_activity(session, "idle", backend, "stop", false);
         }
     } else if event == "Notification" {
-        if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
             println!("{}", json!({"systemMessage": context}));
         }
     } else if event == "SessionStart"
-        || !asks.is_empty()
+        || !listed.is_empty()
         || inbox.map(|v| !v.is_empty()).unwrap_or(false)
     {
         println!(
