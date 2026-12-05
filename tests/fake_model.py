@@ -3,9 +3,11 @@ a model and records every request, and the record is what the checks read.
 
 It speaks the three APIs the hosts use, streamed or not as each request asks: Anthropic
 Messages (Claude Code), OpenAI Responses (Codex) and OpenAI Chat Completions (Pi, OpenCode).
-A script is a function from a request to a reply, Text("...") or Tool(name, arguments); it runs
-on the request's own thread, so a script that waits holds that one request open, the way a
-model still answering keeps its host busy.
+A script is a function from a request to a reply, Text("...") or Tool(name, arguments), either
+carrying the token usage the host is told (usage={"input_tokens": N, "output_tokens": M}), or
+Failure(status, body), an error the API answers with; it runs on the request's own thread, so a
+script that waits holds that one request open, the way a model still answering keeps its host
+busy.
 
 usage, standalone, answering every request with one line and recording to a file:
     python tests/fake_model.py <port> <record file>
@@ -19,17 +21,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Text:
-    def __init__(self, text):
+    def __init__(self, text, usage=None):
         self.text = text
+        self.usage = usage
 
 
 class Tool:
     """a call of one tool; Codex offers MCP tools inside a namespace, named here as well"""
 
-    def __init__(self, name, arguments, namespace=None):
+    def __init__(self, name, arguments, namespace=None, usage=None):
         self.name = name
         self.arguments = arguments
         self.namespace = namespace
+        self.usage = usage
+
+
+class Failure:
+    """an error the API answers with instead of a reply: a status and its JSON body, such as the
+    context-length error that makes a host compact and retry"""
+
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+
+
+def tokens(reply, default_in=1, default_out=1):
+    """the input and output token counts a reply tells its host"""
+    usage = getattr(reply, "usage", None) or {}
+    return usage.get("input_tokens", default_in), usage.get("output_tokens", default_out)
 
 
 def sse(events):
@@ -47,9 +66,10 @@ def anthropic(reply, request):
         block = {"type": "text", "text": ""}
         delta = {"type": "text_delta", "text": reply.text}
         stop = "end_turn"
+    tokens_in, tokens_out = tokens(reply)
     message = {"id": f"msg_{uuid.uuid4().hex[:20]}", "type": "message", "role": "assistant",
                "model": request.get("model", "stub-model"), "content": [], "stop_reason": None,
-               "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+               "stop_sequence": None, "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out}}
     if not request.get("stream"):
         whole = dict(block, input=reply.arguments) if isinstance(reply, Tool) else dict(block, text=reply.text)
         return "application/json", json.dumps(dict(message, content=[whole], stop_reason=stop))
@@ -58,7 +78,7 @@ def anthropic(reply, request):
         {"type": "content_block_start", "index": 0, "content_block": block},
         {"type": "content_block_delta", "index": 0, "delta": delta},
         {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}},
+        {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": tokens_out}},
         {"type": "message_stop"},
     ])
 
@@ -75,8 +95,9 @@ def responses(reply, request):
     else:
         item = {"type": "message", "role": "assistant", "id": f"msg_{uuid.uuid4().hex[:20]}",
                 "content": [{"type": "output_text", "text": reply.text}]}
-    usage = {"input_tokens": 0, "input_tokens_details": None, "output_tokens": 0,
-             "output_tokens_details": None, "total_tokens": 0}
+    tokens_in, tokens_out = tokens(reply, 0, 0)
+    usage = {"input_tokens": tokens_in, "input_tokens_details": None, "output_tokens": tokens_out,
+             "output_tokens_details": None, "total_tokens": tokens_in + tokens_out}
     if not request.get("stream", True):
         return "application/json", json.dumps({"id": response_id, "object": "response", "status": "completed",
                                                "output": [item], "usage": usage})
@@ -99,7 +120,8 @@ def chat(reply, request):
     else:
         delta, finish = {"role": "assistant", "content": reply.text}, "stop"
         whole = {"role": "assistant", "content": reply.text}
-    usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    tokens_in, tokens_out = tokens(reply)
+    usage = {"prompt_tokens": tokens_in, "completion_tokens": tokens_out, "total_tokens": tokens_in + tokens_out}
     if not request.get("stream"):
         return "application/json", json.dumps({"id": completion_id, "object": "chat.completion", "created": int(time.time()),
                                                "model": model, "choices": [{"index": 0, "message": whole, "finish_reason": finish}],
@@ -211,8 +233,12 @@ class FakeModel:
                 if path == "/v1/messages/count_tokens":
                     self.answer(200, "application/json", json.dumps({"input_tokens": 1}))
                 elif path in ROUTES:
-                    kind, text = ROUTES[path](model.script(path, body), body)
-                    self.answer(200, kind, text)
+                    reply = model.script(path, body)
+                    if isinstance(reply, Failure):
+                        self.answer(reply.status, "application/json", json.dumps(reply.body))
+                    else:
+                        kind, text = ROUTES[path](reply, body)
+                        self.answer(200, kind, text)
                 else:
                     self.answer(404, "application/json", json.dumps({"error": f"no route {path}"}))
 
