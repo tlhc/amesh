@@ -4968,6 +4968,49 @@ fn hook_ws_stays_up_after_hub_kill_past_retry_window() {
     );
 }
 
+/* a Claude Code killed outright leaves its inbox socket file behind; its drainer leaves too,
+once nobody has answered there for the whole span, with the hub up (asked after a write the
+inbox refuses) or down (asked on a failed reconnect), instead of waiting on the file */
+#[test]
+fn hook_ws_leaves_an_inbox_its_host_left_behind() {
+    for hub_up in [true, false] {
+        let mut sandbox = Sandbox::new();
+        let worker = sandbox.id("worker");
+        sandbox.start();
+        register_drain_peer(&sandbox, "claude-code");
+        register_boss(&sandbox);
+        let sock = sandbox.root.join("dead.s");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+        let mut child = sandbox
+            .command()
+            .args(["hook", "ws", "--peer-id", worker])
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+            .env("AMESH_WS_BEAT_SECS", "1")
+            .env("AMESH_WS_RETRY_SECS", "2")
+            .env("AMESH_UNANSWERED_INBOX_SECS", "2")
+            .env("AMESH_UNREACHABLE_HUB_SECS", "1")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        if hub_up {
+            sandbox.json(&["peer", "notify", worker, "anyone there", "--from-peer", "boss"], None);
+        } else if let Some(daemon) = sandbox.daemon.as_mut() {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exited = None;
+        while exited.is_none() && Instant::now() < deadline {
+            exited = child.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(exited.is_some(), "the drainer waited on a dead inbox, hub up: {hub_up}");
+    }
+}
+
 #[test]
 fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
     use std::io::BufRead;

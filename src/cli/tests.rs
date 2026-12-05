@@ -1488,6 +1488,22 @@ fn only_prompt_handler(path: &Path) -> Value {
 
 /* Claude Code takes amesh's hook as the program and its words, which no shell reads on any
 platform; a line an earlier amesh wrote is taken out for it */
+/* a host killed outright leaves its socket file behind: the file proves nothing, only a
+connection a listener answers does */
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_file_nobody_listens_behind_is_not_alive() {
+    use std::os::unix::net::UnixListener;
+    let path = PathBuf::from(format!("/tmp/amesh-gone-{}.sock", uuid::Uuid::new_v4().simple()));
+    let listener = UnixListener::bind(&path).unwrap();
+    assert!(crate::sys::local_endpoint_alive(&path).await, "a listening socket is alive");
+    drop(listener);
+    assert!(path.exists(), "the dead host's socket file stays");
+    assert!(!crate::sys::local_endpoint_alive(&path).await, "nobody answers behind the file");
+    let _ = fs::remove_file(&path);
+    assert!(!crate::sys::local_endpoint_alive(&path).await, "no file, no listener");
+}
+
 #[test]
 fn a_claude_code_hook_is_the_program_and_its_words() {
     let dir = std::env::temp_dir().join(format!("amesh-hook-exec-{}", uuid::Uuid::new_v4()));

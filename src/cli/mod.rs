@@ -3877,6 +3877,8 @@ async fn drain_peer(
     let mut accepted = VecDeque::new();
     let mut retry = AppRetry::new(None, Instant::now());
     let mut delivery = CodexDelivery::default();
+    let mut unanswered = None;
+    let mut unreachable_since: Option<Instant> = None;
     loop {
         match hook_ws_once(
             peer_id,
@@ -3884,20 +3886,24 @@ async fn drain_peer(
             &mut queued,
             &mut depth_warned,
             &mut accepted,
-            (&mut retry, &mut delivery),
+            (&mut retry, &mut delivery, &mut unanswered),
             registration,
         )
         .await
         {
             Ok((true, _)) => break,
-            Ok((false, true)) => backoff = Duration::from_secs(1),
+            Ok((false, true)) => {
+                backoff = Duration::from_secs(1);
+                unreachable_since = None;
+            }
             Ok((false, false)) => {}
             Err(error) => {
                 if refused_handshake(error.as_ref()) {
                     eprintln!("amesh hook ws: the hub refused the connection, stopping: {error}");
                     break;
                 }
-                if target_gone(target, peer_id) {
+                let unreachable = unreachable_since.get_or_insert_with(Instant::now).elapsed();
+                if target_gone(target, peer_id, unreachable, &mut unanswered).await {
                     eprintln!("amesh hook ws: target session gone, stopping");
                     break;
                 }
@@ -3914,10 +3920,43 @@ async fn drain_peer(
 
 /* the target the drainer feeds outlives the connection: a hub that cannot be reached
 leaves nobody to report it, so the outer path checks the same liveness the frame path does */
-fn target_gone(target: &DrainTarget, peer_id: &str) -> bool {
+/* how long nobody may answer at an inbox socket before its drainer leaves: a host that is
+starting or restarting its listener comes back well within it, one killed outright leaves its
+socket file behind for good */
+const UNANSWERED_INBOX_SECS: u64 = 120;
+
+/* whether the host behind an inbox is gone, asked only when a write did not land or the hub
+cannot be reached, so a healthy host never sees an empty connection. What stays queued meanwhile
+stays owed: the drainer leaves only once nobody has answered for the whole span */
+async fn claude_host_gone(socket: &str, unanswered: &mut Option<Instant>) -> bool {
+    if crate::sys::local_endpoint_alive(claude_inbox_path(socket)).await {
+        *unanswered = None;
+        return false;
+    }
+    let span = Duration::from_secs(env_secs("AMESH_UNANSWERED_INBOX_SECS", UNANSWERED_INBOX_SECS));
+    let gone = unanswered.get_or_insert_with(Instant::now).elapsed() >= span;
+    if gone {
+        eprintln!("amesh hook ws: nobody has answered at the inbox socket for {span:?}, yield");
+    }
+    gone
+}
+
+/* how long the hub must stay out of reach before the drainer asks whether the host behind
+its inbox still listens: a hub restarting or busy for a moment never makes it ask */
+const UNREACHABLE_HUB_SECS: u64 = 30;
+
+async fn target_gone(
+    target: &DrainTarget,
+    peer_id: &str,
+    unreachable: Duration,
+    unanswered: &mut Option<Instant>,
+) -> bool {
     match target {
         DrainTarget::ClaudeInbox(socket) => {
+            let ask = unreachable
+                >= Duration::from_secs(env_secs("AMESH_UNREACHABLE_HUB_SECS", UNREACHABLE_HUB_SECS));
             !crate::sys::local_endpoint_exists(claude_inbox_path(socket))
+                || (ask && claude_host_gone(socket, unanswered).await)
         }
         DrainTarget::CodexAppServer => peer_identity(peer_id).is_ok_and(|row| {
             row["session_id"].as_str().unwrap_or("").is_empty() && codex_thread_env().is_none()
@@ -4002,7 +4041,7 @@ async fn hook_ws_once(
     queued: &mut VecDeque<Queued>,
     depth_warned: &mut bool,
     accepted: &mut VecDeque<String>,
-    (retry, delivery): (&mut AppRetry, &mut CodexDelivery),
+    (retry, delivery, unanswered): (&mut AppRetry, &mut CodexDelivery, &mut Option<Instant>),
     registration: Option<&Value>,
 ) -> Result<(bool, bool)> {
     use futures_util::{SinkExt, StreamExt};
@@ -4163,6 +4202,11 @@ async fn hook_ws_once(
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
+                    if inbox_fail == 0 {
+                        *unanswered = None;
+                    } else if claude_host_gone(socket, unanswered).await {
+                        return Ok((true, greeted));
+                    }
                     continue;
                 }
                 enqueue_hook_inbound(queued, record, depth_warned);
@@ -4205,6 +4249,11 @@ async fn hook_ws_once(
                         flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
+                    }
+                    if inbox_fail == 0 {
+                        *unanswered = None;
+                    } else if claude_host_gone(socket, unanswered).await {
+                        return Ok((true, greeted));
                     }
                 }
                 last_ping = hook_ping(unloaded_thread.as_deref(), owner.as_deref(), delivery);
