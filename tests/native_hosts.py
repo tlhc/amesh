@@ -1056,6 +1056,19 @@ def user_turn(client, thread, text):
     return sent_at
 
 
+def probe_codex_hook(env, peer_id, thread, event="prompt"):
+    """runs amesh's Codex hook for event by hand, in the run's environment, with the payload
+    Codex hands it, and prints what it returned: a Codex hook that fails shows the host only an
+    exit code, and this says why"""
+    payload = json.dumps({"session_id": thread, "cwd": work, "hook_event_name": "UserPromptSubmit",
+                          "prompt": "probe", "transcript_path": None, "model": "stub-model"})
+    process = subprocess.run([exe, "hook", event, "--backend=codex", "--peer-id", peer_id], input=payload.encode(),
+                             env=env, cwd=work, capture_output=True, timeout=60)
+    print(f"     codex hook {event} by hand: exit {process.returncode}; stdout "
+          f"{process.stdout.decode(errors='replace')[:200]!r}; stderr {process.stderr.decode(errors='replace')[:600]!r}",
+          flush=True)
+
+
 def codex_live_session():
     """six rounds of one Codex thread held loaded by a client of the App Server, as the TUI
     holds it: whoami, one ask while the thread is loaded and idle (amesh starts a turn on it)
@@ -1139,6 +1152,7 @@ def codex_live_session():
         check_named("codex live", model, deferred, deferred["after"], compaction["from_seq"])
         check_restored("codex live", model, script, deferred, "l2-codex-live", compaction)
     check_asks("codex live", model, script, asks, "l2-codex-live", env, 6, compaction=compaction)
+    probe_codex_hook(dict(env, CODEX_HOME=os.path.join(root, "cl")), "l2-codex-live", thread)
     end(client.process)
     end(server)
     model.stop()
