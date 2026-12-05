@@ -6,10 +6,35 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
 use std::time::Duration;
+
+/* the user's home directory, as the environment names it */
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/* whether one of the PATH directories holds a program of this name */
+pub(crate) fn on_path(binary: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(binary).is_file()))
+}
+
+/* a log opened for appending, emptied first once it has grown past the cap */
+pub(crate) fn open_capped_append(path: &Path, cap: u64) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    if file.metadata()?.len() > cap {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+/* how this process names itself to a child it starts, for the child's watch_starter */
+pub(crate) fn starter_token() -> String {
+    std::process::id().to_string()
+}
 
 /* a stream to a socket file, for a caller on the runtime */
 pub(crate) type LocalStream = tokio::net::UnixStream;

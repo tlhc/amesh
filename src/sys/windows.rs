@@ -1,0 +1,395 @@
+/* Windows. The hub, the CLI and the TUI run here. The local channels to Claude Code and Codex
+come in a later step: until then a delivery to either reports that it is unsupported, and
+those hosts pick their messages up from the hub instead. */
+use std::fs::{File, OpenOptions};
+use std::future::Future;
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command};
+use std::task::{Context, Poll};
+use std::time::{Duration, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    SYSTEMTIME, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FileIdInfo, GetFileInformationByHandleEx, FILE_APPEND_DATA, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    FILE_WRITE_DATA, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+};
+
+/* the user's profile directory: USERPROFILE, else the one Windows keeps for the account */
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/* whether one of the PATH directories holds the program, under its own name or with one of
+the extensions PATHEXT lists */
+pub(crate) fn on_path(binary: &str) -> bool {
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            dir.join(binary).is_file()
+                || extensions
+                    .split(';')
+                    .filter(|extension| !extension.is_empty())
+                    .any(|extension| dir.join(format!("{binary}{extension}")).is_file())
+        })
+    })
+}
+
+/* A log opened for appending, emptied first once it has grown past the cap. A handle opened
+for appending may not cut its file, so a second handle does it, once both are seen to name
+the same file */
+pub(crate) fn open_capped_append(path: &Path, cap: u64) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .access_mode(FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .open(path)?;
+    if file.metadata()?.len() > cap {
+        let cutter = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .open(path)?;
+        if id_of(&cutter)? == id_of(&file)? {
+            cutter.set_len(0)?;
+        }
+    }
+    Ok(file)
+}
+
+/* The pid and the time the process started, so that a child can tell its starter from a
+process that was given the same pid after the starter ended */
+pub(crate) fn starter_token() -> String {
+    let pid = std::process::id();
+    match started_at(unsafe { GetCurrentProcess() }) {
+        Some(started) => format!("{pid}:{started}"),
+        None => pid.to_string(),
+    }
+}
+
+/* Out of the starter's console and, where its job allows, out of the job, so that the hub
+stays up when the window or the host that started it closes. A job that keeps its processes
+refuses the second part; the hub then still leaves the console, and goes when the job ends */
+pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>> {
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+    match command.spawn() {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            eprintln!(
+                "amesh: the job that started this process keeps its children, so the hub ends with it"
+            );
+            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            command.spawn().map(Some)
+        }
+        result => result.map(Some),
+    }
+}
+
+/* the Codex app-server socket is not reached from here yet, so this type has no value */
+pub(crate) enum LocalStream {}
+
+impl tokio::io::AsyncRead for LocalStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match *self {}
+    }
+}
+
+impl tokio::io::AsyncWrite for LocalStream {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        match *self {}
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match *self {}
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match *self {}
+    }
+}
+
+pub(crate) async fn connect_local(_: &Path) -> io::Result<LocalStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the Codex app-server socket is not supported on Windows yet",
+    ))
+}
+
+/* the Claude Code inbox pipe is not reached from here yet, so this type has no value */
+pub(crate) enum LocalConn {}
+
+impl io::Write for LocalConn {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        match *self {}
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match *self {}
+    }
+}
+
+pub(crate) fn connect_local_blocking(_: &str, _: Duration) -> io::Result<LocalConn> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the Claude Code inbox pipe is not supported on Windows yet",
+    ))
+}
+
+/* a running program's file cannot be replaced here, so a new build takes a stop and a start */
+pub(crate) const REPLACES_PROCESS: bool = false;
+
+pub(crate) fn replace_process(_: &Path, _: &str) -> io::Error {
+    io::Error::from(io::ErrorKind::Unsupported)
+}
+
+/* which file a handle names: the volume serial number and the 128-bit file id */
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileId(u64, u128);
+
+fn id_of(file: &File) -> io::Result<FileId> {
+    let mut info = FILE_ID_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId(
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
+pub(crate) fn file_identity(path: &Path) -> Option<FileId> {
+    File::open(path).ok().and_then(|file| id_of(&file).ok())
+}
+
+/* the file id, size and time of the file at the path, all read through one handle so that a
+file put in its place halfway cannot mix two files into one label */
+pub(crate) fn build_of(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let FileId(volume, id) = id_of(&file).ok()?;
+    let meta = file.metadata().ok()?;
+    let time = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!(
+        "{volume:x}-{id:x}:{}:{}.{:09}",
+        meta.len(),
+        time.as_secs(),
+        time.subsec_nanos()
+    ))
+}
+
+/* whether the open file is still the one the path names; a path that cannot be read for
+another reason than being gone is an error, never a change of file */
+pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    let held = id_of(file)?;
+    match File::open(path) {
+        Ok(now) => Ok(id_of(&now)? == held),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/* a process this one may open and wait on, or None and the reason Windows gave */
+fn open_process(pid: u32) -> Result<OwnedHandle, Option<i32>> {
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error().raw_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
+}
+
+fn has_ended(process: &OwnedHandle) -> bool {
+    unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 0) == WAIT_OBJECT_0 }
+}
+
+/* when a process started, in 100 ns ticks since 1601 */
+fn started_at(process: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    (ok != 0).then(|| ticks(created))
+}
+
+fn ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/* the parent a process was started by; Windows keeps the number after that parent ends */
+fn parent_of(pid: u32) -> Option<u32> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot as RawHandle) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle() as HANDLE, &mut entry) };
+    while more != 0 {
+        if entry.th32ProcessID == pid {
+            return Some(entry.th32ParentProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot.as_raw_handle() as HANDLE, &mut entry) };
+    }
+    None
+}
+
+/* A process with no such pid is dead. One that is there may still have ended: its record
+stays while a handle is open, and waiting on it tells */
+pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
+    match open_process(pid) {
+        Ok(process) => has_ended(&process),
+        Err(code) => code == Some(ERROR_INVALID_PARAMETER as i32),
+    }
+}
+
+/* The process that started this one. Windows gives an orphan no other parent, so it is
+watched through a handle opened when this process starts; the open handle also keeps its
+pid from going to another process */
+pub(crate) enum Starter {
+    Running(OwnedHandle),
+    Gone,
+}
+
+/* The starter its token names, or else this process's parent. None: Windows did not let this
+process watch it. A starter already gone, or a pid now held by a later process, is Gone */
+pub(crate) fn watch_starter(named: Option<&str>) -> Option<Starter> {
+    let named = named.and_then(|token| {
+        let (pid, started) = token.split_once(':').unwrap_or((token, ""));
+        Some((pid.parse::<u32>().ok()?, started.parse::<u64>().ok()))
+    });
+    let (pid, started) = match named {
+        Some(named) => named,
+        None => (parent_of(std::process::id())?, None),
+    };
+    let process = match open_process(pid) {
+        Ok(process) => process,
+        Err(code) if code == Some(ERROR_INVALID_PARAMETER as i32) => return Some(Starter::Gone),
+        Err(_) => return None,
+    };
+    let now = started_at(process.as_raw_handle() as HANDLE);
+    let later = match (started, now) {
+        (Some(started), Some(now)) => started != now,
+        /* a parent cannot have started after its child */
+        (None, Some(now)) => {
+            started_at(unsafe { GetCurrentProcess() }).is_some_and(|mine| now > mine)
+        }
+        _ => false,
+    };
+    Some(if later {
+        Starter::Gone
+    } else {
+        Starter::Running(process)
+    })
+}
+
+impl Starter {
+    pub(crate) fn gone(&self) -> bool {
+        match self {
+            Self::Running(process) => has_ended(process),
+            Self::Gone => true,
+        }
+    }
+}
+
+/* the parent's process id, a number to show; whether the parent is still there is Starter's
+question */
+pub(crate) fn parent_id() -> Option<u32> {
+    parent_of(std::process::id())
+}
+
+/* a closed console window arrives as a stop request, so nothing is read from stdin here */
+pub(crate) fn stdin_hung_up() -> bool {
+    false
+}
+
+/* Ctrl+C, Ctrl+Break and the console window closing, each as a wait that ends when it first
+arrives; one the runtime cannot watch is left out. Called inside a runtime */
+pub(crate) fn stop_requests() -> Vec<Pin<Box<dyn Future<Output = ()> + Send>>> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let mut waits: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
+    if let Ok(mut signals) = ctrl_c() {
+        waits.push(Box::pin(async move {
+            signals.recv().await;
+        }));
+    }
+    if let Ok(mut signals) = ctrl_break() {
+        waits.push(Box::pin(async move {
+            signals.recv().await;
+        }));
+    }
+    if let Ok(mut signals) = ctrl_close() {
+        waits.push(Box::pin(async move {
+            signals.recv().await;
+        }));
+    }
+    waits
+}
+
+/* the offset of local time from UTC at that moment, daylight saving included */
+#[cfg(not(test))]
+pub(crate) fn utc_offset(t: u64) -> i64 {
+    /* seconds from 1601 to 1970, and 100 ns ticks per second */
+    const EPOCH_GAP: u64 = 11_644_473_600;
+    const PER_SECOND: u64 = 10_000_000;
+    let Some(utc_ticks) = t
+        .checked_add(EPOCH_GAP)
+        .and_then(|s| s.checked_mul(PER_SECOND))
+    else {
+        return 0;
+    };
+    let utc_time = FILETIME {
+        dwLowDateTime: utc_ticks as u32,
+        dwHighDateTime: (utc_ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut local_time = FILETIME::default();
+    let ok = unsafe {
+        FileTimeToSystemTime(&utc_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+            && SystemTimeToFileTime(&local, &mut local_time) != 0
+    };
+    if !ok {
+        return 0;
+    }
+    (ticks(local_time) as i64 - utc_ticks as i64) / PER_SECOND as i64
+}
+
+/* files under the profile already carry the owner's ACL */
+pub(crate) fn private(_: &mut OpenOptions) {}
