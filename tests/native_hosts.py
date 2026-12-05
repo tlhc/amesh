@@ -135,8 +135,11 @@ def peers(env):
 def program_of(pid):
     """the program file a process runs: this run's copy of amesh sits in a directory of its own"""
     if windows:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
-                             capture_output=True, text=True).stdout.strip()
+        # PowerShell writes the console code page unless told otherwise, which turns the run's
+        # non-ASCII directory into another name
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-Process -Id {pid}).Path"],
+                             capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
         return out or None
     out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     for spelling in (exe, os.path.realpath(exe)):
