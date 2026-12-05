@@ -2350,34 +2350,48 @@ def pi_bound_session():
         row = next((row for row in (listed.get("asks") or []) if row.get("correlation_id") == ask["cid"]), {})
         check("pi-bound: the hub has the ask shown when it restarts", row.get("shown") is True,
               json.dumps(row)[:300])
+        # the shorthand the hub's own memory already supported, and the session the ask belongs
+        # to: both recorded before any of the restart
+        check_named("pi-bound", model, ask, ask["after"], before_restart := last_seq(model))
+        session = session_of(env, peer)
+        check("pi-bound: the hub holds a session for the peer", bool(session), str(session))
         # the restart itself: what the hub kept in memory is gone
-        before_restart = last_seq(model)
-        script.watch_for([ask["cid"]])
         old, new, answered = restart_hub(env)
         check("pi-bound: the hub restarts as another process that answers",
               bool(old) and bool(new) and not (old & new) and answered,
               f"before {old}, after {new}, answered {answered}")
+        check("pi-bound: the hub holds the same session after the restart",
+              session_of(env, peer) == session, str(session_of(env, peer)))
+        # the whole text only counts from the moment the new hub answered: anything shown in the
+        # stop-and-start window, even while the old hub still ran, keeps the ordinary duplicate
+        # treatment, so it cannot stand in for a handing the new hub never made
+        after_restart = last_seq(model)
+        script.watch_for([ask["cid"]])
         second_at, second_end = prompt(2)
         check("pi-bound: the round after the restart settles", second_end is not None,
               f"{[event.get('type') for event in events.seen[second_at:]][:16]}")
         # the copy it is handed back: whole, once, in a list, never as its own message again. The
         # count is over what each request newly carries: the copy kept in a later request's
         # history is that same handing, and the ask's own delivery belongs to before the restart
-        handed = []
-        for entry in model.requests():
-            if entry["seq"] <= before_restart or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
-                continue
-            latest = "\n".join(strings(latest_input(entry["path"], entry["body"])))
-            rows = [row for row in pending_rows(latest) if row.get("correlation_id") == ask["cid"] and "text" in row]
-            raw = [cid for cid, _, form in peer_asks(latest) if form == "message" and cid == ask["cid"]]
-            if rows or raw:
-                handed.append((entry["seq"], rows, raw))
+        def whole_handed(start):
+            found = []
+            for entry in model.requests():
+                if entry["seq"] <= start or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
+                    continue
+                latest = "\n".join(strings(latest_input(entry["path"], entry["body"])))
+                rows = [row for row in pending_rows(latest) if row.get("correlation_id") == ask["cid"] and "text" in row]
+                raw = [cid for cid, _, form in peer_asks(latest) if form == "message" and cid == ask["cid"]]
+                if rows or raw:
+                    found.append((entry["seq"], rows, raw))
+            return found
+
+        handed = whole_handed(after_restart)
         check("pi-bound: the restarted hub hands the open ask back whole once, in a list",
               len(handed) == 1 and len(handed[0][1]) == 1 and str(handed[0][1][0].get("text", "")).strip() == ask["nonce"]
               and not handed[0][2] and script.restored == [ask["cid"]],
               f"handed {[(seq, [str(r.get('text')) for r in rows], raw) for seq, rows, raw in handed]}; "
               f"restored {script.restored}")
-        re_shown = handed[0][0] if len(handed) == 1 and len(handed[0][1]) == 1 else before_restart
+        re_shown = handed[0][0] if len(handed) == 1 and len(handed[0][1]) == 1 else after_restart
         # the reminders after that name it alone again: the shown report found the new hub
         third_at, third_end = prompt(3)
         check("pi-bound: the round the reminders go back to names settles", third_end is not None,
@@ -2387,6 +2401,23 @@ def pi_bound_session():
               f"{[event.get('type') for event in events.seen[fourth_at:]][:16]}")
         check_named("pi-bound", model, ask, re_shown, last_seq(model))
         await_ack(env, ask)
+        # the whole window once more, and whole request bodies this time: the restored copy may
+        # sit in one request's history, but no request may carry a second copy of the text, or a
+        # second raw delivery of the ask's own message, past the last assistant message or not
+        again = whole_handed(after_restart)
+        doubled = []
+        for entry in model.requests():
+            if entry["seq"] <= after_restart or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
+                continue
+            body = "\n".join(strings(entry["body"]))
+            texts = sum(1 for row in pending_rows(body) if row.get("correlation_id") == ask["cid"] and "text" in row)
+            raws = sum(1 for cid, _, form in peer_asks(body) if form == "message" and cid == ask["cid"])
+            if texts > 1 or raws > 1:
+                doubled.append((entry["seq"], texts, raws))
+        check("pi-bound: no request after the restart carries the restored text or the ask's own message twice",
+              not doubled, f"doubled {doubled}")
+        check("pi-bound: the whole window after the restart hands the open ask back whole exactly once",
+              len(again) == 1 and again == handed, f"handed {[(seq, len(rows), raw) for seq, rows, raw in again]}")
         told = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
         acks = [record for record in (told.get("inbox") or []) if isinstance(record, dict)
                 and record.get("type") == "ack" and record.get("correlation_id") == ask["cid"]]
@@ -2394,6 +2425,8 @@ def pi_bound_session():
               len(acks) == 1 and acks[0].get("failed") is False
               and str(acks[0].get("message") or acks[0].get("text") or "") == f"got {ask['nonce']}",
               json.dumps(acks)[:300])
+        check("pi-bound: the hub holds the same session at the end",
+              session_of(env, peer) == session, str(session_of(env, peer)))
         check_asks("pi-bound", model, script, [ask], peer, env, 4)
     finally:
         process.stdin.close()
@@ -2559,24 +2592,31 @@ class PiRestartScript(HoldingScript):
         super().__init__(release_at)
         self.watch = set()
         self.handed = False
+        # re-entrant: the watch decision and the whole call it decides for share one lock, so a
+        # request in flight cannot consume the flags between them
+        self.call_lock = threading.RLock()
 
     def watch_for(self, cids):
         with self.lock:
             self.watch = set(cids)
 
     def __call__(self, path, body):
-        if not self.handed and self.watch:
-            latest = "\n".join(strings(latest_input(path, body)))
-            with self.lock:
-                if not self.handed and any(row.get("correlation_id") in self.watch and "text" in row
-                                           for row in pending_rows(latest)):
-                    # the copy the restarted hub hands back arrives in this request: its own
-                    # shown() call counts it as the one restore
-                    self.handed = True
-                    self.restorable = self.watch & self.handled
-                    self.rebuilt = True
-                    self.restarted = True
-        return super().__call__(path, body)
+        with self.call_lock:
+            # only a real turn request can raise the flags: a side call carries no reminder, and
+            # one that somehow did must not spend the flags on its own input
+            if (not self.handed and self.watch and path in ROUTES
+                    and isinstance(body, dict) and offered_tools(body)):
+                latest = "\n".join(strings(latest_input(path, body)))
+                with self.lock:
+                    if not self.handed and any(row.get("correlation_id") in self.watch and "text" in row
+                                               for row in pending_rows(latest)):
+                        # the copy the restarted hub hands back arrives in this request: its own
+                        # shown() call counts it as the one restore
+                        self.handed = True
+                        self.restorable = self.watch & self.handled
+                        self.rebuilt = True
+                        self.restarted = True
+            return super().__call__(path, body)
 
 
 def boundaries_session():
