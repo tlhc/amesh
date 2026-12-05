@@ -73,6 +73,7 @@ struct Pending {
     record: Queued,
     scan: ReceiptScan,
     check_after: Option<Instant>,
+    retry_after: Instant,
     exhausted: bool,
 }
 
@@ -156,7 +157,8 @@ impl CodexDelivery {
         record.replay = false;
         self.replay = None;
         self.sequence += 1;
-        let check_after = Instant::now() + EARLY_RECEIPT_DELAY;
+        let now = Instant::now();
+        let check_after = now + EARLY_RECEIPT_DELAY;
         self.early_at.get_or_insert(check_after);
         self.pending.insert(
             id,
@@ -169,6 +171,7 @@ impl CodexDelivery {
                     ..ReceiptScan::default()
                 },
                 check_after: Some(check_after),
+                retry_after: now + Duration::from_secs(env_secs("AMESH_WS_BEAT_SECS", 10)),
                 exhausted: false,
             },
         );
@@ -229,7 +232,8 @@ impl CodexDelivery {
                 item.check_after = None;
             }
             let mut remaining = *budget;
-            let result = if found_only {
+            let positive_only = found_only || now < item.retry_after;
+            let result = if positive_only {
                 let mut scan = item.scan.clone();
                 scan.receipt(sink, &id, turns, complete, &mut remaining)
                     .await
@@ -245,7 +249,7 @@ impl CodexDelivery {
                     self.retries.remove(&id);
                     acked.push(id);
                 }
-                Receipt::Missing if !found_only && !item.exhausted => {
+                Receipt::Missing if !positive_only && !item.exhausted => {
                     let interrupted = item.scan.turn.as_deref().is_some_and(|id| {
                         turns.iter().any(|turn| {
                             turn_id(turn) == Some(id)
