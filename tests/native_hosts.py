@@ -957,7 +957,7 @@ class AppClient:
             self.take(min(0.5, left))
 
 
-def start_codex_live(name, env, script, peer_id, codex_home):
+def start_codex_live(name, env, script, peer_id, codex_home, thread_config=None):
     """a Codex App Server set up by amesh, against a scripted model of its own, and a thread on it
     held loaded by an AppClient: (model, server, server stderr lines, client, thread id), or None
     without Codex"""
@@ -990,7 +990,7 @@ def start_codex_live(name, env, script, peer_id, codex_home):
                                                           "version": "0"}})
     check(f"{name}: the App Server takes a client through the proxy", "result" in answer, str(answer)[:300])
     client.send({"method": "initialized", "params": {}})
-    answer = client.request("thread/start", {"cwd": work})
+    answer = client.request("thread/start", {"cwd": work, **({"config": thread_config} if thread_config else {})})
     thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
     check(f"{name}: a thread starts", thread is not None, str(answer)[:300])
     ready = mcp_tools_ready(client, thread, "amesh", "amesh_whoami")
@@ -1110,9 +1110,294 @@ def codex_live_session():
     stop_hub(env)
 
 
+class CodexAutoCompactScript(Script):
+    summary_prompt = "amesh native automatic context checkpoint"
+
+    def __init__(self):
+        super().__init__()
+        self.pressure_sent = False
+        self.open_at_compact = set()
+
+    def __call__(self, path, body):
+        latest = "\n".join(strings(latest_input(path, body)))
+        if not offered_tools(body) and self.summary_prompt in latest:
+            self.begin_compaction()
+            reply = super().__call__(path, body)
+            self.end_compaction(self.open_at_compact)
+            return reply
+        if offered_tools(body) and re.search(r"\bround 2\b", latest) and not self.pressure_sent:
+            # First take a tool step, which needs another sampling request; the usage on
+            # that step alone crosses the host's limit while the turn is still running.
+            self.pressure_sent = True
+            with self.lock:
+                self.open_at_compact = {cid for cid, _ in self.deferred}
+                self.steps.insert(0, ("amesh_whoami", {}))
+            reply = super().__call__(path, body)
+            reply.usage = {"input_tokens": 64000, "output_tokens": 1}
+            return reply
+        return super().__call__(path, body)
+
+
+def codex_model_turn(entry):
+    return (entry.get("body") or {}).get("client_metadata", {}).get("turn_id")
+
+
+def codex_open_ask(env, ask):
+    return amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", "0").get("open") is True
+
+
+def codex_check_settlement(name, model, script, asks, peer, env):
+    # Inspect tool-call items independently of the script's state: each actual call id
+    # with the matching correlation id is one logical ack (history may replay the item).
+    calls = {ask["cid"]: set() for ask in asks}
+    for entry in model.requests():
+        for item in (entry.get("body") or {}).get("input", []):
+            if item.get("type") != "function_call" or item.get("name") not in ("amesh_ack", "mcp__amesh__amesh_ack"):
+                continue
+            args = json.loads(item.get("arguments") or "{}")
+            if args.get("correlation_id") in calls:
+                calls[args["correlation_id"]].add(item.get("call_id"))
+    for ask in asks:
+        result = await_ack(env, ask, seconds=15)
+        cid = ask["cid"]
+        check(f"{name}: {ask['label']} is acked once with its nonce",
+              result.get("open") is False and result.get("reply") == f"got {ask['nonce']}"
+              and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer
+              and len(calls[cid]) == 1 and None not in calls[cid], f"{result}, calls {calls[cid]}")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        row = next((row for row in snapshot(env).get("peers") or [] if row.get("peer_id") == peer), {})
+        if row.get("queued") == 0:
+            break
+        time.sleep(0.2)
+    check(f"{name}: the hub owes the session nothing", row.get("queued") == 0 and
+          all(not codex_open_ask(env, ask) for ask in asks), str(row)[:300])
+    check(f"{name}: no duplicate ask presentation outside compaction", not script.duplicates, "; ".join(script.duplicates))
+    check(f"{name}: model received every required tool", not script.problems, str(script.problems))
+
+
+def codex_auto_compaction():
+    name, peer = "codex auto compact", "l2-codex-auto"
+    _, env = profile_env("codex-auto")
+    script = CodexAutoCompactScript()
+    host = start_codex_live(name, env, script, peer, os.path.join(root, "ca"), thread_config={
+        "model_auto_compact_token_limit": 16000, "compact_prompt": script.summary_prompt})
+    if not host:
+        return
+    model, server, _, client, thread = host
+    try:
+        if not thread:
+            return
+        completed = lambda msg: msg.get("method") == "turn/completed" and msg.get("params", {}).get("threadId") == thread
+        done = client.wait(completed, after=user_turn(client, thread, "round 1"), seconds=30)
+        check(f"{name}: initial round completes and sender registers", done is not None and
+              register_sender(env).get("ok") is True)
+        if done is None:
+            return
+        asks = []
+        for number in (1, 2):
+            after = last_seq(model)
+            ask = dict(send_ask(env, peer, f"defer-{number}"), label=f"deferred ask {number}", after=after)
+            asks.append(ask)
+            done = client.wait(completed, after=done + 1, seconds=30)
+            check(f"{name}: {ask['label']} is delivered and left open",
+                  done is not None and ask["cid"] in script.handled and codex_open_ask(env, ask))
+            if done is None:
+                return
+        check(f"{name}: both deferred asks are still open together before the pressure turn",
+              all(codex_open_ask(env, ask) for ask in asks))
+        session = session_of(env, peer)
+        before = last_seq(model)
+        seen_before = len(client.seen)
+        start_answer = client.request("turn/start", {"threadId": thread,
+            "input": [{"type": "text", "text": "round 2", "textElements": []}]})
+        turn = ((start_answer.get("result") or {}).get("turn") or {}).get("id")
+        done = client.wait(lambda msg: completed(msg) and msg.get("params", {}).get("turn", {}).get("id") == turn,
+                           after=seen_before, seconds=60)
+        events = client.seen[seen_before:done + 1] if done is not None else client.seen[seen_before:]
+        item = lambda msg: msg.get("params", {}).get("item", {})
+        compacted = [msg for msg in events if msg.get("method") == "item/completed" and
+                     msg.get("params", {}).get("threadId") == thread and
+                     msg.get("params", {}).get("turnId") == turn and item(msg).get("type") == "contextCompaction"]
+        check(f"{name}: automatic compaction finishes inside the pressure turn",
+              bool(turn) and done is not None and len(compacted) == 1 and
+              any(msg.get("method") == "turn/started" and msg.get("params", {}).get("turn", {}).get("id") == turn
+                  for msg in events) and client.seen[done].get("params", {}).get("turn", {}).get("status") == "completed",
+              f"turn {turn}; events {[msg.get('method') for msg in events]}; compacted {compacted}")
+        requests = model.requests()
+        summaries = [entry for entry in requests if entry["seq"] > before and entry["path"] == "/v1/responses"
+                     and not offered_tools(entry["body"]) and script.summary_prompt in
+                     "\n".join(strings(latest_input(entry["path"], entry["body"])))]
+        metadata = json.loads(summaries[0]["body"].get("client_metadata", {}).get("x-codex-turn-metadata", "{}")) if summaries else {}
+        check(f"{name}: the pressured tool response triggers exactly one automatic mid-turn model summary",
+              script.pressure_sent and script.summaries == 1 and len(summaries) == 1 and
+              codex_model_turn(summaries[0]) == turn and metadata.get("compaction", {}).get("trigger") == "auto" and
+              metadata.get("compaction", {}).get("phase") == "mid_turn",
+              f"requests {[e['seq'] for e in summaries]}, metadata {metadata.get('compaction')}")
+        compaction_at = summaries[0]["seq"] if summaries else last_seq(model) + 1
+        # Both asks must have been pending together in a single list before the summary;
+        # the common checker counts one shared instruction per list, not per ask.
+        for ask in asks:
+            check_named(f"{name} ({ask['label']})", model, ask, ask["after"], compaction_at - 1)
+        exact_rows = [{"correlation_id": ask["cid"], "from_peer": "l2-sender"} for ask in asks]
+        together = []
+        for entry in requests:
+            if entry["seq"] >= compaction_at or entry["path"] not in ROUTES:
+                continue
+            text = "\n".join(strings(latest_input(entry["path"], entry["body"])))
+            for match in PENDING.finditer(text):
+                rows = pending_rows(match.group(0))
+                if len(rows) == 2 and all(row in rows for row in exact_rows):
+                    together.append((entry["seq"], text[match.end():].startswith("\n" + READ_BACK)))
+        check(f"{name}: both still-open asks appear in the same list with one shared instruction",
+              bool(together) and all(has_instruction for _, has_instruction in together), str(together))
+        rebuilt = first_turn_request(model, compaction_at)
+        body = rebuilt["body"] if rebuilt else {}
+        latest = "\n".join(strings(latest_input(rebuilt["path"], body))) if rebuilt else ""
+        expected = {ask["cid"] for ask in asks}
+        restored = [row for row in pending_rows(latest) if row.get("correlation_id") in expected and "text" in row]
+        for ask in asks:
+            rows = [row for row in restored if row.get("correlation_id") == ask["cid"]]
+            check(f"{name}: the first sampling after compaction restores {ask['label']} once",
+                  len(rows) == 1 and rows[0].get("text") == ask["nonce"] and
+                  "context restored" in rows[0].get("status", ""), str(rows)[:300])
+        check(f"{name}: both restores were observed once by the script",
+              sorted(script.restored) == sorted(expected), str(script.restored))
+        check(f"{name}: the first sampling after compaction carries primer and stays in the same turn",
+              f"you are {peer} in circle" in latest and
+              rebuilt is not None and codex_model_turn(rebuilt) == turn,
+              f"request {rebuilt['seq'] if rebuilt else None}, turn {turn}")
+        check(f"{name}: no raw ask is retained twice in the rebuilt request",
+              all(times == 1 for times in asks_in(body).values()), str(asks_in(body)))
+        check(f"{name}: the original turn ends and keeps the same hub session",
+              done is not None and closes(2, json.dumps(events)) and bool(session) and session_of(env, peer) == session,
+              f"session {session}")
+        codex_check_settlement(name, model, script, asks, peer, env)
+    finally:
+        end(client.process)
+        end(server)
+        model.stop()
+        stop_hub(env)
+
+
+def codex_resume_deferred():
+    name, peer = "codex exec resume", "l2-codex-resume"
+    _, env = profile_env("codex-resume")
+    codex_home = os.path.join(root, "cr")
+    env.update(CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
+    script = Script(whoami_rounds={2}, holds={2})
+    host = start_codex_live(name, env, script, peer, codex_home)
+    if not host:
+        return
+    model, server, _, client, thread = host
+    codex = shutil.which("codex")
+    ask = None
+
+    def exec_round(number):
+        argv = [codex, "exec", "--remote", "unix://", "--json"]
+        if thread:
+            argv += ["resume", thread]
+        process = subprocess.Popen(argv + [f"round {number}"], env=env, cwd=work,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=not windows)
+        started.append(process)
+        return process
+
+    def finish(process):
+        try:
+            out, err = process.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            end(process)
+            out, err = process.communicate()
+        return out.decode(errors="replace"), err.decode(errors="replace")
+
+    try:
+        if not thread:
+            return
+        # A freshly allocated thread has no rollout; put one real turn on it before exec
+        # attaches so there is exactly one persisted native thread for this peer.
+        completed = lambda msg: msg.get("method") == "turn/completed" and msg.get("params", {}).get("threadId") == thread
+        first_at = user_turn(client, thread, "round 1")
+        first_done = client.wait(completed, after=first_at, seconds=30)
+        check(f"{name}: the prepared thread stores its initial turn", first_done is not None and
+              closes(1, json.dumps(client.seen[first_at:first_done + 1]) if first_done is not None else ""))
+        if first_done is None:
+            return
+        check(f"{name}: sender registers", register_sender(env).get("ok") is True)
+        exec_before = last_seq(model)
+        process = exec_round(2)
+        holding, release = script.holds[2]
+        if holding.wait(30):
+            after = last_seq(model)
+            ask = dict(send_ask(env, peer, "defer-resume"), label="deferred before resume", after=after)
+            time.sleep(1.5)
+        release.set()
+        out, err = finish(process)
+        check(f"{name}: an ask is delivered inside the run and left open",
+              process.returncode == 0 and closes(2, out) and ask is not None
+              and ask["cid"] in script.handled and codex_open_ask(env, ask), err[-300:])
+        if not ask:
+            return
+        run_requests = [entry for entry in model.requests() if entry["seq"] > exec_before and entry["path"] in ROUTES]
+        round_turn = next((codex_model_turn(entry) for entry in run_requests if "round 2" in
+                           "\n".join(strings(latest_input(entry["path"], entry["body"])))), None)
+        delivered = [entry for entry in run_requests if (ask["cid"], ask["nonce"], "message") in
+                     peer_asks("\n".join(strings(latest_input(entry["path"], entry["body"]))))]
+        check(f"{name}: the deferred ask's native message lands in the same exec turn",
+              bool(round_turn) and bool(delivered) and all(codex_model_turn(entry) == round_turn for entry in delivered),
+              f"turn {round_turn}, requests {[e['seq'] for e in delivered]}")
+        session = session_of(env, peer)
+        # End the server so resume actually reloads the persisted thread instead of
+        # merely attaching another client to one that is already loaded.
+        end(client.process)
+        end(server)
+        socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
+        server, _, errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
+        deadline = time.monotonic() + 30
+        ready = None
+        while time.monotonic() < deadline and server.poll() is None:
+            if os.path.exists(socket_path):
+                try:
+                    ready = AppClient(codex, env, socket_path)
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.2)
+        check(f"{name}: the restarted App Server accepts a new connection", ready is not None,
+              b"".join(errors)[-300:])
+        if ready is None:
+            return
+        client = ready
+        after = last_seq(model)
+        resumed = exec_round(3)
+        out, err = finish(resumed)
+        reported = next((json.loads(line).get("thread_id") for line in out.splitlines() if line.startswith("{")
+                         and json.loads(line).get("thread_id")), None)
+        check(f"{name}: resume completes the same thread with the same session id",
+              resumed.returncode == 0 and reported == thread and closes(3, out) and bool(session)
+              and session_of(env, peer) == session, f"{err[-300:]}; session {session}, thread {reported}")
+        check_named(name, model, ask, after, last_seq(model))
+        entries = [entry for entry in model.requests() if entry["seq"] > after and entry["path"] in ROUTES]
+        texts = ["\n".join(strings(latest_input(entry["path"], entry["body"]))) for entry in entries]
+        relevant = [row for text in texts for row in pending_rows(text) if row.get("correlation_id") == ask["cid"]]
+        check(f"{name}: ordinary resume never restores the deferred text or adds a compact marker",
+              bool(relevant) and all(row == {"correlation_id": ask["cid"], "from_peer": "l2-sender"} for row in relevant)
+              and all("context restored" not in text for text in texts), str(relevant)[:300])
+        codex_check_settlement(name, model, script, [ask], peer, env)
+    finally:
+        release = script.holds[2][1]
+        release.set()
+        end(client.process)
+        end(server)
+        model.stop()
+        stop_hub(env)
+
+
 def codex_compact_session():
-    """WP2 (Codex): an automatic compaction in the middle of a turn, a resumed exec run with an ask
-    put off, and two asks open at once"""
+    """WP2: a pressured turn restores two deferred asks, while a separate exec resume names
+    its deferred ask without restoring the text."""
+    codex_auto_compaction()
+    codex_resume_deferred()
 
 
 def claude_asks_codex():
