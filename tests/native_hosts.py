@@ -1142,7 +1142,7 @@ def codex_check_settlement(name, model, script, asks, peer, env):
     for ask in asks:
         result = await_ack(env, ask, seconds=15)
         cid = ask["cid"]
-        check(f"{name}: {ask['label']} is acked once with its nonce",
+        check(f"{name}: {ask['label']} has one distinct ack call and closes with its nonce",
               result.get("open") is False and result.get("reply") == f"got {ask['nonce']}"
               and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer
               and len(calls[cid]) == 1 and None not in calls[cid], f"{result}, calls {calls[cid]}")
@@ -1227,10 +1227,10 @@ def codex_auto_compaction():
             if entry["seq"] >= compaction_at or entry["path"] not in ROUTES:
                 continue
             text = "\n".join(strings(latest_input(entry["path"], entry["body"])))
-            for match in PENDING.finditer(text):
-                rows = pending_rows(match.group(0))
-                if len(rows) == 2 and all(row in rows for row in exact_rows):
-                    together.append((entry["seq"], text[match.end():].startswith("\n" + READ_BACK)))
+            lists = [pending_rows(match.group(0)) for match in PENDING.finditer(text)]
+            if any(len(rows) == 2 and all(row in rows for row in exact_rows) for rows in lists):
+                naming = sum(any(set(row) == {"correlation_id", "from_peer"} for row in rows) for rows in lists)
+                together.append((entry["seq"], text.count(READ_BACK) == naming))
         check(f"{name}: both still-open asks appear in the same list with one shared instruction",
               bool(together) and all(has_instruction for _, has_instruction in together), str(together))
         rebuilt = first_turn_request(model, compaction_at)
@@ -1309,10 +1309,15 @@ def codex_resume_deferred():
         exec_before = last_seq(model)
         process = exec_round(2)
         holding, release = script.holds[2]
-        if holding.wait(30):
-            after = last_seq(model)
-            ask = dict(send_ask(env, peer, "defer-resume"), label="deferred before resume", after=after)
-            time.sleep(1.5)
+        held = holding.wait(30)
+        check(f"{name}: the model reaches round 2 before the ask goes out", held)
+        if not held:
+            release.set()
+            end(process)
+            return
+        after = last_seq(model)
+        ask = dict(send_ask(env, peer, "defer-resume"), label="deferred before resume", after=after)
+        time.sleep(1.5)
         release.set()
         out, err = finish(process)
         check(f"{name}: an ask is delivered inside the run and left open",
@@ -1338,13 +1343,11 @@ def codex_resume_deferred():
         deadline = time.monotonic() + 30
         ready = None
         while time.monotonic() < deadline and server.poll() is None:
-            if os.path.exists(socket_path):
-                try:
-                    ready = AppClient(codex, env, socket_path)
-                    break
-                except OSError:
-                    pass
-            time.sleep(0.2)
+            try:
+                ready = AppClient(codex, env, socket_path)
+                break
+            except OSError:
+                time.sleep(0.2)
         check(f"{name}: the restarted App Server accepts a new connection", ready is not None,
               b"".join(errors)[-300:])
         if ready is None:
