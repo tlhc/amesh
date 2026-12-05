@@ -68,15 +68,19 @@ jobs:
         run: |
           "temp=$env:TEMP" >> $env:GITHUB_OUTPUT
           python tests/native_hosts.py target\debug\amesh.exe
+      - name: Leave Codex sockets out of the kept run
+        if: ${{ failure() && steps.hosts.outputs.temp != '' }}
+        shell: pwsh
+        # an App Server control socket cannot be stat'ed, and the upload stops at it
+        run: |
+          Get-ChildItem -Path (Join-Path "${{ steps.hosts.outputs.temp }}" "amxh-*") -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*.sock" } | Remove-Item -Force -ErrorAction SilentlyContinue
       - name: Keep the host run that failed
         if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-hosts-run
-          # a Codex control socket left in the run cannot be read, and stops the upload
-          path: |
-            ${{ steps.hosts.outputs.temp }}\amxh-*
-            !${{ steps.hosts.outputs.temp }}\amxh-*\**\*.sock
+          path: ${{ steps.hosts.outputs.temp }}\amxh-*
           if-no-files-found: ignore
           retention-days: 7
       - name: Unit tests on Windows
