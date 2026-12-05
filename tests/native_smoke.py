@@ -11,6 +11,7 @@ the hub cuts its log once it is over the cap and keeps its state under that home
 status, a peer and an attachment go through. Commands write to files, so a child that holds
 an output open cannot keep this script waiting. Exit status 0 when every check holds.
 """
+import ctypes
 import json
 import os
 import shutil
@@ -104,8 +105,22 @@ def program_of(pid):
     """the program file a process runs: this run's copy of the binary is in a directory no other
     run uses, and the directory has no space, so the first word of a Unix command line is it"""
     if windows:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
-                             capture_output=True, text=True).stdout.strip()
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        process = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            name = ctypes.create_unicode_buffer(size.value)
+            out = name.value if k32.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size)) else ""
+        finally:
+            k32.CloseHandle(process)
     else:
         words = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout.split()
         out = words[0] if words else ""
@@ -124,10 +139,7 @@ def stop_hub():
     pid = listening_pid()
     program = program_of(pid) if pid else None
     if pid and program and same_file(program, exe):
-        if windows:
-            subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
-        else:
-            subprocess.run(["kill", pid], capture_output=True)
+        os.kill(int(pid), signal.SIGTERM)  # TerminateProcess on Windows
     elif pid:
         check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
     return wait_for(lambda: health() is None, 5)
@@ -135,7 +147,6 @@ def stop_hub():
 
 def file_system(path):
     """the file system a path lives on, as Windows names it; the runners' drives are not all NTFS"""
-    import ctypes
     name = ctypes.create_unicode_buffer(64)
     drive = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
     ok = ctypes.windll.kernel32.GetVolumeInformationW(drive, None, 0, None, None, None, name, 64)
