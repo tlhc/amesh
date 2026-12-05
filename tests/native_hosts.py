@@ -1799,47 +1799,14 @@ def codex_compact_session():
     codex_resume_deferred()
 
 
-class CodexBoundaryScript(Script):
-    """The model of the two boundaries: every ask it puts off stays open until a round at or past
-    release_at, and a hub restart may hand an open ask whole once more. A hub restart compacts
-    nothing, so a second full text is that at-least-once, not a message the host kept. This is
-    HoldingScript's behaviour, which the Claude boundary uses further down this file."""
-
-    def __init__(self, release_at=4, **kwargs):
-        super().__init__(**kwargs)
-        self.release_at = release_at
-        self.restarted = False
-        self.call_lock = threading.Lock()
-
-    def allow_once_more(self, cids):
-        with self.lock:
-            self.restorable = set(cids) & self.handled
-            self.rebuilt = True
-            self.restarted = True
-
-    def shown(self, new_text, side, rebuilt=False):
-        if rebuilt and self.restarted:
-            self.restarted = False
-            for cid, _, form in peer_asks(new_text):
-                if form == "message" and cid in self.handled:
-                    self.duplicates.append(f"{cid}'s own message handed again after the hub restart")
-        return super().shown(new_text, side, rebuilt=rebuilt)
-
-    def __call__(self, path, body):
-        rounds = [int(n) for n in re.findall(r"\bround (\d+)\b",
-                                             "\n".join(strings(latest_input(path, body))))]
-        # one call at a time: a second request must not find the held asks stashed away
-        with self.call_lock:
-            with self.lock:
-                kept = None
-                if rounds and max(rounds) < self.release_at:
-                    kept, self.deferred = self.deferred, []
-            try:
-                return super().__call__(path, body)
-            finally:
-                if kept is not None:
-                    with self.lock:
-                        self.deferred = kept + self.deferred
+def body_counts(entry, cid):
+    """in one request's whole input, history included: how many pending lists carry the ask's text,
+    and how many raw peer messages carry the ask"""
+    text = "\n".join(strings(entry["body"]))
+    listed = sum(1 for row in pending_rows(text)
+                 if row.get("correlation_id") == cid and "text" in row)
+    raw = sum(1 for c, _, form in peer_asks(text) if form == "message" and c == cid)
+    return listed, raw
 
 
 def peer_row(env, peer_id):
@@ -1907,7 +1874,7 @@ def codex_bound_session():
     name, peer = "codex bounds", "l2-codex-bound"
     _, env = profile_env("codex-bound")
     codex_home = os.path.join(root, "cb")
-    script = CodexBoundaryScript(release_at=4)
+    script = HoldingScript(release_at=4)
     host = start_codex_live(name, env, script, peer, codex_home)
     if not host:
         return
@@ -1939,6 +1906,7 @@ def codex_bound_session():
         # 2. the next turn is handed the ask whole once more, and the reminders name it alone again
         script.allow_once_more([kept["cid"]])
         before = last_seq(model)
+        print(f"     {name}: boundary 1: kept {kept['cid']} {kept['nonce']}, requests after {before}", flush=True)
         done = client.wait(completed, after=user_turn(client, thread, "round 2"), seconds=120)
         entry = first_turn_request(model, before)
         latest = "\n".join(strings(latest_input(entry["path"], entry["body"]))) if entry else ""
@@ -1959,6 +1927,13 @@ def codex_bound_session():
         done = client.wait(completed, after=user_turn(client, thread, "round 4"), seconds=120)
         check(f"{name}: round 4 acks the ask the restart had shown again", done is not None, "turn missing")
         codex_check_settlement(name, model, script, [kept], peer, env)
+        # the whole input of every request since the restart, its history included: the restored
+        # list and the record's own message each appear once, never twice
+        counted = [(entry["seq"],) + body_counts(entry, kept["cid"]) for entry in model.requests()
+                   if entry["seq"] > before and entry["path"] in ROUTES and isinstance(entry["body"], dict)]
+        over = [row for row in counted if row[1] > 1 or row[2] > 1]
+        check(f"{name}: no request since the restart carries the ask whole twice, or its message twice",
+              not over, f"{{seq: (lists, messages)}} over {over[:4]}; counted {counted[:4]}")
 
         # 3. a new thread takes the peer's name while an ask is open
         after, seen_before = last_seq(model), len(client.seen)
@@ -1979,11 +1954,16 @@ def codex_bound_session():
         end(server)
         print(f"     {name}: peer after ending the old thread: {peer_row(env, peer)}", flush=True)
         # the ask the old thread left open belongs to it: the hub closes it, so no round of the
-        # new thread may ack it on the old model's behalf
+        # new thread may ack it on the old model's behalf. What the old thread showed twice was
+        # reported by its own settlement; the new thread's report must speak only for itself
         with script.lock:
             script.deferred = []
+            script.duplicates = []
         def watch(stage):
             print(f"     {name}: peer {stage}: {peer_row(env, peer)}", flush=True)
+        b_after = last_seq(model)
+        print(f"     {name}: boundary 2: moved {moved['cid']} {moved['nonce']}, the new thread's requests start after "
+              f"{b_after}", flush=True)
         second = codex_start_thread(name, env, codex_home, watch=watch)
         check(f"{name}: a new thread can take the peer's name", second is not None,
               "the second App Server never took a client")
@@ -2021,7 +2001,7 @@ def codex_bound_session():
               second_client.wait(completed2, after=user_turn(second_client, thread2, "round 6"), seconds=120) is not None)
         codex_check_settlement(f"{name} (new thread)", model, script, [fresh], peer, env)
         # every request the new thread made, its history included: the old thread's ask is in none
-        leaks = [entry["seq"] for entry in model.requests() if entry["seq"] > fresh["after"] - 1
+        leaks = [entry["seq"] for entry in model.requests() if entry["seq"] > b_after
                  and entry["path"] in ROUTES and isinstance(entry["body"], dict)
                  and (moved["nonce"] in "\n".join(strings(entry["body"]))
                       or moved["cid"] in "\n".join(strings(entry["body"])))]
