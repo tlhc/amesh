@@ -135,10 +135,12 @@ try:
     with open(os.path.join(root, "mcp-err.txt"), "wb") as err:
         mcp = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env, cwd=work)
         lines = []
+        ended = threading.Event()
 
         def collect():
             for line in mcp.stdout:
                 lines.append(line)
+            ended.set()
 
         reader = threading.Thread(target=collect, daemon=True)
         reader.start()
@@ -151,8 +153,9 @@ try:
             code = None
     check("mcp exits once its input ends", code == 0, f"exit {code}")
     reader.join(timeout=10)
-    check("mcp's output ends when mcp does", not reader.is_alive(),
-          "still open 10 s after mcp exited: a process it started holds it")
+    check("mcp's output ends when mcp does", ended.is_set(),
+          "still open 10 s after mcp exited: a process it started holds it" if reader.is_alive()
+          else "reading it failed")
     replies = {}
     for line in lines:
         try:
