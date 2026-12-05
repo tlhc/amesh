@@ -1309,14 +1309,23 @@ class LifecycleScript(Script):
 
 
 def overflow_window(model, began, round_number):
-    """where a compaction the host ran on its own began and ended. Every request past began that
-    offers no tools is a summary, so the last request before the first of them is the turn as it
-    stood, and the retry is the first turn request after them"""
-    quiet = sorted(entry["seq"] for entry in model.requests()
-                   if entry["seq"] > began and entry["path"] in ROUTES
-                   and isinstance(entry["body"], dict) and not offered_tools(entry["body"]))
-    return {"from_seq": max(began, quiet[0] - 1) if quiet else began, "began": time.time(),
-            "to_seq": quiet[-1] if quiet else began, "round": round_number}
+    """Where a compaction the host ran on its own began and ended. The summaries are the run of
+    requests without tools that starts after began and stops at the first request that offers
+    them: that request is the retry, and a side request after it is no part of the window"""
+    summaries, started = [], False
+    for entry in model.requests():
+        if entry["seq"] <= began or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
+            continue
+        tools = offered_tools(entry["body"])
+        if not started:
+            if tools:
+                continue
+            started = True
+        elif tools:
+            break
+        summaries.append(entry["seq"])
+    return {"from_seq": max(began, summaries[0] - 1) if summaries else began, "began": time.time(),
+            "to_seq": summaries[-1] if summaries else began, "round": round_number}
 
 
 def pi_lifecycle_session():
@@ -1457,6 +1466,10 @@ def pi_lifecycle_session():
         holding, release = script.holds[4]
         fourth_at = send(4)
         held = holding.wait(60)
+        check("pi-life: the round that carries two asks reaches the model call it holds", held,
+              f"{[event.get('type') for event in events.seen[fourth_at:]][:16]}")
+        if not held:
+            return
         one, two = put_off("defer two one"), put_off("defer two two")
         time.sleep(1.5)
         release.set()
@@ -1467,12 +1480,14 @@ def pi_lifecycle_session():
               f"held {held}; {[event.get('type') for event in events.seen[fourth_at:]][:16]}")
         began = last_seq(model)
         restored_before = list(script.restored)
+        summaries_before = script.summaries
         script.overflow(5, [one["cid"], two["cid"]])
         fifth_at, fifth_end = prompt(5)
         compactions.append(overflow_window(model, began, 5))
-        check("pi-life: the second overflow is answered once and its round settles",
-              script.overflowed == 2 and fifth_end is not None,
-              f"overflowed {script.overflowed}; {[event.get('type') for event in events.seen[fifth_at:]][:16]}")
+        check("pi-life: the second overflow is answered once, summarizes again and its round settles",
+              script.overflowed == 2 and script.summaries > summaries_before and fifth_end is not None,
+              f"overflowed {script.overflowed}, summaries {summaries_before} -> {script.summaries}; "
+              f"{[event.get('type') for event in events.seen[fifth_at:]][:16]}")
         for ask in (one, two):
             check_named("pi-life", model, ask, ask["after"], compactions[1]["from_seq"])
         exact = [{"correlation_id": ask["cid"], "from_peer": "l2-sender"} for ask in (one, two)]
@@ -1481,12 +1496,15 @@ def pi_lifecycle_session():
             if entry["seq"] >= compactions[1]["from_seq"] or entry["path"] not in ROUTES:
                 continue
             text = new_input(entry)
-            for match in PENDING.finditer(text):
-                rows = pending_rows(match.group(0))
-                if len(rows) == len(exact) and all(row in rows for row in exact):
-                    together.append((entry["seq"], text[match.end():].count(READ_BACK)))
-        check("pi-life: both open asks appear in one list with exactly one reading instruction",
-              bool(together) and all(count == 1 for _, count in together), str(together)[:300])
+            lists = [pending_rows(match.group(0)) for match in PENDING.finditer(text)]
+            if not any(len(rows) == len(exact) and all(row in rows for row in exact) for rows in lists):
+                continue
+            shorthand = sum(1 for rows in lists
+                            if any(set(row) == {"correlation_id", "from_peer"} for row in rows))
+            together.append((entry["seq"], shorthand, text.count(READ_BACK)))
+        check("pi-life: both open asks appear in one list, and a request's shorthand lists carry one instruction each",
+              bool(together) and all(shorthand == instructions for _, shorthand, instructions in together),
+              str(together)[:300])
         want = {one["cid"], two["cid"]}
         retried = first_turn_request(model, compactions[1]["to_seq"])
         retried_text = new_input(retried) if retried else ""
@@ -1540,14 +1558,12 @@ def pi_lifecycle_session():
               closed.get("open") is False and closed.get("failed") is True
               and closed.get("closed_by") == "hub" and "session was replaced" in str(closed.get("reply", "")),
               json.dumps(closed)[:300])
-        quiet = [entry["seq"] for entry in model.requests() if entry["seq"] > before_switch
-                 and entry["path"] in ROUTES
-                 and (gate["nonce"] in new_input(entry) or gate["cid"] in new_input(entry))]
-        check("pi-life: the new session sees neither the ask's text nor its id", not quiet, str(quiet))
         sender = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
-        acks = [row for row in sender.get("inbox") or [] if row.get("correlation_id") == gate["cid"]]
-        check("pi-life: the sender holds exactly one ack for it, marked failed",
-              len(acks) == 1 and acks[0].get("failed") is True, json.dumps(acks)[:300])
+        acks = [row for row in sender.get("inbox") or []
+                if row.get("correlation_id") == gate["cid"] and row.get("type") == "ack"]
+        check("pi-life: the sender holds exactly one ack for it, marked failed, and says why",
+              len(acks) == 1 and acks[0].get("failed") is True
+              and "session was replaced" in str(acks[0].get("message", "")), json.dumps(acks)[:300])
         fresh = put_off("defer after switch")
         run_end = run_after(sixth_end if sixth_end is not None else len(events.seen))
         check("pi-life: an ask sent after the switch reaches the new session",
@@ -1560,6 +1576,14 @@ def pi_lifecycle_session():
               result.get("open") is False and result.get("reply") == f"got {fresh['nonce']}"
               and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer,
               json.dumps(result)[:300])
+        # every request the new session made, its history and its reminders alike: the ask the
+        # switch closed is in neither
+        quiet = [entry["seq"] for entry in model.requests() if entry["seq"] > before_switch
+                 and entry["path"] in ROUTES and isinstance(entry["body"], dict)
+                 and (gate["nonce"] in "\n".join(strings(entry["body"]))
+                      or gate["cid"] in "\n".join(strings(entry["body"])))]
+        check("pi-life: the whole new session, history and reminders, shows neither the closed ask's text nor its id",
+              not quiet, str(quiet))
         check("pi-life: no ask is shown to the model twice", not script.duplicates,
               "; ".join(script.duplicates[:6]))
     finally:
