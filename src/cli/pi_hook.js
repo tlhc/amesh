@@ -474,6 +474,7 @@ export default function AmeshHooks(pi) {
     const batch = inflightBatch ? inflightBatch.filter(landed) : [];
     const waiting = awaitingQueue.filter(landed);
     if (batch.length) {
+      ReportShown(batch);
       Complete(batch);
       inflightBatch = inflightBatch.filter((item) => !batch.includes(item));
       if (!inflightBatch.length) {
@@ -481,8 +482,59 @@ export default function AmeshHooks(pi) {
       }
     }
     if (waiting.length) {
+      ReportShown(waiting);
       Complete(waiting);
       awaitingQueue = awaitingQueue.filter((item) => !waiting.includes(item));
+    }
+    ReportWhole();
+  }
+
+  /* the asks the model has now been shown whole, told to the hub so later lists name them only;
+  the hub takes it from the peer's current session, so a stale session id reports nothing */
+  function ReportShown(items) {
+    const cids = items.filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
+    if (!cids.length || !selfId || !localSession) {
+      return;
+    }
+    PostHub("/asks/shown", {
+      peer_id: selfId,
+      session_id: localSession,
+      correlation_ids: cids,
+    }, 5000).then(
+      () => {},
+      (error) => console.error(`[amesh] report shown: ${error.message}`),
+    );
+  }
+
+  /* a custom message carrying ask text the model was shown: reported once its entry is in
+  the session, not when sendMessage returns */
+  let wholePending = [];
+  function ReportWhole() {
+    if (!wholePending.length || !lastCtx?.sessionManager?.getEntries) {
+      return;
+    }
+    const entries = lastCtx.sessionManager.getEntries();
+    if (!Array.isArray(entries)) {
+      return;
+    }
+    const cids = [];
+    for (const wait of wholePending.splice(0)) {
+      const found = entries.findLast((entry) =>
+        entry?.type === "custom_message" && entry.customType === wait.customType &&
+        typeof entry.content === "string" && entry.content.includes(wait.match));
+      if (found) {
+        cids.push(...wait.cids);
+      }
+    }
+    if (cids.length && selfId && localSession) {
+      PostHub("/asks/shown", {
+        peer_id: selfId,
+        session_id: localSession,
+        correlation_ids: cids,
+      }, 5000).then(
+        () => {},
+        (error) => console.error(`[amesh] report whole: ${error.message}`),
+      );
     }
   }
 
@@ -642,7 +694,14 @@ export default function AmeshHooks(pi) {
     return session;
   }
 
-  async function Invoke(event, ctx) {
+  /* the cids of ask records still on their way: pending in the queue, in a steer batch, or
+  in the verify queue — the hook will not list these again while they are being handed over */
+  function Carried() {
+    const items = [...pending, ...(inflightBatch || []), ...awaitingQueue];
+    return items.filter((item) => item.type === "ask" && item.cid).map((item) => item.cid);
+  }
+
+  async function Invoke(event, ctx, extra = {}) {
     const session = UseSession(ctx);
     if (event === "work") {
       if (!session) return {};
@@ -650,7 +709,13 @@ export default function AmeshHooks(pi) {
         session_id: session, state: "work", source: "pi-work", ends_wait: false,
       }, 1000);
     }
-    const payload = JSON.stringify({ session_id: session, cwd: ctx.cwd });
+    const carried = Carried();
+    const payload = JSON.stringify({
+      session_id: session,
+      cwd: ctx.cwd,
+      ...(carried.length ? { carried } : {}),
+      ...extra,
+    });
     return new Promise((resolve, reject) => {
       const args = ["hook", event, "--backend=pi"];
       if (peerId) args.push("--peer-id", peerId);
@@ -1511,6 +1576,61 @@ export default function AmeshHooks(pi) {
     }
     Flush();
   }
+  /* the session compacted away what the model had: the hook is asked for a fresh view, the
+  primer goes back if it was lost, and open asks whose text the model no longer holds come
+  back as a custom message that is verified before the hub is told they are shown */
+  async function SessionCompact(_event, ctx) {
+    if (dead) {
+      return;
+    }
+    UseSession(ctx);
+    lastCtx = ctx;
+    try {
+      const result = await Invoke("session", ctx, { source: "compact" });
+      selfId = result.peer_id || selfId;
+      EnqueueInbox(result);
+      Connect(result.peer_id);
+      /* the primer is a custom message; compaction may have kept or dropped it */
+      const entries = ctx.sessionManager?.getEntries?.() ?? [];
+      const previous = entries.findLast(
+        (entry) => entry?.type === "custom_message" && entry.customType === "amesh",
+      );
+      const primerHeld = typeof previous?.content === "string" && previous.content.includes("amesh:");
+      if (!primerHeld) {
+        const boundary = /\n(?:Pending asks|Inbox):/;
+        const line = String(result.context || "").split(boundary)[0];
+        if (line.trim()) {
+          pi.sendMessage({ customType: "amesh", content: line, display: true });
+        }
+      }
+      /* the asks the hook named whole come back as a custom message; the hub is told they are
+      shown only after the entry is in the session */
+      const whole = Array.isArray(result.whole) ? result.whole : [];
+      const openAsks = Array.isArray(result.pending) ? result.pending : [];
+      if (whole.length && openAsks.length) {
+        const toRestore = openAsks.filter((ask) => whole.includes(ask.correlation_id));
+        if (toRestore.length) {
+          const text = toRestore.map((ask) =>
+            `ask ${ask.correlation_id} from ${ask.from_peer}: ${ask.text}`).join("\n\n");
+          const restoreContent = `Open asks restored after compaction:\n${text}`;
+          pi.sendMessage({ customType: "amesh-restore", content: restoreContent, display: true });
+          wholePending.push({
+            customType: "amesh-restore",
+            match: "Open asks restored after compaction",
+            cids: toRestore.map((ask) => ask.correlation_id),
+          });
+        }
+      }
+    } catch (error) {
+      console.error(`[amesh] ${error.message}`);
+      if (!dead) {
+        Connect(selfId);
+      }
+    }
+    Flush();
+  }
+  pi.on("session_compact", SessionCompact);
+
   pi.on("session_start", SessionStart);
 
   pi.on("before_agent_start", async (_event, ctx) => {

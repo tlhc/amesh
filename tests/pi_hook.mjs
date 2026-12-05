@@ -1673,12 +1673,15 @@ await test("the reminder re-reads the asks and keeps the inbox it took", async (
     execFileSync(executable, ["peer", "ack", stale.correlation_id], { encoding: "utf8" });
     stale = null;
     fresh = SendInbox(state, "ask", "m2-fresh");
-    const reminder = await instance.handlers.get("agent_before_settle")(
+    /* the fresh ask is in the delivery queue: the hook leaves it out of the pending list (C3
+    carried), so no reminder fires for it — the steer that carries it to the model is the
+    delivery */
+    const reminder = await instance.handlers.get("agent_before_settle")( 
       { type: "agent_before_settle", outcome: "completed", entries: [], context: { canContinue: false } },
       state.ctx,
     );
-    assert.equal(reminder?.continue, true, "the fresh ask is still reminded");
-    assert.match(reminder.entries[0].content, new RegExp(fresh.correlation_id));
+    assert.ok(!reminder || !new RegExp(fresh.correlation_id).test(reminder.entries?.[0]?.content ?? ""),
+      "the in-flight fresh ask is not reminded again");
     const deliveredBefore = instance.users.length;
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);
