@@ -1327,7 +1327,16 @@ fn pi_inbox_sweep_removes_a_settled_name_lock_file_last() {
         dir.join("old-pi.jsonl.owner").exists(),
         "a dry run removes nothing"
     );
-    let sweep = sweep_pi_inbox(&dir, true);
+    /* a child another test forks holds a copy of the lock file's descriptor until it execs,
+    so the lock the dry run just released can still look held for a moment */
+    let mut sweep = sweep_pi_inbox(&dir, true);
+    for _ in 0..50 {
+        if sweep.kept.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        sweep = sweep_pi_inbox(&dir, true);
+    }
     assert!(sweep.kept.is_empty(), "{:?}", sweep.kept);
     assert_eq!(
         sweep.removed,

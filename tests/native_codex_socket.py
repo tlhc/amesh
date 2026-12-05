@@ -28,6 +28,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -223,12 +224,22 @@ def remaining_files(base, limit=8):
 
 def remove_tree(path):
     """rmtree that records the errors instead of swallowing them, so a leftover can be
-    told apart from a path the run never wrote"""
+    told apart from a path the run never wrote. A denied entry gets its read-only bit
+    cleared and one retry: git writes pack files read-only, and Windows will not delete
+    a read-only file however dead every process is"""
     errors = []
 
     def record(function, target, excinfo):
+        error = excinfo if isinstance(excinfo, BaseException) else excinfo[1]
+        if isinstance(error, PermissionError) and os.path.exists(target):
+            try:
+                os.chmod(target, stat.S_IWRITE)
+                function(target)
+                return
+            except OSError as retry_error:
+                error = retry_error
         if len(errors) < 4:
-            errors.append(f"{target}: {excinfo}")
+            errors.append(f"{target}: {error}")
 
     try:
         shutil.rmtree(path, onexc=record)
@@ -281,7 +292,12 @@ try:
             print(f"     the App Server runs its vendor binary {native_bin} (the shim's own target)")
         else:
             print(f"     the App Server runs the shim {codex_bin}; no vendor binary was found beside it")
-        server = start("app-server", [native_bin or codex_bin, "app-server", "--listen", "unix://"],
+        # plugins off: an empty profile would otherwise clone the marketplace into
+        # CODEX_HOME\.tmp\plugins-clone-*, and git leaves pack files read-only, which Windows
+        # refuses to delete (WinError 5) even with every process gone
+        server = start("app-server",
+                       [native_bin or codex_bin, "--disable", "plugins",
+                        "app-server", "--listen", "unix://"],
                        new_session=True, extra_env=native_env)
         check("the App Server binds its control socket",
               wait_for("sock", lambda: os.path.exists(sock), 30) is not None,
