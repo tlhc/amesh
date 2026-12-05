@@ -17,4 +17,8 @@ jobs:
           components: clippy
       - run: rustc -vV
       - name: Build for x86_64-pc-windows-msvc
-        run: cargo build --locked --bins --keep-going
+        run: cargo build --locked --bins
+      - name: Clippy on Windows
+        run: cargo clippy --locked --bins -- -D warnings
+      - name: Smoke run of amesh.exe
+        run: python tests/native_smoke.py target\debug\amesh.exe
