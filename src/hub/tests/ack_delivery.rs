@@ -2469,3 +2469,27 @@ async fn the_recipients_look_without_waiting_brings_the_asks_text_back() {
     assert_eq!(mine["open"], true, "looking does not close it");
     assert!(look("boss", 0).await.get("text").is_none(), "the asker's look is unchanged");
 }
+
+
+/* a hook that hands the last owed ask over and settles it stops the transit clock too, as a
+recv, a close or a detach does */
+#[tokio::test]
+async fn a_hooks_settle_of_the_last_owed_ask_stops_the_transit_clock() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _rx = recv_peer(&mut *inner.lock().await, "worker");
+    inner.lock().await.peers.get_mut("worker").unwrap().backend = "claude-code".into();
+    json_req(app.clone(), "POST", "/ask", json!({"from_peer": "boss", "to_peer": "worker", "text": "q"})).await;
+    {
+        let mut hub = inner.lock().await;
+        note_attach(&mut hub, "worker");
+        assert!(hub.live_since.contains_key("worker"), "an attachment that finds the ask owed");
+        /* the connection goes while the ask is still owed, so the clock stays */
+        hub.sockets.remove("worker");
+        hub.recv_live.remove("worker");
+    }
+    let (_, read) = json_req(app.clone(), "GET", "/asks/pending?peer_id=worker", json!({})).await;
+    let lease = read["lease"].as_str().expect("the hook takes the owed ask").to_string();
+    json_req(app.clone(), "POST", "/asks/pending/settle", json!({"peer_id": "worker", "lease": lease})).await;
+    assert!(!inner.lock().await.live_since.contains_key("worker"), "nothing asked is owed any more");
+}

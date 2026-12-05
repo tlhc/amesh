@@ -3549,6 +3549,9 @@ async fn settle_pending(
     /* only once the removal is written: after a failed write the records are back and still
     held for this reader's retry */
     hub.inbox.release(&req.peer_id, &req.lease);
+    if !owes_an_ask(&hub, &req.peer_id) {
+        hub.live_since.remove(&req.peer_id);
+    }
     Ok(Json(json!({"ok": true})))
 }
 
