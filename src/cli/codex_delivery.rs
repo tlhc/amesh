@@ -215,7 +215,10 @@ impl CodexDelivery {
             (turns, next.is_none())
         };
         let latest = turns.first().and_then(turn_id);
-        if !found_only && latest != sink.active_turn.as_deref() {
+        if !found_only
+            && ids.iter().all(|(_, id)| now >= self.pending[id].retry_after)
+            && latest != sink.active_turn.as_deref()
+        {
             sink.active_turn = None;
         }
         let can_be_idle = turns.iter().all(terminal_turn);
@@ -224,15 +227,15 @@ impl CodexDelivery {
             if *budget == 0 {
                 break;
             }
-            if !found_only {
+            let item = self.pending.get_mut(&id).unwrap();
+            let positive_only = found_only || now < item.retry_after;
+            if !positive_only {
                 self.last_polled = Some(sequence);
             }
-            let item = self.pending.get_mut(&id).unwrap();
             if item.check_after.is_some_and(|at| at <= now) {
                 item.check_after = None;
             }
             let mut remaining = *budget;
-            let positive_only = found_only || now < item.retry_after;
             let result = if positive_only {
                 let mut scan = item.scan.clone();
                 scan.receipt(sink, &id, turns, complete, &mut remaining)
