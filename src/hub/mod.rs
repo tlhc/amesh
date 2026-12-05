@@ -117,7 +117,8 @@ struct Hub {
     shown: HashMap<String, HashSet<String>>,
     /* when an acknowledging connection first attached while the peer owed asks: an ask going out
     from a backlog counts its time in transit from here, not from when it was queued, and a
-    reconnect does not start it again; it goes once the peer owes no ask */
+    reconnect does not start it again; it goes once the peer owes no ask, at a recv, a close or
+    a detach */
     live_since: HashMap<String, u64>,
 }
 
@@ -4999,6 +5000,9 @@ fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
         let held = record.event();
         !(held["type"] == "ask" && held["correlation_id"] == cid)
     });
+    if !owes_an_ask(hub, recipient) {
+        hub.live_since.remove(recipient);
+    }
     if let Some(held) = hub.held_by_claude.get_mut(recipient) {
         held.remove(cid);
         if held.is_empty() {
@@ -5010,6 +5014,19 @@ fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
         if seen.is_empty() {
             hub.shown.remove(recipient);
         }
+    }
+}
+
+fn owes_an_ask(hub: &Hub, peer_id: &str) -> bool {
+    hub.inbox.records(peer_id).iter().any(|record| record.event()["type"] == "ask")
+}
+
+/* an acknowledging connection of a Claude Code peer attached: asks it still owes go out from
+here, so their time in transit starts now unless an earlier attachment already started it */
+fn note_attach(hub: &mut Hub, peer_id: &str) {
+    let claude = hub.peers.get(peer_id).is_some_and(|peer| peer.backend == "claude-code");
+    if claude && owes_an_ask(hub, peer_id) {
+        hub.live_since.entry(peer_id.to_string()).or_insert_with(now_unix);
     }
 }
 
@@ -7259,14 +7276,21 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 }
             }
             .min(WAIT_MAX_SECS);
-            let captured = wait_capture(
-                app,
-                &id,
-                timeout,
-                args.get("from_peer").and_then(Value::as_str),
-            )
-            .await?;
-            wait_summary(&captured, timeout).to_string()
+            let caller = args.get("from_peer").and_then(Value::as_str);
+            let captured = wait_capture(app, &id, timeout, caller).await?;
+            let mut summary = wait_summary(&captured, timeout);
+            /* the recipient looking again at what it was asked, without waiting: a reminder
+            names an ask the session was already shown, and this brings its text back */
+            if timeout == 0 {
+                let hub = app.inner.lock().await;
+                if caller
+                    .and_then(|caller| resolve(&hub, caller))
+                    .is_some_and(|peer| peer.peer_id == captured.ask.to_peer_id)
+                {
+                    summary["text"] = json!(captured.ask.text);
+                }
+            }
+            summary.to_string()
         }
         "amesh_watch" => {
             let id = args
@@ -7523,7 +7547,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
         hub.awaiting_confirmation.remove(&peer.peer_id);
         if recv {
             hub.recv_live.insert(peer.peer_id.clone());
-            hub.live_since.entry(peer.peer_id.clone()).or_insert_with(now_unix);
+            note_attach(&mut hub, &peer.peer_id);
         } else {
             hub.recv_live.remove(&peer.peer_id);
         }
@@ -7651,13 +7675,12 @@ fn persist_received(
         .iter()
         .find(|r| r.event()["id"].as_str() == Some(id) && r.event()["type"] == "ask")
         .and_then(|r| r.event()["correlation_id"].as_str().map(str::to_string));
-    let still_owes_an_ask = |hub: &Hub| {
-        hub.inbox
-            .records(peer_id)
-            .iter()
-            .any(|r| r.event()["type"] == "ask" && r.event()["id"].as_str() != Some(id))
-    };
-    if !still_owes_an_ask(hub) {
+    let still_owes_an_ask = hub
+        .inbox
+        .records(peer_id)
+        .iter()
+        .any(|r| r.event()["type"] == "ask" && r.event()["id"].as_str() != Some(id));
+    if !still_owes_an_ask {
         hub.live_since.remove(peer_id);
     }
     if let Some(cid) = written_ask.filter(|cid| {
@@ -7736,6 +7759,9 @@ async fn close_connection(
     if hub.sockets.get(peer_id).map(|(g, _)| *g) == Some(gen) {
         hub.sockets.remove(peer_id);
         hub.recv_live.remove(peer_id);
+        if !owes_an_ask(&hub, peer_id) {
+            hub.live_since.remove(peer_id);
+        }
         hub.builds.remove(peer_id);
         hub.unloaded_threads.remove(peer_id);
         hub.awaiting_confirmation.remove(peer_id);

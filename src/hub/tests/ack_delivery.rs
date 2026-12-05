@@ -2357,7 +2357,8 @@ async fn an_ask_is_in_transit_from_the_attachment_whatever_comes_first() {
         read["asks"].as_array().unwrap().iter().find(|ask| ask["correlation_id"] == cid.as_str()).cloned().unwrap()
     };
     {
-        /* queued long before this attachment, as a backlog from while the session was away */
+        /* queued long before this attachment, as a backlog from while the session was away,
+        and the drainer attaches again now */
         let mut hub = inner.lock().await;
         let mut records = hub.inbox.take("worker");
         records = records
@@ -2365,6 +2366,8 @@ async fn an_ask_is_in_transit_from_the_attachment_whatever_comes_first() {
             .map(|record| QueuedRecord::new(record.event().clone(), now_unix() - 7200))
             .collect();
         hub.inbox.put("worker", records);
+        hub.live_since.remove("worker");
+        note_attach(&mut hub, "worker");
     }
     assert_eq!(row(app.clone(), cid.clone()).await["in_transit"], true, "an old backlog counts from the attachment");
     json_req(
@@ -2415,4 +2418,54 @@ async fn a_name_moved_to_another_session_holds_nothing() {
     assert!(!hub.held_by_claude.contains_key("worker"));
     assert!(!hub.shown.contains_key("worker"));
     assert!(!hub.live_since.contains_key("worker"));
+}
+
+
+/* the time an ask spends in transit starts at an attachment that finds asks owed: an empty
+attachment starts nothing, a reconnect while asks are owed does not start it again, and it
+goes once nothing asked is owed, whether the last ask went by a recv, a close or a detach */
+#[tokio::test]
+async fn transit_time_runs_only_while_asks_are_owed() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    {
+        let mut hub = inner.lock().await;
+        let _rx = recv_peer(&mut hub, "worker");
+        hub.peers.get_mut("worker").unwrap().backend = "claude-code".into();
+        hub.peers.get_mut("worker").unwrap().session_id = "s1".into();
+        note_attach(&mut hub, "worker");
+        assert!(!hub.live_since.contains_key("worker"), "an empty attachment starts nothing");
+    }
+    let (_, ask) = json_req(app.clone(), "POST", "/ask", json!({"from_peer": "boss", "to_peer": "worker", "text": "q"})).await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    {
+        let mut hub = inner.lock().await;
+        note_attach(&mut hub, "worker");
+        let first = hub.live_since["worker"];
+        hub.live_since.insert("worker".into(), first - 100);
+        note_attach(&mut hub, "worker");
+        assert_eq!(hub.live_since["worker"], first - 100, "a reconnect while owing does not start it again");
+    }
+    json_req(app.clone(), "POST", "/ack", json!({"correlation_id": cid, "message": "a", "from_peer": "worker"})).await;
+    assert!(!inner.lock().await.live_since.contains_key("worker"), "the last ask closed by its ack");
+}
+
+/* a reminder names an ask the session was already shown; the recipient brings its text back
+with a look that does not wait, while an asker's look is what it always was */
+#[tokio::test]
+async fn the_recipients_look_without_waiting_brings_the_asks_text_back() {
+    let (app, _inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    register(app.clone(), "worker", "pi", "default").await;
+    let (_, ask) = json_req(app.clone(), "POST", "/ask", json!({"from_peer": "boss", "to_peer": "worker", "text": "the question"})).await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    let look = |caller: &str, timeout: u64| {
+        let app = app.clone();
+        let args = json!({"correlation_id": cid, "timeout_seconds": timeout, "from_peer": caller});
+        async move { tool_json(&mcp_tool(app, "amesh_wait", args).await.1) }
+    };
+    let mine = look("worker", 0).await;
+    assert_eq!(mine["text"], "the question", "{mine}");
+    assert_eq!(mine["open"], true, "looking does not close it");
+    assert!(look("boss", 0).await.get("text").is_none(), "the asker's look is unchanged");
 }

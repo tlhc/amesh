@@ -175,7 +175,7 @@ fn recv_peer(hub: &mut Hub, id: &str) -> mpsc::UnboundedReceiver<Outbound> {
     let gen = hub.conn_gen;
     hub.sockets.insert(id.into(), (gen, tx));
     hub.recv_live.insert(id.into());
-    hub.live_since.entry(id.into()).or_insert_with(now_unix);
+    note_attach(hub, id);
     hub.recv_known.insert(id.into());
     rx
 }

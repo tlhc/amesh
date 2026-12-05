@@ -4334,6 +4334,43 @@ fn a_reminder_names_an_ask_the_session_was_already_shown() {
     assert!(!reason.contains("the deferred question"), "and leaves its text out: {reason}");
 }
 
+/* a Claude Code session that starts with an ask owed is handed it by its SessionStart hook, once:
+the next prompt's list names the ask without its text, and the recipient's look, which does not
+wait, brings the text back */
+#[test]
+fn a_session_start_hands_a_backlog_over_once() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "claude-start", "cwd": sandbox.root});
+    sandbox.json(&["hook", "session", "--backend", "claude-code"], Some(payload.clone()));
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"].as_str().unwrap().to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(&["peer", "register", "--name", "s", "--peer-id", "s", "--path", &root], None);
+    let cid = sandbox.json(&["peer", "ask", &peer_id, "the backlog question", "--from-peer", "s", "--watch", "false"], None)
+        ["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let context = |event: &str, extra: Value| {
+        let mut input = payload.clone();
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string()
+    };
+    let started = context("session", json!({}));
+    assert_eq!(started.matches("the backlog question").count(), 1, "handed over once:\n{started}");
+    let next = context("prompt", json!({"prompt": "hello"}));
+    assert!(next.contains(&cid) && !next.contains("the backlog question"), "named, not repeated:\n{next}");
+    let look = sandbox.json(
+        &["mcp", "--peer-id", &peer_id],
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "amesh_wait", "arguments": {"correlation_id": cid, "timeout_seconds": 0}}})),
+    );
+    let text = look["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("the backlog question"), "the look brings the text back: {look}");
+}
+
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
 read whole, framed by Content-Length, so the settle is told by its exact path before any byte
 of it is forwarded, whether the client opens a connection per request or keeps one open */

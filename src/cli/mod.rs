@@ -4949,9 +4949,6 @@ fn hook(raw: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
-        let _ = spawn_peer_ws(&peer_id, backend);
-    }
     let pending = request(
         "GET",
         &format!("/asks/pending?peer_id={}", escaped(&peer_id)),
@@ -4995,7 +4992,7 @@ fn hook(raw: &[String]) -> Result<()> {
                 json!({
                     "correlation_id": ask["correlation_id"],
                     "from_peer": ask["from_peer"],
-                    "status": "handed to you earlier in this session and still open; amesh_wait with its correlation_id shows the text",
+                    "status": "handed to you earlier in this session and still open; amesh_wait with its correlation_id and timeout_seconds 0 shows its text without waiting",
                 })
             } else {
                 ask.clone()
@@ -5055,9 +5052,9 @@ fn hook(raw: &[String]) -> Result<()> {
         settle_lease(&peer_id, &pending);
     }
     /* what the model has now been shown whole: the asks the prompt carries, and the ones this
-    output printed into its context, in a prompt's context or a stop's block (a notification may
-    reach only the user) */
-    if claude && matches!(event, "UserPromptSubmit" | "Stop") {
+    output printed into its context, a session's or a prompt's context or a stop's block (a
+    notification may reach only the user) */
+    if claude && matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop") {
         let printed = |id: &str| {
             listed.iter().any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
                 || inbox.is_some_and(|records| {
@@ -5079,6 +5076,12 @@ fn hook(raw: &[String]) -> Result<()> {
                 eprintln!("amesh: report the asks the model has been shown: {error}");
             }
         }
+    }
+    /* a drainer this hook starts begins only now: a backlog the hook just handed over and
+    settled is gone from the queue when the drainer attaches and replays it, so the host is not
+    handed it a second time. One already attached kept the hook off its records all along */
+    if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
+        let _ = spawn_peer_ws(&peer_id, backend);
     }
     Ok(())
 }
