@@ -1146,7 +1146,8 @@ async fn a_legacy_link_taken_over_by_an_acknowledger_that_stops_reading_loses_no
 }
 
 /* the greeting carries the session id, so a long one is a frame the tight buffers cannot
-take */
+take. 8 MiB: Windows takes a whole 1 MiB frame on loopback despite them, while the flood
+above stalls by 5 MiB */
 #[tokio::test]
 async fn a_peer_whose_greeting_cannot_be_written_is_cut_off() {
     if ran_in_child("a_peer_whose_greeting_cannot_be_written_is_cut_off", "1") {
@@ -1154,7 +1155,7 @@ async fn a_peer_whose_greeting_cannot_be_written_is_cut_off() {
     }
     let (state, _path, url) = tight_socket_hub().await;
     if let Some(peer) = state.inner.lock().await.peers.get_mut("worker") {
-        peer.session_id = "s".repeat(1024 * 1024);
+        peer.session_id = "s".repeat(8 * 1024 * 1024);
     }
     let silent = connect_tight(&url, true).await;
     cut_off(
@@ -1181,7 +1182,7 @@ async fn a_legacy_peer_whose_greeting_cannot_be_written_keeps_its_backlog() {
         let mut hub = state.inner.lock().await;
         persist_then_deliver(&mut hub, "worker", waiting.clone(), now_unix()).unwrap();
         if let Some(peer) = hub.peers.get_mut("worker") {
-            peer.session_id = "s".repeat(1024 * 1024);
+            peer.session_id = "s".repeat(8 * 1024 * 1024);
         }
     }
     let silent = connect_tight(&url, false).await;
