@@ -24,3 +24,15 @@ jobs:
       - name: Smoke run of amesh.exe
         timeout-minutes: 5
         run: python tests/native_smoke.py target\debug\amesh.exe
+      - name: Claude Code inbox acceptance
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python tests/native_claude_inbox.py target\debug\amesh.exe
+      - name: Install Codex CLI 0.172.0
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: npm install -g @openai/codex@0.172.0
+      - name: Codex App Server transport acceptance
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python tests/native_codex_socket.py target\debug\amesh.exe --expect no-transport
