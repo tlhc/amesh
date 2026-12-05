@@ -4953,25 +4953,9 @@ fn hook(raw: &[String]) -> Result<()> {
     if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
         let _ = spawn_peer_ws(&peer_id, backend);
     }
-    /* the asks whose peer message this prompt is: the host has handed them on, so the hub
-    stops holding them back from the lists */
-    let prompt = payload["prompt"].as_str().unwrap_or("");
-    let prompted: Vec<&str> = prompt
-        .split("<peer-message ")
-        .skip(1)
-        .filter_map(|tag| {
-            let tag = &tag[..tag.find('>')?];
-            let id = tag.split("correlation-id=\"").nth(1)?.split('"').next()?;
-            (tag.contains("type=\"ask\"") && !id.is_empty()).then_some(id)
-        })
-        .collect();
     let pending = request(
         "GET",
-        &format!(
-            "/asks/pending?peer_id={}&prompted={}",
-            escaped(&peer_id),
-            escaped(&prompted.join(","))
-        ),
+        &format!("/asks/pending?peer_id={}", escaped(&peer_id)),
         None,
     )?;
     let asks = pending
@@ -4982,7 +4966,13 @@ fn hook(raw: &[String]) -> Result<()> {
     /* an ask shows its text to the model once: the records this hook hands over in Inbox carry
     their asks, a prompt that is an ask's own peer message, as a drainer starts or steers a turn
     with it, carries that one, and an ask on its way through a Claude Code inbox reaches the
-    model by itself, so none of them is listed again */
+    model by itself, so none of them is listed again. An ask this session has already been shown
+    whole is listed by name only, its text a wait away */
+    let prompt = if event == "UserPromptSubmit" {
+        payload["prompt"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
     let carried = |ask: &Value| {
         let cid = ask["correlation_id"].as_str().unwrap_or("");
         inbox.is_some_and(|records| {
@@ -4998,9 +4988,20 @@ fn hook(raw: &[String]) -> Result<()> {
                 ask["text"].as_str().unwrap_or(""),
             )))
     };
-    let listed: Vec<&Value> = asks
+    let listed: Vec<Value> = asks
         .iter()
         .filter(|ask| !carried(ask) && ask["in_transit"] != true)
+        .map(|ask| {
+            if ask["shown"] == true {
+                json!({
+                    "correlation_id": ask["correlation_id"],
+                    "from_peer": ask["from_peer"],
+                    "status": "handed to you earlier in this session and still open; amesh_wait with its correlation_id shows the text",
+                })
+            } else {
+                ask.clone()
+            }
+        })
         .collect();
     let mut context = if event == "SessionStart" {
         let mut text = mesh_primer(&peer_id, backend, &circle);
@@ -5053,6 +5054,32 @@ fn hook(raw: &[String]) -> Result<()> {
     if backend != Backend::Pi {
         io::stdout().flush()?;
         settle_lease(&peer_id, &pending);
+    }
+    /* what the model has now been shown whole: the asks the prompt carries, and the ones this
+    output printed into its context, in a prompt's context or a stop's block (a notification may
+    reach only the user) */
+    if claude && matches!(event, "UserPromptSubmit" | "Stop") {
+        let printed = |id: &str| {
+            listed.iter().any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
+                || inbox.is_some_and(|records| {
+                    records.iter().any(|record| record["type"] == "ask" && record["correlation_id"] == id)
+                })
+        };
+        let shown: Vec<&str> = asks
+            .iter()
+            .filter_map(|ask| ask["correlation_id"].as_str())
+            .filter(|id| {
+                printed(id)
+                    || (!prompt.is_empty()
+                        && asks.iter().any(|ask| ask["correlation_id"] == *id && carried(ask)))
+            })
+            .collect();
+        if !shown.is_empty() {
+            let report = json!({"peer_id": peer_id, "session_id": session, "correlation_ids": shown});
+            if let Err(error) = request("POST", "/asks/shown", Some(report)) {
+                eprintln!("amesh: report the asks the model has been shown: {error}");
+            }
+        }
     }
     Ok(())
 }

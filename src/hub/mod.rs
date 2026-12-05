@@ -111,9 +111,14 @@ struct Hub {
     then starts a turn with it, so a hook leaves these out of its list meanwhile. Memory only:
     a restarted hub lists them again, as it did before this was kept */
     held_by_claude: HashMap<String, HashMap<String, Instant>>,
-    /* the asks a UserPromptSubmit of the peer's session carried, which a later recv of the same
-    ask does not hold back again */
-    prompted: HashMap<String, HashSet<String>>,
+    /* the open asks the peer's current session has been shown whole, by a prompt that carried
+    one or by a hook that printed it into the model's context: a later recv of the same ask does
+    not hold it back again, and a later list only names it */
+    shown: HashMap<String, HashSet<String>>,
+    /* when an acknowledging connection first attached while the peer owed asks: an ask going out
+    from a backlog counts its time in transit from here, not from when it was queued, and a
+    reconnect does not start it again; it goes once the peer owes no ask */
+    live_since: HashMap<String, u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1421,7 +1426,8 @@ impl Hub {
             event_seq: now_micros(),
             batches: HashMap::new(),
             held_by_claude: HashMap::new(),
-            prompted: HashMap::new(),
+            shown: HashMap::new(),
+            live_since: HashMap::new(),
             sweep_at: 0,
             reclaim: true,
             reclaim_failed: false,
@@ -2332,6 +2338,7 @@ fn router(app: App) -> Router {
         .route("/notify", post(notify))
         .route("/broadcast", post(broadcast))
         .route("/asks/pending", get(pending_asks))
+        .route("/asks/shown", post(shown_asks))
         .route("/asks/pending/settle", post(settle_pending))
         .route("/jobs", get(list_jobs).post(create_job))
         .route(
@@ -2861,8 +2868,7 @@ async fn register_peer(
     if replaced || binding {
         hub.unloaded_threads.remove(&peer_id);
         hub.awaiting_confirmation.remove(&peer_id);
-        hub.held_by_claude.remove(&peer_id);
-        hub.prompted.remove(&peer_id);
+        forget_held(&mut hub, &peer_id);
         if let Some((_, tx)) = hub.sockets.get(&peer_id) {
             let kind = if replaced { REPLACED } else { "bound" };
             let _ = tx.send(Outbound::Control(
@@ -2937,6 +2943,7 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
             hub.recv_known.remove(id);
             hub.owed.remove(id);
         }
+        forget_held(hub, id);
         changed = true;
     }
     /* the owner never came back: the backlog is not a promise anyone can still keep */
@@ -2949,6 +2956,7 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
     for id in &expired {
         hub.owed.remove(id);
         hub.inbox.remove_peer(id);
+        forget_held(hub, id);
         if !hub.recv_live.contains(id) {
             hub.recv_known.remove(id);
         }
@@ -3365,9 +3373,6 @@ async fn broadcast(
 #[derive(Deserialize)]
 struct PendingQuery {
     peer_id: Option<String>,
-    /* correlation ids of the asks the hook's own prompt carries, comma separated */
-    #[serde(default)]
-    prompted: Option<String>,
 }
 
 /* how long an ask written into a Claude Code inbox counts as held by the host: past it, a hook
@@ -3391,12 +3396,6 @@ async fn pending_asks(
         ));
     };
     let mut hub = app.inner.lock().await;
-    for cid in q.prompted.as_deref().unwrap_or("").split(',').filter(|cid| !cid.is_empty()) {
-        if let Some(held) = hub.held_by_claude.get_mut(&peer_id) {
-            held.remove(cid);
-        }
-        hub.prompted.entry(peer_id.clone()).or_default().insert(cid.to_string());
-    }
     let open: Vec<Ask> = hub
         .asks
         .values()
@@ -3408,15 +3407,18 @@ async fn pending_asks(
     show it twice */
     let claude = hub.peers.get(&peer_id).is_some_and(|peer| peer.backend == "claude-code");
     let held_for = Duration::from_secs(crate::cli::env_secs("AMESH_HELD_SECS", HELD_SECS));
+    let live_since = hub.live_since.get(&peer_id).copied().unwrap_or(0);
+    let shown = |cid: &str| hub.shown.get(&peer_id).is_some_and(|seen| seen.contains(cid));
     let in_transit = |ask: &Ask| {
         let cid = ask.correlation_id.as_str();
         claude
-            && !hub.prompted.get(&peer_id).is_some_and(|carried| carried.contains(cid))
+            && !shown(cid)
             && ((hub.recv_live.contains(&peer_id)
                 && hub.inbox.records(&peer_id).iter().any(|record| {
                     record.event()["type"] == "ask"
                         && record.event()["correlation_id"] == cid
-                        && now_unix().saturating_sub(record.queued_at()) < held_for.as_secs()
+                        && now_unix().saturating_sub(record.queued_at().max(live_since))
+                            < held_for.as_secs()
                 }))
                 || hub
                     .held_by_claude
@@ -3429,6 +3431,7 @@ async fn pending_asks(
         .map(|ask| {
             let mut row = json!(ask);
             row["in_transit"] = json!(in_transit(ask));
+            row["shown"] = json!(claude && shown(&ask.correlation_id));
             row
         })
         .collect();
@@ -3485,6 +3488,43 @@ async fn pending_asks(
         id
     });
     Ok(Json(json!({"asks": asks, "inbox": inbox, "lease": lease})))
+}
+
+#[derive(Deserialize)]
+struct ShownReq {
+    peer_id: String,
+    session_id: String,
+    correlation_ids: Vec<String>,
+}
+
+/* a hook of a Claude Code session reports the open asks the model has now been shown whole: the
+ones its prompt carries, which the host has handed on and so are no longer held back from the
+lists, and the ones it printed into the model's context itself. A list names them without their
+text from then on. Only the peer's current session may say so, and only for its own open asks */
+async fn shown_asks(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<ShownReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&app, &headers)?;
+    let mut hub = app.inner.lock().await;
+    let current = hub.peers.get(&req.peer_id).is_some_and(|peer| {
+        peer.backend == "claude-code" && !peer.session_id.is_empty() && peer.session_id == req.session_id
+    });
+    let mut accepted = Vec::new();
+    for cid in req.correlation_ids.iter().filter(|_| current) {
+        if hub.asks.get(cid).is_some_and(|ask| ask.open && ask.to_peer_id == req.peer_id) {
+            if let Some(held) = hub.held_by_claude.get_mut(&req.peer_id) {
+                held.remove(cid);
+            }
+            hub.shown.entry(req.peer_id.clone()).or_default().insert(cid.clone());
+            accepted.push(cid.clone());
+        }
+    }
+    if hub.held_by_claude.get(&req.peer_id).is_some_and(HashMap::is_empty) {
+        hub.held_by_claude.remove(&req.peer_id);
+    }
+    Ok(Json(json!({"ok": true, "accepted": accepted})))
 }
 
 #[derive(Deserialize)]
@@ -4961,10 +5001,24 @@ fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
     });
     if let Some(held) = hub.held_by_claude.get_mut(recipient) {
         held.remove(cid);
+        if held.is_empty() {
+            hub.held_by_claude.remove(recipient);
+        }
     }
-    if let Some(carried) = hub.prompted.get_mut(recipient) {
-        carried.remove(cid);
+    if let Some(seen) = hub.shown.get_mut(recipient) {
+        seen.remove(cid);
+        if seen.is_empty() {
+            hub.shown.remove(recipient);
+        }
     }
+}
+
+/* a peer that leaves, or whose name moves to another session, takes along what the hub kept
+about asks on their way to its host */
+fn forget_held(hub: &mut Hub, peer_id: &str) {
+    hub.held_by_claude.remove(peer_id);
+    hub.shown.remove(peer_id);
+    hub.live_since.remove(peer_id);
 }
 
 async fn list_jobs(
@@ -7469,6 +7523,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
         hub.awaiting_confirmation.remove(&peer.peer_id);
         if recv {
             hub.recv_live.insert(peer.peer_id.clone());
+            hub.live_since.entry(peer.peer_id.clone()).or_insert_with(now_unix);
         } else {
             hub.recv_live.remove(&peer.peer_id);
         }
@@ -7596,10 +7651,19 @@ fn persist_received(
         .iter()
         .find(|r| r.event()["id"].as_str() == Some(id) && r.event()["type"] == "ask")
         .and_then(|r| r.event()["correlation_id"].as_str().map(str::to_string));
+    let still_owes_an_ask = |hub: &Hub| {
+        hub.inbox
+            .records(peer_id)
+            .iter()
+            .any(|r| r.event()["type"] == "ask" && r.event()["id"].as_str() != Some(id))
+    };
+    if !still_owes_an_ask(hub) {
+        hub.live_since.remove(peer_id);
+    }
     if let Some(cid) = written_ask.filter(|cid| {
         hub.peers.get(peer_id).is_some_and(|peer| peer.backend == "claude-code")
             && hub.asks.get(cid).is_some_and(|ask| ask.open)
-            && !hub.prompted.get(peer_id).is_some_and(|carried| carried.contains(cid))
+            && !hub.shown.get(peer_id).is_some_and(|seen| seen.contains(cid))
     }) {
         hub.held_by_claude
             .entry(peer_id.to_string())

@@ -4301,6 +4301,39 @@ fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
     );
 }
 
+/* once a Claude Code session has been shown an ask whole, a later reminder names it without its
+text: the stop that holds the turn for an open ask the model put off says which one, and the
+text stays a wait away */
+#[test]
+fn a_reminder_names_an_ask_the_session_was_already_shown() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "claude-shown", "cwd": sandbox.root});
+    sandbox.json(&["hook", "session", "--backend", "claude-code"], Some(payload.clone()));
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"].as_str().unwrap().to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(&["peer", "register", "--name", "s", "--peer-id", "s", "--path", &root], None);
+    let cid = sandbox.json(&["peer", "ask", &peer_id, "the deferred question", "--from-peer", "s", "--watch", "false"], None)
+        ["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hook = |event: &str, extra: Value| {
+        let mut input = payload.clone();
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default()
+    };
+    let handed = hook("prompt", json!({"prompt": "hello"}));
+    let context = handed["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string();
+    assert_eq!(context.matches("the deferred question").count(), 1, "handed over once:\n{context}");
+    let held = hook("stop", json!({"stop_hook_active": false}));
+    let reason = held["reason"].as_str().unwrap_or_default();
+    assert_eq!(held["decision"], "block", "an open ask still holds the turn: {held}");
+    assert!(reason.contains(&cid), "the reminder names the ask: {reason}");
+    assert!(!reason.contains("the deferred question"), "and leaves its text out: {reason}");
+}
+
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
 read whole, framed by Content-Length, so the settle is told by its exact path before any byte
 of it is forwarded, whether the client opens a connection per request or keeps one open */
