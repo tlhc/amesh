@@ -106,6 +106,14 @@ struct Hub {
     /* what each runtime last said it is doing, by peer_id. Memory only: after a restart
     nobody knows until the runtime reports again, and unknown is the honest answer */
     activity: Fact<HashMap<String, Activity>>,
+    /* asks a Claude Code drainer wrote into its host's inbox that no prompt has carried yet, by
+    peer, with when: the host holds what its inbox takes during a turn until the turn ends and
+    then starts a turn with it, so a hook leaves these out of its list meanwhile. Memory only:
+    a restarted hub lists them again, as it did before this was kept */
+    held_by_claude: HashMap<String, HashMap<String, Instant>>,
+    /* the asks a UserPromptSubmit of the peer's session carried, which a later recv of the same
+    ask does not hold back again */
+    prompted: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1412,6 +1420,8 @@ impl Hub {
             events: Fact::default(),
             event_seq: now_micros(),
             batches: HashMap::new(),
+            held_by_claude: HashMap::new(),
+            prompted: HashMap::new(),
             sweep_at: 0,
             reclaim: true,
             reclaim_failed: false,
@@ -2851,6 +2861,8 @@ async fn register_peer(
     if replaced || binding {
         hub.unloaded_threads.remove(&peer_id);
         hub.awaiting_confirmation.remove(&peer_id);
+        hub.held_by_claude.remove(&peer_id);
+        hub.prompted.remove(&peer_id);
         if let Some((_, tx)) = hub.sockets.get(&peer_id) {
             let kind = if replaced { REPLACED } else { "bound" };
             let _ = tx.send(Outbound::Control(
@@ -3353,7 +3365,14 @@ async fn broadcast(
 #[derive(Deserialize)]
 struct PendingQuery {
     peer_id: Option<String>,
+    /* correlation ids of the asks the hook's own prompt carries, comma separated */
+    #[serde(default)]
+    prompted: Option<String>,
 }
+
+/* how long an ask written into a Claude Code inbox counts as held by the host: past it, a hook
+lists the ask again, which a host that lost it needs and one that was only slow shows twice */
+const HELD_SECS: u64 = 600;
 
 /* how long a pending read keeps what it handed out from the next read; a reader that never
 settles gets the records back after it, so a lost answer or a lost settle loses nothing */
@@ -3372,11 +3391,46 @@ async fn pending_asks(
         ));
     };
     let mut hub = app.inner.lock().await;
+    for cid in q.prompted.as_deref().unwrap_or("").split(',').filter(|cid| !cid.is_empty()) {
+        if let Some(held) = hub.held_by_claude.get_mut(&peer_id) {
+            held.remove(cid);
+        }
+        hub.prompted.entry(peer_id.clone()).or_default().insert(cid.to_string());
+    }
     let open: Vec<Ask> = hub
         .asks
         .values()
         .filter(|a| a.open && a.to_peer_id == peer_id)
         .cloned()
+        .collect();
+    /* an ask on its way through a Claude Code inbox, on the drainer's socket or written into
+    the inbox and held there, reaches the model by itself; a hook that listed it as well would
+    show it twice */
+    let claude = hub.peers.get(&peer_id).is_some_and(|peer| peer.backend == "claude-code");
+    let held_for = Duration::from_secs(crate::cli::env_secs("AMESH_HELD_SECS", HELD_SECS));
+    let in_transit = |ask: &Ask| {
+        let cid = ask.correlation_id.as_str();
+        claude
+            && !hub.prompted.get(&peer_id).is_some_and(|carried| carried.contains(cid))
+            && ((hub.recv_live.contains(&peer_id)
+                && hub.inbox.records(&peer_id).iter().any(|record| {
+                    record.event()["type"] == "ask"
+                        && record.event()["correlation_id"] == cid
+                        && now_unix().saturating_sub(record.queued_at()) < held_for.as_secs()
+                }))
+                || hub
+                    .held_by_claude
+                    .get(&peer_id)
+                    .and_then(|held| held.get(cid))
+                    .is_some_and(|at| at.elapsed() < held_for))
+    };
+    let asks: Vec<Value> = open
+        .iter()
+        .map(|ask| {
+            let mut row = json!(ask);
+            row["in_transit"] = json!(in_transit(ask));
+            row
+        })
         .collect();
     /* with an acknowledging connection attached, the inbox holds copies already on the
     socket and waiting for recv; handing them out here as well would deliver them twice.
@@ -3430,7 +3484,7 @@ async fn pending_asks(
         hub.inbox.lease(&peer_id, &id, ids, until);
         id
     });
-    Ok(Json(json!({"asks": open, "inbox": inbox, "lease": lease})))
+    Ok(Json(json!({"asks": asks, "inbox": inbox, "lease": lease})))
 }
 
 #[derive(Deserialize)]
@@ -4905,6 +4959,12 @@ fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
         let held = record.event();
         !(held["type"] == "ask" && held["correlation_id"] == cid)
     });
+    if let Some(held) = hub.held_by_claude.get_mut(recipient) {
+        held.remove(cid);
+    }
+    if let Some(carried) = hub.prompted.get_mut(recipient) {
+        carried.remove(cid);
+    }
 }
 
 async fn list_jobs(
@@ -7529,6 +7589,22 @@ fn persist_received(
         .count();
     if expected == 0 {
         return Ok(());
+    }
+    let written_ask = hub
+        .inbox
+        .records(peer_id)
+        .iter()
+        .find(|r| r.event()["id"].as_str() == Some(id) && r.event()["type"] == "ask")
+        .and_then(|r| r.event()["correlation_id"].as_str().map(str::to_string));
+    if let Some(cid) = written_ask.filter(|cid| {
+        hub.peers.get(peer_id).is_some_and(|peer| peer.backend == "claude-code")
+            && hub.asks.get(cid).is_some_and(|ask| ask.open)
+            && !hub.prompted.get(peer_id).is_some_and(|carried| carried.contains(cid))
+    }) {
+        hub.held_by_claude
+            .entry(peer_id.to_string())
+            .or_default()
+            .insert(cid, Instant::now());
     }
     let committed = write_inbox_change(hub, |tx| {
         Ok(tx.execute(

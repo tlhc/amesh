@@ -32,6 +32,8 @@ fn hub() -> Hub {
         changes: tokio::sync::watch::channel(0).0,
         job_acks: Default::default(),
         activity: Default::default(),
+        held_by_claude: HashMap::new(),
+        prompted: HashMap::new(),
     }
 }
 fn peer(h: &mut Hub, id: &str, name: &str, status: &str, state: &str, since: u64) {

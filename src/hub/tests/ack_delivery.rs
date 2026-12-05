@@ -2219,3 +2219,64 @@ async fn an_acked_ask_leaves_the_recipients_queue() {
         "the ack still travels to the asker"
     );
 }
+
+/* Claude Code holds what its inbox takes during a turn and starts a turn with it after the
+turn ends, so an ask on its way there, on the drainer's socket or written into the inbox, is
+in transit until a UserPromptSubmit carries it; a hook leaves it out of its list meanwhile.
+Other runtimes take what arrives into the running turn, so nothing of theirs is held */
+#[tokio::test]
+async fn an_ask_on_its_way_through_a_claude_inbox_is_in_transit_until_a_prompt_carries_it() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _claude = recv_peer(&mut *inner.lock().await, "worker");
+    let _codex = recv_peer(&mut *inner.lock().await, "other");
+    {
+        let mut hub = inner.lock().await;
+        hub.peers.get_mut("worker").unwrap().backend = "claude-code".into();
+        hub.peers.get_mut("other").unwrap().backend = "codex".into();
+    }
+    let ask = |to: &'static str| {
+        let app = app.clone();
+        async move {
+            json_req(app, "POST", "/ask", json!({"from_peer": "boss", "to_peer": to, "text": "q"}))
+                .await
+                .1["correlation_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let cid = ask("worker").await;
+    let other = ask("other").await;
+    let in_transit = |peer: &'static str, cid: String, query: &'static str| {
+        let app = app.clone();
+        async move {
+            let (_, read) = json_req(app, "GET", &format!("/asks/pending?peer_id={peer}{query}"), json!({})).await;
+            read["asks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ask| ask["correlation_id"] == cid.as_str())
+                .map(|ask| ask["in_transit"] == true)
+        }
+    };
+    assert_eq!(in_transit("worker", cid.clone(), "").await, Some(true), "on the drainer's socket");
+    assert_eq!(in_transit("other", other.clone(), "").await, Some(false), "Codex takes it into the running turn");
+    {
+        let mut hub = inner.lock().await;
+        let id = hub.inbox.records("worker")[0].event()["id"].as_str().unwrap().to_string();
+        persist_received(&mut hub, "worker", &id).unwrap();
+    }
+    assert_eq!(
+        in_transit("worker", cid.clone(), "").await,
+        Some(true),
+        "written into the host's inbox, which holds it for the turn's end"
+    );
+    let carried: &'static str = Box::leak(format!("&prompted={cid}").into_boxed_str());
+    assert_eq!(
+        in_transit("worker", cid.clone(), carried).await,
+        Some(false),
+        "a prompt carried it: the host has handed it on"
+    );
+    assert_eq!(in_transit("worker", cid, "").await, Some(false), "and it stays handed on");
+}

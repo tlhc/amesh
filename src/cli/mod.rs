@@ -4904,9 +4904,25 @@ fn hook(raw: &[String]) -> Result<()> {
     if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
         let _ = spawn_peer_ws(&peer_id, backend);
     }
+    /* the asks whose peer message this prompt is: the host has handed them on, so the hub
+    stops holding them back from the lists */
+    let prompt = payload["prompt"].as_str().unwrap_or("");
+    let prompted: Vec<&str> = prompt
+        .split("<peer-message ")
+        .skip(1)
+        .filter_map(|tag| {
+            let tag = &tag[..tag.find('>')?];
+            let id = tag.split("correlation-id=\"").nth(1)?.split('"').next()?;
+            (tag.contains("type=\"ask\"") && !id.is_empty()).then_some(id)
+        })
+        .collect();
     let pending = request(
         "GET",
-        &format!("/asks/pending?peer_id={}", escaped(&peer_id)),
+        &format!(
+            "/asks/pending?peer_id={}&prompted={}",
+            escaped(&peer_id),
+            escaped(&prompted.join(","))
+        ),
         None,
     )?;
     let asks = pending
@@ -4915,9 +4931,9 @@ fn hook(raw: &[String]) -> Result<()> {
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
     /* an ask shows its text to the model once: the records this hook hands over in Inbox carry
-    their asks, and a prompt that is an ask's own peer message, as a drainer starts or steers a
-    turn with it, carries that one, so neither is listed again */
-    let prompt = payload["prompt"].as_str().unwrap_or("");
+    their asks, a prompt that is an ask's own peer message, as a drainer starts or steers a turn
+    with it, carries that one, and an ask on its way through a Claude Code inbox reaches the
+    model by itself, so none of them is listed again */
     let carried = |ask: &Value| {
         let cid = ask["correlation_id"].as_str().unwrap_or("");
         inbox.is_some_and(|records| {
@@ -4933,7 +4949,10 @@ fn hook(raw: &[String]) -> Result<()> {
                 ask["text"].as_str().unwrap_or(""),
             )))
     };
-    let listed: Vec<&Value> = asks.iter().filter(|ask| !carried(ask)).collect();
+    let listed: Vec<&Value> = asks
+        .iter()
+        .filter(|ask| !carried(ask) && ask["in_transit"] != true)
+        .collect();
     let mut context = if event == "SessionStart" {
         let mut text = mesh_primer(&peer_id, backend, &circle);
         text.push_str(&circle_roster(&peer_id, &circle));
