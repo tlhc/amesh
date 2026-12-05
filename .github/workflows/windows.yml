@@ -36,6 +36,17 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: python tests/native_codex_socket.py target\debug\amesh.exe
+      - name: Install OpenCode 2.4.4
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "opencode.zip"
+          Invoke-WebRequest https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-windows-x64.zip -OutFile $zip
+          Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "opencode")
+          $bin = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "opencode") -Recurse -Filter opencode.exe | Select-Object -First 1).DirectoryName
+          Add-Content $env:GITHUB_PATH $bin
+          & (Join-Path $bin "opencode.exe") --version
       - name: Setup and uninstall acceptance
         if: ${{ !cancelled() }}
         timeout-minutes: 5

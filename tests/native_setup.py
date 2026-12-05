@@ -19,7 +19,11 @@ relies on:
   only where a hook line has to name it;
 - a real Codex (hooks/list over its app-server) trusts amesh's hooks after setup, and keeps a
   hook the user approved and turned off approved and off when setup or uninstall moves it,
-  while a hook never approved stays so.
+  while a hook never approved stays so;
+- Pi's and OpenCode's plugin files go in and out the same way, load in Node, and leave another
+  program's plugin as it was; a real OpenCode reads its configuration where setup put the plugin;
+- a hub Pi's extension starts keeps its state and log under Pi's own profile, whatever HOME
+  says, and outlives the end of Pi's process tree.
 Commands write to files, so a child that holds an output open cannot keep this script waiting.
 Exit status 0 when every check holds.
 """
@@ -84,13 +88,14 @@ env["AMESH_BIND"] = bind
 env["AMESH_HUB_START_SECS"] = "20"
 
 
-def run(argv, stdin=b"", timeout=60):
+def run(argv, stdin=b"", timeout=60, environment=None):
     """exit code, stdout and stderr of a command: a list, or on Windows a string CreateProcess
-    takes as the command line just as it is"""
+    takes as the command line just as it is; in the run's environment unless given another"""
     out_path, err_path = os.path.join(root, "out.txt"), os.path.join(root, "err.txt")
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         try:
-            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env, cwd=work)
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                       env=environment or env, cwd=work)
         except OSError as error:
             return None, "", f"could not start: {error}"
         try:
@@ -254,13 +259,14 @@ def snapshot_peers():
         return {}
 
 
-def listening_pid():
-    port = bind.rsplit(":", 1)[1]
+def listening_pid(address=None):
+    address = address or bind
+    port = address.rsplit(":", 1)[1]
     if windows:
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 5 and parts[1] == bind and parts[3] == "LISTENING":
+            if len(parts) >= 5 and parts[1] == address and parts[3] == "LISTENING":
                 return parts[4]
         return None
     out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True, text=True).stdout
@@ -296,19 +302,71 @@ def same_file(a, b):
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-def stop_hub():
-    """stops the hub on this run's port when one of this run's copies of amesh runs it; true
-    once nothing listens there"""
-    pid = listening_pid()
+def answers(address):
+    try:
+        with urllib.request.urlopen(f"http://{address}/health", timeout=2) as answer:
+            return json.loads(answer.read()).get("ok") is True
+    except (OSError, ValueError):
+        return False
+
+
+def stop_hub(address=None):
+    """stops the hub on a port of this run's when one of this run's copies of amesh runs it;
+    true once nothing listens there"""
+    pid = listening_pid(address)
     program = program_of(pid) if pid else None
     if pid and program and any(same_file(program, copy) for copy in copies):
         os.kill(int(pid), signal.SIGTERM)  # TerminateProcess on Windows
     elif pid:
         print(f"     left pid {pid} running {program}: it is not this run's")
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and listening_pid():
+    while time.monotonic() < deadline and listening_pid(address):
         time.sleep(0.2)
-    return listening_pid() is None
+    return listening_pid(address) is None
+
+
+# loads a generated plugin as Pi's and OpenCode's loaders get it, a module of plain JavaScript
+LOAD = ("const { readFileSync } = await import('node:fs');"
+        "const source = readFileSync(process.argv[1], 'utf8');"
+        "const loaded = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));"
+        "if (loaded.default == null) { console.error('no default export'); process.exit(2); }")
+
+
+def plugin_program(path):
+    """the amesh program a generated Pi or OpenCode plugin starts, read from its executable line"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("const executable = "):
+                    return json.loads(line[len("const executable = "):].strip().rstrip(";"))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def amesh_plugin(path):
+    """whether a plugin file is amesh's, by the mark setup and uninstall know it by"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return text.startswith("/* amesh-plugin:opencode:v1 */") or "export default function AmeshHooks" in text
+
+
+def wait_line(lines, marker, seconds):
+    """the lines a child printed until one holds the marker, and whether one did in time"""
+    seen = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            line = lines.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        seen.append(line.decode(errors="replace").rstrip())
+        if marker in line:
+            return seen, True
+    return seen, False
 
 
 def codex_native(shim):
@@ -374,6 +432,7 @@ def codex_hooks(codex_home):
             server.wait(timeout=10)
 
 
+pi_binds = []
 try:
     for round_ in ("once", "twice"):
         for host, peer in (("claude-code", "win-claude"), ("codex", "win-codex")):
@@ -492,7 +551,106 @@ try:
                   json.dumps(mine, ensure_ascii=False)[:600])
         else:
             check("a real Codex lists no amesh hook after uninstall", not mine, json.dumps(mine, ensure_ascii=False)[:600])
+    # Pi and OpenCode keep amesh in a plugin file of their own: two setups leave it naming this
+    # copy, uninstall takes it out, and another program's plugin beside it stays as it was
+    node = shutil.which("node")
+    check("node is on PATH for the plugin checks", node is not None)
+    plugin_hosts = {
+        "pi": ([os.path.join(".pi", "agent", "extensions", "amesh.ts")],
+               os.path.join(".pi", "agent", "extensions", "other.ts")),
+        "opencode": ([os.path.join(".config", "opencode", "plugins", "amesh", name) for name in ("server.js", "tui.js")],
+                     os.path.join(".config", "opencode", "plugins", "other.js")),
+    }
+    for host, (plugin_names, foreign_name) in plugin_hosts.items():
+        base = os.path.join(root, f"{host}-setup")
+        foreign_file = os.path.join(base, foreign_name)
+        write(foreign_file, "export default {}\n")
+        plugins = [os.path.join(base, name) for name in plugin_names]
+        for round_ in ("once", "twice"):
+            code, _, err = run([exe, "setup", host, "--home", base])
+            check(f"setup {host} {round_} leaves amesh's plugin naming this copy",
+                  code == 0 and plugin_program(plugins[0]) == exe and all(amesh_plugin(path) for path in plugins),
+                  f"exit {code} {err[-300:]} {plugin_program(plugins[0])} {[amesh_plugin(path) for path in plugins]}")
+        for path in plugins:
+            code, _, err = run([node, "--input-type=module", "-e", LOAD, path]) if node else (None, "", "")
+            check(f"node loads the {os.path.basename(path)} setup {host} wrote", code == 0, err[-300:])
+        code, _, err = run([exe, "uninstall", host, "--home", base, "--apply", "true"])
+        check(f"uninstall {host} takes amesh's plugin out",
+              code == 0 and not any(os.path.exists(path) for path in plugins), err[-300:])
+        with open(foreign_file, encoding="utf-8") as f:
+            check(f"another program's {host} plugin stays through setup and uninstall", f.read() == "export default {}\n")
+
+    # where a real OpenCode reads its configuration, asked of OpenCode itself, is where setup
+    # put the plugin when nothing points either elsewhere
+    opencode = shutil.which("opencode")
+    check("a real OpenCode is on PATH", opencode is not None)
+    if opencode:
+        base = os.path.join(root, "opencode-paths")
+        os.makedirs(base)
+        moved_off = ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                     "HOME" if windows else "USERPROFILE")
+        opencode_env = {k: v for k, v in env.items() if k not in moved_off}
+        opencode_env["USERPROFILE" if windows else "HOME"] = base
+        code, _, err = run([exe, "setup", "opencode"], environment=opencode_env)
+        check("setup opencode into the default profile succeeds", code == 0, err[-300:])
+        code, out, err = run([opencode, "debug", "paths"], environment=opencode_env)
+        config = next((line.split(None, 1)[1].strip() for line in out.splitlines()
+                       if line.split(None, 1)[:1] == ["config"]), None)
+        check("OpenCode's own config directory holds the plugin setup wrote",
+              code == 0 and config is not None
+              and plugin_program(os.path.join(config, "plugins", "amesh", "server.js")) == exe,
+              f"exit {code}, config {config!r}, {err[-200:]}")
+
+    # Pi's extension starts a hub itself when none answers: that hub keeps its state and log under
+    # the profile Pi itself uses, whatever HOME says, and outlives the end of Pi's process tree
+    driver = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native_pi.mjs")
+    pi_cases = [("the default home", None)]
+    if windows:
+        pi_cases.append(("HOME at another Windows path", os.path.join(root, "home-elsewhere")))
+    for label, other_home in pi_cases if node else []:
+        profile = os.path.join(root, f"pi-profile-{len(pi_binds)}")
+        os.makedirs(profile)
+        run([exe, "setup", "pi", "--home", profile])
+        address = f"127.0.0.1:{free_port()}"
+        pi_binds.append(address)
+        pi_env = {k: v for k, v in env.items() if k not in ("PI_CODING_AGENT_DIR", "AMESH_STATE", "HOME")}
+        pi_env["USERPROFILE" if windows else "HOME"] = profile
+        if other_home:
+            os.makedirs(other_home)
+            pi_env["HOME"] = other_home
+        pi_env["AMESH_BIND"] = address
+        starter = subprocess.Popen([node, driver, os.path.join(profile, ".pi", "agent", "extensions", "amesh.ts"), work],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=pi_env, cwd=work, start_new_session=not windows)
+        lines = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(line) for line in starter.stdout], daemon=True).start()
+        printed, started = wait_line(lines, b"session started", 60)
+        hub = listening_pid(address)
+        check(f"Pi's extension starts a hub of this copy of amesh ({label})",
+              started and hub is not None and same_file(program_of(hub) or root, exe),
+              f"hub {hub} runs {program_of(hub) if hub else None}; the extension printed {printed[-5:]}")
+        check(f"Pi's extension keeps amesh's state and log under Pi's own profile ({label})",
+              os.path.exists(os.path.join(profile, ".amesh", "state.db"))
+              and os.path.isdir(os.path.join(profile, ".pi", "agent", "amesh-inbox"))
+              and not (other_home and os.listdir(other_home)),
+              str({place: os.listdir(place) for place in (profile, other_home) if place}))
+        if other_home is None:
+            if windows:
+                subprocess.run(["taskkill", "/PID", str(starter.pid), "/T", "/F"], capture_output=True)
+            else:
+                os.killpg(starter.pid, signal.SIGKILL)
+            starter.wait(timeout=10)
+            time.sleep(2)
+            check("a hub Pi's extension started outlives the end of Pi's process tree",
+                  hub is not None and listening_pid(address) == hub and answers(address),
+                  f"the hub was {hub}, the port's owner now {listening_pid(address)}")
+        if starter.poll() is None:
+            starter.kill()
+            starter.wait(timeout=10)
+        stop_hub(address)
 finally:
+    for address in pi_binds:
+        stop_hub(address)
     check("the hub this run started is stopped", stop_hub())
     # a process Windows is still tearing down holds its files open for a moment
     deadline = time.monotonic() + 10
