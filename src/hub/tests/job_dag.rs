@@ -2742,10 +2742,14 @@ async fn config_file_overrides_defaults() {
     load_config(&state);
     assert_eq!(fs::read(root.join("config.toml")).unwrap(), b"\xff");
     fs::remove_file(root.join("config.toml")).unwrap();
-    std::os::unix::fs::symlink(root.join("elsewhere.toml"), root.join("config.toml")).unwrap();
-    load_config(&state);
-    assert!(!root.join("elsewhere.toml").exists());
-    fs::remove_file(root.join("config.toml")).unwrap();
+    /* a config replaced by a symlink is swept through the link, a POSIX arrangement */
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("elsewhere.toml"), root.join("config.toml")).unwrap();
+        load_config(&state);
+        assert!(!root.join("elsewhere.toml").exists());
+        fs::remove_file(root.join("config.toml")).unwrap();
+    }
     fs::write(
         root.join("config.toml"),
         "job_keep_secs = 120\nask_keep_secs = 0\nsweep_secs = \"often\"\njob_keep_sec = 5\n",

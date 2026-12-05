@@ -1,9 +1,11 @@
 use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
+#[cfg(unix)]
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn inject_claude_inbox_writes_user_frame() {
     use std::os::unix::net::UnixListener;
@@ -636,7 +638,6 @@ fn activity_dir(name: &str) -> PathBuf {
 
 #[test]
 fn hooks_of_one_session_at_once_leave_a_whole_private_record() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = activity_dir("whole");
     let path = dir.join("hook-activity-s.json");
     let gate = std::sync::Arc::new(std::sync::Barrier::new(3));
@@ -666,14 +667,22 @@ fn hooks_of_one_session_at_once_leave_a_whole_private_record() {
     for writer in writers {
         writer.join().unwrap();
     }
-    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    /* the group bits are a POSIX promise; the write itself is cross-platform */
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&path).unwrap().permissions().mode()
+    };
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(torn, 0, "two hooks at once leave one whole record");
-    assert_eq!(
-        mode & 0o077,
-        0,
-        "a permission prompt stays private: {mode:o}"
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "a permission prompt stays private: {mode:o}"
+        );
+    }
 }
 
 #[test]
@@ -735,6 +744,9 @@ fn a_record_without_its_lock_stays_as_it_was() {
     );
 }
 
+/* the routing tests ride the App Server's Unix-domain socket pair, which tokio offers
+only on Unix; the Windows transport runs through the Python acceptance instead */
+#[cfg(unix)]
 mod thread_routing {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
