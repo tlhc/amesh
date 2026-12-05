@@ -1,7 +1,7 @@
 """Real agent hosts in sessions against a scripted model, Windows above all.
 
 usage: python tests/native_hosts.py <path to amesh or amesh.exe> [claude] [codex] [codex-live] [pi] [opencode] [s3]
-       [claude-life] [codex-compact] [pi-life] [boundaries] [pi-bound]
+       [claude-life] [codex-compact] [pi-life] [boundaries] [pi-bound] [codex-bound]
 
 Each host runs in a profile of its own (home, config, data and sessions under the run's root),
 against tests/fake_model.py on a loopback port, with amesh set up for it the way a user sets it
@@ -87,7 +87,7 @@ exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
 os.makedirs(os.path.dirname(exe))
 shutil.copy2(sys.argv[1], exe)
 hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
-                         "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound"]
+                         "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound", "codex-bound"]
 capture_hook = os.path.join(root, "capture_hook.py")
 with open(capture_hook, "w", encoding="utf-8") as f:
     f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
@@ -1836,6 +1836,237 @@ def codex_compact_session():
     codex_resume_deferred(prune=True)
 
 
+def body_counts(entry, cid):
+    """in one request's whole input, history included: how many pending lists carry the ask's text,
+    and how many raw peer messages carry the ask"""
+    text = "\n".join(strings(entry["body"]))
+    listed = sum(1 for row in pending_rows(text)
+                 if row.get("correlation_id") == cid and "text" in row)
+    raw = sum(1 for c, _, form in peer_asks(text) if form == "message" and c == cid)
+    return listed, raw
+
+
+def peer_row(env, peer_id):
+    """the hub's row for a peer, as HTTP reports it, for a log line that explains a boundary"""
+    return json.dumps(next((row for row in peers(env) if row.get("peer_id") == peer_id), {}), ensure_ascii=False)[:400]
+
+
+def pending_rows_of(env, peer):
+    """the open asks the hub would hand this peer, by correlation id, read over HTTP so that
+    nothing is settled and no hub is started if one went away"""
+    try:
+        with urllib.request.urlopen(f"http://{env['AMESH_BIND']}/asks/pending?peer_id={peer}", timeout=5) as answer:
+            body = json.loads(answer.read())
+    except (OSError, ValueError):
+        return {}
+    return {row.get("correlation_id"): row for row in body.get("asks") or [] if isinstance(row, dict)}
+
+
+def codex_start_thread(name, env, codex_home, seconds=30, watch=None):
+    """a new App Server on a profile that is already set up, and a new thread held loaded by an
+    AppClient: (server, stderr lines, client, thread), or None when the socket never comes up"""
+    codex = shutil.which("codex")
+    env = dict(env, CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
+    socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
+    # the server this one replaces was killed, so its socket file is still there
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
+    server, _, errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
+    deadline, client = time.monotonic() + seconds, None
+    while time.monotonic() < deadline and server.poll() is None:
+        if os.path.exists(socket_path):
+            try:
+                client = AppClient(codex, env, socket_path, os.path.join(root, f"{name}-second-events.jsonl"))
+                break
+            except OSError:
+                pass
+        time.sleep(0.2)
+    if client is None:
+        check(f"{name}: a second App Server takes a client through the proxy", False,
+              f"exit {server.poll()}; {b''.join(errors)[-300:]}")
+        return None
+    client.request("initialize", {"clientInfo": {"name": "amesh-native-check", "title": "amesh native check",
+                                                    "version": "0"}}, seconds=30)
+    client.send({"method": "initialized", "params": {}})
+    if watch:
+        watch("after the client's handshake")
+    answer = client.request("thread/start", {"cwd": work}, seconds=30)
+    thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
+    if watch:
+        watch("after thread/start")
+    ready = mcp_tools_ready(client, thread, "amesh", "amesh_whoami", seconds=60) if thread else {}
+    check(f"{name}: the new thread starts with amesh's tools connected", thread is not None and ready.get("ready"),
+          str(ready)[:300])
+    return server, errors, client, thread
+
+
+def codex_bound_session():
+    """WP6: WP4's two boundaries on a Codex thread the App Server keeps loaded. A hub restarted
+    while it showed an open ask forgets that it showed it, so the next turn is handed the ask whole
+    once more and the reminders after it name it alone again. An ask belongs to the thread it was
+    handed to: when a new thread takes the peer's name, the hub closes the old thread's open ask as
+    failed, so its asker hears back, and the new thread is never handed it"""
+    name, peer = "codex bounds", "l2-codex-bound"
+    _, env = profile_env("codex-bound")
+    codex_home = os.path.join(root, "cb")
+    script = HoldingScript(release_at=4)
+    host = start_codex_live(name, env, script, peer, codex_home)
+    if not host:
+        return
+    model, server, errors, client, thread = host
+    completed = lambda msg: msg.get("method") == "turn/completed" and msg.get("params", {}).get("threadId") == thread
+    kept, moved, fresh = None, None, None
+    second_server = second_client = None
+    try:
+        if not thread:
+            return
+        check(f"{name}: round 1 completes and the sender registers",
+              client.wait(completed, after=user_turn(client, thread, "round 1"), seconds=60) is not None
+              and register_sender(env).get("ok") is True)
+
+        # 1. an ask the model puts off, open across a hub restart
+        after, seen_before = last_seq(model), len(client.seen)
+        kept = dict(send_ask(env, peer, "defer"), label="kept open across a hub restart", after=after)
+        done = client.wait(completed, after=seen_before, seconds=120)
+        row = pending_rows_of(env, peer).get(kept["cid"], {})
+        check(f"{name}: the ask is handed to the loaded thread, put off, and already shown",
+              done is not None and kept["cid"] in script.handled and codex_open_ask(env, kept)
+              and row.get("shown") is True, f"turn {'done' if done is not None else 'missing'}; {json.dumps(row)[:300]}")
+        old, new, answered = restart_hub(env)
+        check(f"{name}: the hub restarts as another process and answers",
+              bool(old) and bool(new) and not (old & new) and answered,
+              f"before {old}, after {new}, answered its snapshot within 15 s: {answered}")
+        print(f"     {name}: new hub epoch {snapshot(env).get('hub_epoch')}, kept shown {row.get('shown')}", flush=True)
+
+        # 2. the next turn is handed the ask whole once more, and the reminders name it alone again
+        script.allow_once_more([kept["cid"]])
+        before = last_seq(model)
+        print(f"     {name}: boundary 1: kept {kept['cid']} {kept['nonce']}, requests after {before}", flush=True)
+        done = client.wait(completed, after=user_turn(client, thread, "round 2"), seconds=120)
+        entry = first_turn_request(model, before)
+        latest = "\n".join(strings(latest_input(entry["path"], entry["body"]))) if entry else ""
+        rows = [row for row in pending_rows(latest) if row.get("correlation_id") == kept["cid"] and "text" in row]
+        raw = [cid for cid, _, form in peer_asks(latest) if form == "message" and cid == kept["cid"]]
+        check(f"{name}: the first turn request after the restart hands the open ask whole once more, in a list",
+              done is not None and len(rows) == 1 and str(rows[0].get("text", "")).strip() == kept["nonce"]
+              and script.restored == [kept["cid"]] and not raw,
+              f"rows {json.dumps(rows)[:300]}; restored {script.restored}; own messages {len(raw)}")
+        row = pending_rows_of(env, peer).get(kept["cid"], {})
+        check(f"{name}: the hook tells the new hub it showed the ask again",
+              row.get("shown") is True, json.dumps(row)[:300])
+        re_shown = entry["seq"] if entry else before
+        check(f"{name}: round 3 completes while the ask is still open",
+              client.wait(completed, after=user_turn(client, thread, "round 3"), seconds=120) is not None
+              and codex_open_ask(env, kept))
+        check_named(f"{name}: after the restart showed it again,", model, kept, re_shown, last_seq(model))
+        done = client.wait(completed, after=user_turn(client, thread, "round 4"), seconds=120)
+        check(f"{name}: round 4 acks the ask the restart had shown again", done is not None, "turn missing")
+        codex_check_settlement(name, model, script, [kept], peer, env)
+        # the whole input of every request since the restart, its history included: the restored
+        # list and the record's own message each appear once, never twice
+        counted = [(entry["seq"],) + body_counts(entry, kept["cid"]) for entry in model.requests()
+                   if entry["seq"] > before and entry["path"] in ROUTES and isinstance(entry["body"], dict)]
+        over = [row for row in counted if row[1] > 1 or row[2] > 1]
+        check(f"{name}: no request since the restart carries the ask whole twice, or its message twice",
+              not over, f"{{seq: (lists, messages)}} over {over[:4]}; counted {counted[:4]}")
+
+        # 3. a new thread takes the peer's name while an ask is open
+        after, seen_before = last_seq(model), len(client.seen)
+        moved = dict(send_ask(env, peer, "defer"), label="open when a new thread takes the name", after=after)
+        done = client.wait(completed, after=seen_before, seconds=120)
+        row = pending_rows_of(env, peer).get(moved["cid"], {})
+        delivered = [form for cid, _, form in peer_asks("\n".join(
+            "\n".join(strings(latest_input(entry["path"], entry["body"])))
+            for entry in model.requests() if entry["seq"] > after and entry["path"] in ROUTES))
+            if cid == moved["cid"]]
+        check(f"{name}: the second ask is handed to the loaded thread after the restart, put off and shown",
+              done is not None and moved["cid"] in script.handled and codex_open_ask(env, moved)
+              and row.get("shown") is True, f"forms {delivered}; {json.dumps(row)[:300]}")
+        print(f"     {name}: an ask sent after the restart reached the thread as {delivered or ['nothing']}", flush=True)
+        old_session = session_of(env, peer)
+        print(f"     {name}: peer before ending the old thread: {peer_row(env, peer)}", flush=True)
+        end(client.process)
+        end(server)
+        print(f"     {name}: peer after ending the old thread: {peer_row(env, peer)}", flush=True)
+        # the ask the old thread left open belongs to it: the hub closes it, so no round of the
+        # new thread may ack it on the old model's behalf. What the old thread showed twice was
+        # reported by its own settlement; the new thread's report must speak only for itself
+        # what the old thread showed twice is its own finding: it is reported here, before the
+        # new thread's account starts
+        check(f"{name}: the old thread is shown the second ask once", not script.duplicates,
+              "; ".join(script.duplicates))
+        with script.lock:
+            script.deferred = []
+            script.duplicates = []
+        def watch(stage):
+            print(f"     {name}: peer {stage}: {peer_row(env, peer)}", flush=True)
+        b_after = last_seq(model)
+        print(f"     {name}: boundary 2: moved {moved['cid']} {moved['nonce']}, the new thread's requests start after "
+              f"{b_after}", flush=True)
+        # the old thread's whole input, its history included: the second ask's own message is one
+        # record, so a second copy in a later request is a repeated delivery
+        counted = [(entry["seq"],) + body_counts(entry, moved["cid"]) for entry in model.requests()
+                   if after < entry["seq"] <= b_after and entry["path"] in ROUTES
+                   and isinstance(entry["body"], dict)]
+        over = [row for row in counted if row[2] > 1]
+        check(f"{name}: no request of the old thread carries the second ask's message twice", not over,
+              f"{{seq: (lists, messages)}} over {over[:4]}; counted {counted[:6]}")
+        second = codex_start_thread(name, env, codex_home, watch=watch)
+        check(f"{name}: a new thread can take the peer's name", second is not None,
+              "the second App Server never took a client")
+        if not second:
+            return
+        second_server, second_errors, second_client, thread2 = second
+        completed2 = lambda msg: msg.get("method") == "turn/completed" and msg.get("params", {}).get("threadId") == thread2
+        check(f"{name}: the new thread's round 5 completes",
+              second_client.wait(completed2, after=user_turn(second_client, thread2, "round 5"), seconds=90) is not None)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and session_of(env, peer) != thread2:
+            time.sleep(0.2)
+        new_session = session_of(env, peer)
+        print(f"     {name}: peer after the new thread's round 5: {peer_row(env, peer)}", flush=True)
+        check(f"{name}: the new thread takes the peer's name",
+              bool(old_session) and new_session == thread2 and thread2 != thread,
+              f"old {old_session}, new {new_session}, thread {thread2}")
+        closed = await_ack(env, moved, seconds=30)
+        check(f"{name}: the old thread's open ask closes as failed when a new thread takes the name",
+              closed.get("open") is False and closed.get("failed") is True and closed.get("closed_by") == "hub"
+              and "session was replaced" in str(closed.get("reply", "")), json.dumps(closed)[:300])
+        told = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
+        acks = [record for record in (told.get("inbox") or []) if isinstance(record, dict)
+                and record.get("type") == "ack" and record.get("correlation_id") == moved["cid"]]
+        check(f"{name}: the asker hears of it once, as a failure with the reason",
+              len(acks) == 1 and acks[0].get("failed") is True
+              and "session was replaced" in str(acks[0].get("message")), json.dumps(acks)[:300])
+        fresh_after, fresh_seen = last_seq(model), len(second_client.seen)
+        fresh = dict(send_ask(env, peer, "fresh"), label="sent to the new thread", after=fresh_after)
+        done = second_client.wait(completed2, after=fresh_seen, seconds=120)
+        check(f"{name}: an ask sent to the new thread is handed to it, and it answers",
+              done is not None and fresh["cid"] in script.handled,
+              f"turn {'done' if done is not None else 'missing'}; handed {fresh['cid'] in script.handled}")
+        check(f"{name}: round 6 of the new thread acks it",
+              second_client.wait(completed2, after=user_turn(second_client, thread2, "round 6"), seconds=120) is not None)
+        codex_check_settlement(f"{name} (new thread)", model, script, [fresh], peer, env)
+        # every request the new thread made, its history included: the old thread's ask is in none
+        leaks = [entry["seq"] for entry in model.requests() if entry["seq"] > b_after
+                 and entry["path"] in ROUTES and isinstance(entry["body"], dict)
+                 and (moved["nonce"] in "\n".join(strings(entry["body"]))
+                      or moved["cid"] in "\n".join(strings(entry["body"])))]
+        check(f"{name}: the new thread is never handed the old thread's ask, whole or by id",
+              not leaks, f"requests {leaks}")
+    finally:
+        for process in (client.process if client else None, second_client.process if second_client else None):
+            if process is not None:
+                end(process)
+        for running in (server, second_server):
+            if running is not None:
+                end(running)
+        model.stop()
+        stop_hub(env)
+
+
 def claude_asks_codex():
     """one question from a Claude Code session to a Codex thread held loaded, both on one hub, and
     its answer back: Claude's model asks through amesh_ask, Codex's model acks the ask it is
@@ -2780,7 +3011,8 @@ try:
             {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex,
              "pi": pi_session, "opencode": opencode_session, "claude-life": claude_lifecycle_session,
              "codex-compact": codex_compact_session, "pi-life": pi_lifecycle_session,
-             "boundaries": boundaries_session, "pi-bound": pi_bound_session}[host]()
+             "boundaries": boundaries_session, "pi-bound": pi_bound_session,
+             "codex-bound": codex_bound_session}[host]()
         except Exception as error:  # a spike that breaks reports, and the next host still runs
             check(f"the {host} spike runs to its end", False, repr(error))
     def leftovers():
