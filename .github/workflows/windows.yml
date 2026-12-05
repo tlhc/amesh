@@ -60,7 +60,7 @@ jobs:
           pi --version
       - name: Agent hosts against a scripted model
         if: ${{ !cancelled() }}
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: python tests/native_hosts.py target\debug\amesh.exe
       - name: Unit tests on Windows
         # 1317 unit tests minus those that ride Unix-domain socket fixtures

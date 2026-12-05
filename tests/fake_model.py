@@ -113,6 +113,61 @@ def chat(reply, request):
 ROUTES = {"/v1/messages": anthropic, "/v1/responses": responses, "/v1/chat/completions": chat}
 
 
+def latest_input(path, body):
+    """what is new in a request: the conversation after the model's last output"""
+    if path == "/v1/responses":
+        items = body.get("input") or []
+        said = lambda item: item.get("type") in ("function_call", "custom_tool_call", "reasoning") or (
+            item.get("type") == "message" and item.get("role") == "assistant")
+    else:
+        items = body.get("messages") or []
+        said = lambda item: item.get("role") == "assistant"
+    last = max((i for i, item in enumerate(items) if isinstance(item, dict) and said(item)), default=-1)
+    return items[last + 1:]
+
+
+def tool_outputs(path, items):
+    """the tool results among conversation items"""
+    if path == "/v1/messages":
+        return [block for item in items if isinstance(item.get("content"), list)
+                for block in item["content"] if isinstance(block, dict) and block.get("type") == "tool_result"]
+    if path == "/v1/responses":
+        return [item for item in items if item.get("type") in ("function_call_output", "custom_tool_call_output")]
+    return [item for item in items if item.get("role") == "tool"]
+
+
+def offered_tools(body):
+    """tool name -> the namespace it sits in (Codex keeps MCP tools in one), or None"""
+    names = {}
+    for tool in body.get("tools") or []:
+        if tool.get("type") == "namespace":
+            names.update({inner.get("name"): tool.get("name") for inner in tool.get("tools") or []})
+        else:
+            names[tool.get("name") or (tool.get("function") or {}).get("name")] = None
+    return names
+
+
+def strings(value):
+    """every string in a request body, wherever its protocol keeps text"""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+class Server(ThreadingHTTPServer):
+    """a host that ends with a connection still open resets it; that is the host leaving"""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 class FakeModel:
     """the model API on a loopback port of its own; requests() is everything the hosts sent"""
 
@@ -161,8 +216,7 @@ class FakeModel:
                 else:
                     self.answer(404, "application/json", json.dumps({"error": f"no route {path}"}))
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
 
     def record(self, path, body):
@@ -189,6 +243,6 @@ class FakeModel:
 if __name__ == "__main__":
     model = FakeModel(lambda path, request: Text("stub reply"), sys.argv[2])
     model.server.server_close()
-    model.server = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), model.server.RequestHandlerClass)
+    model.server = Server(("127.0.0.1", int(sys.argv[1])), model.server.RequestHandlerClass)
     print(f"listening on 127.0.0.1:{sys.argv[1]}, recording to {sys.argv[2]}", flush=True)
     model.server.serve_forever()

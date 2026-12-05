@@ -1,16 +1,21 @@
 """Real agent hosts in sessions against a scripted model, Windows above all.
 
-usage: python tests/native_hosts.py <path to amesh or amesh.exe> [claude] [codex] [pi] [opencode]
+usage: python tests/native_hosts.py <path to amesh or amesh.exe> [claude] [codex] [codex-live] [pi] [opencode] [s3]
 
 Each host runs in a profile of its own (home, config, data and sessions under the run's root),
 against tests/fake_model.py on a loopback port, with amesh set up for it the way a user sets it
-up and a hub of the run's own. This first stage runs one turn per host and reports what the host
-sent the model and what amesh registered, the shapes the scenarios after it are written against.
-Exit status 0 when every check holds.
+up and a hub of the run's own. A scenario holds one session for many rounds, as a user does:
+the model calls amesh_whoami, a peer of the run's own asks while the session is idle and while a
+model call is held open, and the model acks each ask once with the nonce its sender made. s3 asks
+from a Claude Code session to a Codex thread and back. The checks read what each host sent the
+model, the host's own events and the hub's state. Exit status 0 when every check holds; after a
+failure the run's directory stays for a look.
 """
+import base64
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import socket
@@ -20,9 +25,10 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_model import FakeModel, Text  # noqa: E402
+from fake_model import FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
 
 windows = os.name == "nt"
 failures = []
@@ -42,14 +48,18 @@ def free_port():
         return s.getsockname()[1]
 
 
-root = tempfile.mkdtemp(prefix="amesh-hosts-")
+# short on purpose: Codex's App Server socket is CODEX_HOME + the 42 characters of
+# app-server-control/app-server-control.sock, which an AF_UNIX address holds only up to 104
+# bytes on macOS and 108 on Windows
+root = tempfile.mkdtemp(prefix="amxh-", dir=(None if windows else "/tmp"))
 work = os.path.join(root, "工作区")
 os.makedirs(work)
 exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
 os.makedirs(os.path.dirname(exe))
 shutil.copy2(sys.argv[1], exe)
-hosts = sys.argv[2:] or ["claude", "codex", "pi", "opencode"]
+hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3"]
 started = []
+profiles = []
 
 
 def profile_env(name):
@@ -67,6 +77,7 @@ def profile_env(name):
         os.makedirs(env["LOCALAPPDATA"])
     env["AMESH_BIND"] = f"127.0.0.1:{free_port()}"
     env["AMESH_HUB_START_SECS"] = "20"
+    profiles.append(env)
     return home, env
 
 
@@ -94,31 +105,15 @@ def start(argv, env):
     return process, lines, errors
 
 
-def events_until(lines, done, seconds):
-    """the JSON lines a child printed until one satisfies done, and whether one did in time"""
-    seen = []
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        try:
-            line = lines.get(timeout=0.5)
-        except queue.Empty:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            event = {"raw": line.decode(errors="replace").rstrip()}
-        seen.append(event)
-        if done(event):
-            return seen, True
-    return seen, False
-
-
 def end(process):
     if process.poll() is None:
         if windows:
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                process.kill()
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
@@ -131,23 +126,6 @@ def peers(env):
             return json.loads(answer.read())
     except (OSError, ValueError):
         return []
-
-
-def report(name, model):
-    """what the host sent the model: per path, how many, streamed or not, and the tools it offered"""
-    paths = {}
-    for entry in model.requests():
-        paths.setdefault(entry["path"], []).append(entry)
-    print(f"     {name} sent: " + ", ".join(f"{path} x{len(entries)}" for path, entries in paths.items()))
-    for path, entries in paths.items():
-        for entry in entries:
-            body = entry["body"] or {}
-            if not isinstance(body, dict):
-                continue
-            tools = body.get("tools") or []
-            names = [tool.get("name") or (tool.get("function") or {}).get("name") for tool in tools]
-            print(f"       {path} #{entry['seq']}: keys {sorted(body.keys())[:14]}, stream {body.get('stream')}, "
-                  f"model {body.get('model')}, {len(names)} tools, amesh tools {[n for n in names if n and 'amesh' in n][:6]}")
 
 
 def stop_hub(env):
@@ -167,49 +145,352 @@ def stop_hub(env):
             pass
 
 
-def spike_claude():
-    claude = program("claude")
-    if not claude:
-        return
-    home, env = profile_env("claude")
-    model = FakeModel(lambda path, request: Text("stub reply from the model"), os.path.join(root, "claude-model.jsonl")).start()
-    env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-    code, _, err = run([exe, "setup", "claude-code"], env)
-    check("amesh setup claude-code succeeds", code == 0, err[-300:])
-    env.update({"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{model.port}", "ANTHROPIC_API_KEY": "sk-ant-test-not-a-real-key",
-                "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
-    process, lines, errors = start([claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                                    "--verbose", "--settings", json.dumps({"crossSessionInbound": "accept"})], env)
-    process.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": "round 1"},
+# amesh renders a peer message as <peer-message from="@a" to="@b" type="ask" correlation-id="..."
+# record-id="...">, and the OpenCode plugin as <peer-message type="ask" from_peer="a" to_peer="b"
+# correlation_id="...">; a body never holds another opening tag. A hook that reminds the model
+# of what it still owes lists the open asks as JSON after "Pending asks:"
+PEER_MESSAGE = re.compile(r'<peer-message((?:\s+[\w-]+="[^"]*")*)>((?:(?!<peer-message).)*?)</peer-message>', re.S)
+ATTRIBUTE = re.compile(r'([\w-]+)="([^"]*)"')
+PENDING = re.compile(r'Pending asks:\s*(\[.*?\n\])', re.S)
+
+
+def peer_messages(text):
+    """(type, correlation id, body, "message" or "pending") of each peer message text delivers,
+    and of each open ask a hook lists"""
+    for match in PEER_MESSAGE.finditer(text):
+        attributes = {key.replace("_", "-"): value for key, value in ATTRIBUTE.findall(match.group(1))}
+        if attributes.get("correlation-id"):
+            yield attributes.get("type"), attributes["correlation-id"], match.group(2).strip(), "message"
+    for match in PENDING.finditer(text):
+        try:
+            rows = json.loads(match.group(1))
+        except ValueError:
+            continue
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("open") and row.get("correlation_id"):
+                yield "ask", row["correlation_id"], str(row.get("text", "")).strip(), "pending"
+
+
+def peer_asks(text):
+    """(correlation id, body, form) of each ask in text"""
+    return [(cid, body, form) for kind, cid, body, form in peer_messages(text) if kind == "ask"]
+
+
+def closes(number, text):
+    """whether text carries a closing reply that names round number among what it handled"""
+    return re.search(rf'done: [^"]*?\bround {number}\b', text) is not None
+
+
+def asks_in(body):
+    """correlation id -> how many times the request carries that ask as a peer message"""
+    counts = {}
+    for text in strings(body):
+        for cid, _, form in peer_asks(text):
+            if form == "message":
+                counts[cid] = counts.get(cid, 0) + 1
+    return counts
+
+
+def asks_seen(body):
+    """the correlation ids a request shows the model in any form"""
+    return {cid for text in strings(body) for cid, _, _ in peer_asks(text)}
+
+
+class Script:
+    """the model of one session, answering each request from what is new in it: a new round
+    asks for whoami when listed and asks a peer when asks_out says so, a new ask is acked once,
+    an ack handed back is noted, and a tool's output leads to the next step or to the closing text. A round listed in holds keeps its first answer until the run
+    releases it, so the host stays busy in a model call meanwhile. Requests without tools are a
+    host's side calls (a title, say) and get a plain answer."""
+
+    def __init__(self, whoami_rounds=(), holds=(), asks_out=None):
+        self.whoami_rounds = set(whoami_rounds)
+        self.asks_out = asks_out or {}
+        self.acks = []
+        self.holds = {number: (threading.Event(), threading.Event()) for number in holds}
+        self.lock = threading.Lock()
+        self.rounds = set()
+        self.acked = {}
+        self.repeats = []
+        self.overlaps = []
+        self.steps = []
+        self.searched = set()
+        self.subjects = []
+        self.outputs = []
+        self.problems = []
+
+    def __call__(self, path, body):
+        tools = offered_tools(body)
+        if not tools:
+            return Text("stub side answer")
+        latest = latest_input(path, body)
+        new_text = "\n".join(strings(latest))
+        hold = None
+        with self.lock:
+            self.outputs += ["\n".join(strings(output)) for output in tool_outputs(path, latest)]
+            for kind, cid, text, _ in peer_messages(new_text):
+                if kind == "ack" and (cid, text) not in self.acks:
+                    self.acks.append((cid, text))
+                    self.subjects.append(f"ack {cid}")
+            for cid, (text, form) in dict((cid, (text, form)) for cid, text, form in peer_asks(new_text)).items():
+                if cid in self.acked:
+                    (self.overlaps if (self.acked[cid], form) == ("pending", "message") else self.repeats).append(cid)
+                    continue
+                self.acked[cid] = form
+                self.subjects.append(f"ask {cid}")
+                self.steps.append(("amesh_ack", {"correlation_id": cid, "message": f"got {text}"}))
+            for number in map(int, re.findall(r"\bround (\d+)\b", new_text)):
+                # a round asked again, its first answer dropped (Codex restarts a sampling a steer
+                # lands in), is named again in the closing text
+                if f"round {number}" not in self.subjects:
+                    self.subjects.append(f"round {number}")
+                if number in self.rounds:
+                    continue
+                self.rounds.add(number)
+                if number in self.whoami_rounds:
+                    self.steps.append(("amesh_whoami", {}))
+                if number in self.asks_out:
+                    to, text = self.asks_out[number]
+                    self.steps.append(("amesh_ask", {"peer_name": to, "query": text}))
+                hold = self.holds.get(number)
+            reply = self.next_step(tools)
+        if hold:
+            holding, release = hold
+            holding.set()
+            release.wait(120)
+        return reply
+
+    def next_step(self, tools):
+        """the next tool call of this turn under the name the host offers it, or the closing text"""
+        while self.steps:
+            name, arguments = self.steps[0]
+            for offered in (name, f"mcp__amesh__{name}"):
+                if offered in tools:
+                    self.steps.pop(0)
+                    return Tool(offered, arguments, tools[offered])
+            if "ToolSearch" in tools and name not in self.searched:
+                self.searched.add(name)
+                return Tool("ToolSearch", {"query": f"select:mcp__amesh__{name}", "max_results": 5})
+            self.problems.append(f"{name} is not among the tools offered: {sorted(tools)[:40]}")
+            self.steps.pop(0)
+        closing, self.subjects = f"done: {', '.join(self.subjects)}", []
+        return Text(closing)
+
+
+class Events:
+    """the JSON lines a child printed, all kept in order, so a wait can look past a point"""
+
+    def __init__(self, lines):
+        self.lines = lines
+        self.seen = []
+
+    def drain(self):
+        """takes in every line printed so far and returns how many events that makes"""
+        while True:
+            try:
+                self.add(self.lines.get_nowait())
+            except queue.Empty:
+                return len(self.seen)
+
+    def add(self, line):
+        try:
+            self.seen.append(json.loads(line))
+        except ValueError:
+            self.seen.append({"raw": line.decode(errors="replace").rstrip()})
+
+    def wait(self, done, after=0, seconds=120):
+        """the index of the first event at or past after that satisfies done, or None in time"""
+        index, deadline = after, time.monotonic() + seconds
+        while True:
+            while index < len(self.seen):
+                if done(self.seen[index]):
+                    return index
+                index += 1
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                self.add(self.lines.get(timeout=min(0.5, left)))
+            except queue.Empty:
+                continue
+
+
+def amesh_json(env, *args, timeout=120):
+    code, out, err = run([exe, *args], env, timeout=timeout)
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {"exit": code, "stdout": out[-300:], "stderr": err[-300:]}
+
+
+def register_sender(env):
+    """a peer of the run's own in the session's circle that sends the asks and takes the acks"""
+    return amesh_json(env, "peer", "register", "--name", "l2-sender", "--backend", "pi", "--path", work,
+                      "--peer-id", "l2-sender")
+
+
+def send_ask(env, to, label):
+    """an ask whose text is a nonce made here, the only place it comes from"""
+    nonce = f"nonce-{label}-{uuid.uuid4().hex[:10]}"
+    sent = time.time()
+    answer = amesh_json(env, "peer", "ask", to, nonce, "--from-peer", "l2-sender", "--watch", "false")
+    return {"nonce": nonce, "cid": answer.get("correlation_id"), "sent": sent, "answer": answer}
+
+
+def await_ack(env, ask, seconds=90):
+    ask["result"] = amesh_json(env, "peer", "wait", ask["cid"], "--timeout-seconds", str(seconds), timeout=seconds + 30)
+    return ask["result"]
+
+
+def snapshot(env):
+    try:
+        with urllib.request.urlopen(f"http://{env['AMESH_BIND']}/snapshot", timeout=2) as answer:
+            return json.loads(answer.read())
+    except (OSError, ValueError):
+        return {}
+
+
+def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=True):
+    """the hub comes to owe the session nothing, each ask reached the model after it was sent and
+    was acked once with its own nonce, nothing came back after its ack, and the last round still
+    carries every earlier one and each ask (once, where it came as a peer message). Where asks
+    come as a hook's pending list (Codex between exec runs), the drainer may still hold the
+    record of an ask the list already closed, so only the open asks count there"""
+    # a drainer settles a record once it finds its receipt (a steered one on its next beat), so the
+    # hub gets a while; anything delivered again meanwhile shows in the checks after it
+    deadline = time.monotonic() + 30
+    while True:
+        rows = snapshot(env)
+        row = next((row for row in rows.get("peers") or [] if row.get("peer_id") == peer_id), {})
+        still_open = [a["correlation_id"] for a in rows.get("asks") or [] if a.get("open") and a.get("to_peer_id") == peer_id]
+        if (row.get("queued") == 0 or not as_message) and not still_open or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
+    if as_message:
+        check(f"{host}: the hub owes the session nothing", row.get("queued") == 0 and not still_open,
+              f"queued {row.get('queued')}, open asks {still_open}")
+    else:
+        check(f"{host}: no ask to the session is left open", not still_open, str(still_open))
+        print(f"     {host}: the hub still queues {row.get('queued')} record(s) for the session")
+    requests = [entry for entry in model.requests() if isinstance(entry["body"], dict)]
+    for ask in asks:
+        cid, result = ask["cid"], ask.get("result") or {}
+        check(f"{host}: ask {ask['label']} closes with the ack of its own nonce",
+              result.get("open") is False and result.get("reply") == f"got {ask['nonce']}"
+              and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer_id,
+              json.dumps(result)[:400])
+        carrying = [entry for entry in requests if cid in asks_seen(entry["body"])]
+        check(f"{host}: ask {ask['label']} reaches the model only after it was sent",
+              bool(carrying) and carrying[0]["time"] >= ask["sent"],
+              f"{len(carrying)} requests carry it")
+    doubled = [(entry["seq"], cid, n) for entry in requests for cid, n in asks_in(entry["body"]).items() if n > 1]
+    check(f"{host}: no request carries the same ask twice", not doubled, str(doubled[:5]))
+    check(f"{host}: no ask comes back as new after its ack", not script.repeats, str(script.repeats[:5]))
+    for cid in script.overlaps:
+        print(f"     {host}: {cid} came as a peer message after a hook had listed it and the model had acked it")
+    check(f"{host}: the model was offered every tool its script called", not script.problems, "; ".join(script.problems)[:600])
+    last = next((entry["body"] for entry in reversed(requests) if f"round {last_round}" in json.dumps(entry["body"])), {})
+    history, carried = json.dumps(last), asks_in(last)
+    missing = [n for n in range(1, last_round) if f"round {n}" not in history]
+    kept = [ask["cid"] in asks_seen(last) and (carried.get(ask["cid"]) == 1 or not as_message) for ask in asks]
+    check(f"{host}: round {last_round} still carries every earlier round and each ask"
+          + (" once" if as_message else ""), not missing and all(kept), f"missing rounds {missing}, asks {carried}")
+
+
+def send_user(process, text):
+    process.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": text},
                                      "parent_tool_use_id": None}) + "\n").encode())
     process.stdin.flush()
-    seen, done = events_until(lines, lambda event: event.get("type") == "result", 120)
-    result = seen[-1] if done else {}
-    check("Claude Code finishes a turn against the scripted model",
-          done and result.get("subtype") == "success" and "stub reply" in str(result.get("result")),
-          f"result {result}; events {[event.get('type') for event in seen][-8:]}; stderr {b''.join(errors)[-300:]}")
-    print(f"     claude events: {[event.get('type') + ('/' + event.get('subtype') if event.get('subtype') else '') for event in seen][:12]}")
-    init = next((event for event in seen if event.get("type") == "system" and event.get("subtype") == "init"), {})
-    print(f"     claude init: mcp_servers {init.get('mcp_servers')}, tools {init.get('tools')}")
-    report("claude", model)
-    first = (model.requests("/v1/messages") or [{}])[0].get("body") or {}
-    print(f"     claude request tools: {[tool.get('name') for tool in first.get('tools') or []]}")
-    print(f"     claude request deferred hints: {[k for k in first if 'defer' in k or 'tool' in k]}")
-    registered = [(peer.get("backend"), peer.get("peer_id")) for peer in peers(env)]
-    check("amesh registers the Claude Code session", any(backend == "claude-code" for backend, _ in registered), str(registered))
+
+
+def start_claude(name, home, env, script, peer_id):
+    """Claude Code set up by amesh and kept open over stream-json, against a scripted model of its
+    own: (model, process, events, stderr lines), or None without Claude Code"""
+    claude = program("claude")
+    if not claude:
+        return None
+    model = FakeModel(script, os.path.join(root, f"{peer_id}-model.jsonl")).start()
+    env = dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
+    code, _, err = run([exe, "setup", "claude-code", "--peer-id", peer_id], env)
+    check(f"{name}: amesh setup claude-code succeeds", code == 0, err[-300:])
+    env.update({"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{model.port}", "ANTHROPIC_API_KEY": "sk-ant-test-not-a-real-key",
+                "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
+    # -p has no one to ask for a tool's permission, so the three amesh tools a script calls are
+    # allowed up front, and nothing else
+    process, lines, errors = start([claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                                    "--verbose", "--settings", json.dumps({"crossSessionInbound": "accept"}),
+                                    "--allowedTools", "mcp__amesh__amesh_whoami,mcp__amesh__amesh_ack,mcp__amesh__amesh_ask"], env)
+    return model, process, Events(lines), errors
+
+
+def claude_session():
+    """eight rounds in one Claude Code session over stream-json: whoami after loading the tool
+    through ToolSearch, one ask while Claude is idle and one while a closing text is held"""
+    home, env = profile_env("claude")
+    script = Script(whoami_rounds={1}, holds={4})
+    host = start_claude("claude", home, env, script, "l2-claude")
+    if not host:
+        return
+    model, process, events, errors = host
+    result = lambda event: event.get("type") == "result"
+    asks, unfinished = [], []
+
+    def acked_turn(ask):
+        """waits for the hub to close the ask, then for the end of the turn that acked it"""
+        await_ack(env, ask)
+        at = events.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
+                         and ask["cid"] in json.dumps(event), seconds=30)
+        return at is not None and events.wait(result, after=at, seconds=60) is not None
+
+    for number in range(1, 9):
+        sent_at = events.drain()
+        send_user(process, f"round {number}")
+        hold = script.holds.get(number)
+        if hold:
+            holding, release = hold
+            if holding.wait(60):
+                asks.append(dict(send_ask(env, "l2-claude", "busy"), label=f"busy in round {number}"))
+                time.sleep(1.5)
+            release.set()
+        end_at = events.wait(result, after=sent_at, seconds=90)
+        if end_at is None:
+            unfinished.append(number)
+            break
+        if not any(event.get("type") == "assistant" and closes(number, json.dumps(event))
+                   for event in events.seen[sent_at:end_at + 1]):
+            unfinished.append(number)
+        if number == 1:
+            check("claude: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        if number == 2:
+            asks.append(dict(send_ask(env, "l2-claude", "idle"), label="while Claude is idle"))
+            check("claude: an ask to an idle session is acked in a turn of its own", acked_turn(asks[-1]))
+        if hold and asks:
+            check("claude: the ask sent while busy is acked before the next round", acked_turn(asks[-1]))
+    check("claude: all eight rounds end with the scripted reply", not unfinished,
+          f"rounds {unfinished}; last events {[event.get('type') for event in events.seen[-12:]]}; stderr {b''.join(errors)[-300:]}")
+    sessions = {event.get("session_id") for event in events.seen if result(event)}
+    check("claude: every turn stays in one session", len(sessions) == 1, str(sessions))
+    check("claude: whoami answers with the session's peer id", any("l2-claude" in output for output in script.outputs),
+          str(script.outputs[:3])[:400])
+    check_asks("claude", model, script, asks, "l2-claude", env, 8)
     process.stdin.close()
     end(process)
     model.stop()
     stop_hub(env)
 
 
-def spike_codex():
+def codex_session():
+    """six rounds of one Codex thread on a real App Server, one `codex exec --remote` per round:
+    whoami through the namespace Codex keeps MCP tools in, one ask sent between runs (it lands
+    while the thread lingers loaded, or the next run's hooks list it) and one while a closing
+    text is held"""
     codex = program("codex")
     if not codex:
         return
     home, env = profile_env("codex")
-    model = FakeModel(lambda path, request: Text("stub reply from the model"), os.path.join(root, "codex-model.jsonl")).start()
-    codex_home = os.path.join(home, ".codex")
+    script = Script(whoami_rounds={1}, holds={4})
+    model = FakeModel(script, os.path.join(root, "codex-model.jsonl")).start()
+    codex_home = os.path.join(root, "cx")
     os.makedirs(codex_home)
     env["CODEX_HOME"] = codex_home
     env["STUB_API_KEY"] = "not-a-real-key"
@@ -217,76 +498,411 @@ def spike_codex():
         f.write('model = "stub-model"\nmodel_provider = "stub"\n\n[model_providers.stub]\nname = "stub"\n'
                 f'base_url = "http://127.0.0.1:{model.port}/v1"\nenv_key = "STUB_API_KEY"\nwire_api = "responses"\n'
                 'requires_openai_auth = false\nsupports_websockets = false\n')
-    code, _, err = run([exe, "setup", "codex"], env)
-    check("amesh setup codex succeeds", code == 0, err[-300:])
+    code, _, err = run([exe, "setup", "codex", "--peer-id", "l2-codex"], env)
+    check("codex: amesh setup succeeds", code == 0, err[-300:])
+    # exec has no one to approve an MCP call and cancels it, so the three amesh tools the script
+    # calls are approved up front, and nothing else
+    with open(os.path.join(codex_home, "config.toml"), "a", encoding="utf-8") as f:
+        f.write("".join(f'\n[mcp_servers.amesh.tools.{tool}]\napproval_mode = "approve"\n'
+                        for tool in ("amesh_whoami", "amesh_ack", "amesh_ask")))
     server, _, server_errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
     socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and not os.path.exists(socket_path) and server.poll() is None:
         time.sleep(0.2)
-    check("Codex's App Server listens on its control socket", os.path.exists(socket_path),
+    check("codex: the App Server listens on its control socket", os.path.exists(socket_path),
           f"exit {server.poll()}, stderr {b''.join(server_errors)[-300:]}")
-    code, out, err = run([codex, "exec", "--remote", "unix://", "--json", "round 1"], env, timeout=120)
-    events = []
-    for line in out.splitlines():
-        try:
-            events.append(json.loads(line))
-        except ValueError:
-            pass
-    check("codex exec --remote finishes a turn against the scripted model",
-          code == 0 and "stub reply" in out, f"exit {code}; events {[e.get('type') for e in events][-8:]}; stderr {err[-400:]}")
-    print(f"     codex events: {[e.get('type') for e in events][:12]}")
-    print(f"     codex thread: {next((e.get('thread_id') for e in events if e.get('thread_id')), None)}")
-    report("codex", model)
-    first = (model.requests("/v1/responses") or [{}])[0].get("body") or {}
-    amesh_tool = next((tool for tool in first.get("tools") or [] if "amesh" in str(tool.get("name"))), {})
-    print(f"     codex amesh tool: keys {sorted(amesh_tool.keys())}, type {amesh_tool.get('type')}, "
-          f"inner {[t.get('name') for t in amesh_tool.get('tools') or []][:8]}")
-    print(f"     codex input roles: {[item.get('role') or item.get('type') for item in first.get('input') or []]}")
-    registered = [(peer.get("backend"), peer.get("peer_id")) for peer in peers(env)]
-    check("amesh registers the Codex session", any(backend == "codex" for backend, _ in registered), str(registered))
+    thread, asks, unfinished, outputs = None, [], [], {}
+
+    def exec_round(number):
+        argv = [codex, "exec", "--remote", "unix://", "--json"] + (["resume", thread] if thread else []) + [f"round {number}"]
+        return subprocess.Popen(argv, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+
+    for number in range(1, 7):
+        # the thread stays loaded a while after a run, an ask can start a turn on it meanwhile, and
+        # exec will not start a turn beside that one: a user runs it again
+        for _ in range(20):
+            process = exec_round(number)
+            hold = script.holds.get(number)
+            if hold:
+                holding, release = hold
+                if holding.wait(60):
+                    asks.append(dict(send_ask(env, "l2-codex", "busy"), label=f"busy in round {number}"))
+                    time.sleep(1.5)
+                release.set()
+            try:
+                out, err = process.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                end(process)
+                out, err = process.communicate()
+            out, err = out.decode(errors="replace"), err.decode(errors="replace")
+            if "already has an active turn" not in err:
+                break
+            print(f"     codex: round {number} met a turn amesh started; running it again", flush=True)
+            time.sleep(0.5)
+        outputs[number] = out
+        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        thread = thread or next((event.get("thread_id") for event in events if event.get("thread_id")), None)
+        if process.returncode != 0 or not closes(number, out):
+            unfinished.append((number, process.returncode, err[-300:]))
+            break
+        if number == 1:
+            check("codex: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        if number == 2:
+            asks.append(dict(send_ask(env, "l2-codex", "between"), label="between runs"))
+            await_ack(env, asks[-1], seconds=10)
+        if number == 3:
+            await_ack(env, asks[0], seconds=30)
+            check("codex: the ask sent between runs is acked by the end of the next run",
+                  (asks[0].get("result") or {}).get("open") is False, json.dumps(asks[0].get("result"))[:300])
+        if hold and asks:
+            check("codex: the ask sent while busy is acked inside the same run", "amesh_ack" in out, out[-600:])
+    check("codex: all six rounds end with the scripted reply", not unfinished,
+          f"{unfinished}; server stderr {b''.join(server_errors)[-300:]}")
+    for ask in asks:
+        await_ack(env, ask)
+    check("codex: whoami answers with the session's peer id", any("l2-codex" in output for output in script.outputs),
+          str(script.outputs[:3])[:400])
+    check_asks("codex", model, script, asks, "l2-codex", env, 6, as_message=False)
     end(server)
     model.stop()
     stop_hub(env)
 
 
-def spike_pi():
+class AppClient:
+    """a client of Codex's App Server the way the TUI is one: JSON-RPC over the control socket's
+    WebSocket, reached through `codex app-server proxy`, which relays its stdio to the socket, so
+    the run needs no AF_UNIX of its own. Holding the connection holds the thread loaded between
+    turns, which is what lets amesh start a turn on it"""
+
+    def __init__(self, codex, env, socket_path):
+        self.process = subprocess.Popen([codex, "app-server", "proxy", "--sock", socket_path], env=env, cwd=work,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        start_new_session=not windows)
+        started.append(self.process)
+        self.lock = threading.Lock()
+        self.messages = queue.Queue()
+        self.seen = []
+        self.next_id = 0
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.write(f"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            byte = self.process.stdout.read(1)
+            if not byte:
+                raise OSError(f"the proxy closed before the upgrade: {head!r} {self.process.stderr.read()[-300:]!r}")
+            head += byte
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError(f"the App Server refused the upgrade: {head!r}")
+        threading.Thread(target=self.read_frames, daemon=True).start()
+
+    def write(self, data):
+        with self.lock:
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+
+    def frame(self, opcode, payload):
+        """a client frame: final, masked, as RFC 6455 has a client send it"""
+        mask = os.urandom(4)
+        n = len(payload)
+        size = bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + n.to_bytes(2, "big") if n < 65536 \
+            else bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        self.write(bytes([0x80 | opcode]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def read_frames(self):
+        read, partial = self.process.stdout.read, b""
+        while True:
+            head = read(2)
+            if len(head) < 2:
+                return
+            n = head[1] & 0x7F
+            if n == 126:
+                n = int.from_bytes(read(2), "big")
+            elif n == 127:
+                n = int.from_bytes(read(8), "big")
+            payload = read(n)
+            opcode = head[0] & 0x0F
+            if opcode == 0x9:
+                self.frame(0xA, payload)
+            elif opcode == 0x8:
+                return
+            elif opcode in (0x0, 0x1):
+                partial += payload
+                if head[0] & 0x80:
+                    self.messages.put(json.loads(partial))
+                    partial = b""
+
+    def send(self, message):
+        self.frame(0x1, json.dumps(message).encode())
+
+    def take(self, seconds):
+        """the next message from the server, kept in seen; a request from the server is refused"""
+        try:
+            message = self.messages.get(timeout=seconds)
+        except queue.Empty:
+            return None
+        self.seen.append(message)
+        if "method" in message and "id" in message:
+            self.send({"id": message["id"], "error": {"code": -32601, "message": "this client approves nothing"}})
+        return message
+
+    def request(self, method, params, seconds=60):
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            message = self.take(min(0.5, deadline - time.monotonic()))
+            if message and message.get("id") == self.next_id and "method" not in message:
+                return message
+        return {"error": f"no answer to {method} in {seconds} s"}
+
+    def wait(self, done, after=0, seconds=90):
+        """the index in seen of the first message at or past after that satisfies done, or None"""
+        index, deadline = after, time.monotonic() + seconds
+        while True:
+            while index < len(self.seen):
+                if done(self.seen[index]):
+                    return index
+                index += 1
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            self.take(min(0.5, left))
+
+
+def start_codex_live(name, env, script, peer_id, codex_home):
+    """a Codex App Server set up by amesh, against a scripted model of its own, and a thread on it
+    held loaded by an AppClient: (model, server, server stderr lines, client, thread id), or None
+    without Codex"""
+    codex = program("codex")
+    if not codex:
+        return None
+    model = FakeModel(script, os.path.join(root, f"{peer_id}-model.jsonl")).start()
+    os.makedirs(codex_home)
+    env = dict(env, CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
+    with open(os.path.join(codex_home, "config.toml"), "w", encoding="utf-8") as f:
+        f.write('model = "stub-model"\nmodel_provider = "stub"\n\n[model_providers.stub]\nname = "stub"\n'
+                f'base_url = "http://127.0.0.1:{model.port}/v1"\nenv_key = "STUB_API_KEY"\nwire_api = "responses"\n'
+                'requires_openai_auth = false\nsupports_websockets = false\n')
+    code, _, err = run([exe, "setup", "codex", "--peer-id", peer_id], env)
+    check(f"{name}: amesh setup codex succeeds", code == 0, err[-300:])
+    # no one approves an MCP call for this client, so the three amesh tools a script calls are
+    # approved up front, and nothing else
+    with open(os.path.join(codex_home, "config.toml"), "a", encoding="utf-8") as f:
+        f.write("".join(f'\n[mcp_servers.amesh.tools.{tool}]\napproval_mode = "approve"\n'
+                        for tool in ("amesh_whoami", "amesh_ack", "amesh_ask")))
+    server, _, server_errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
+    socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not os.path.exists(socket_path) and server.poll() is None:
+        time.sleep(0.2)
+    client = AppClient(codex, env, socket_path)
+    answer = client.request("initialize", {"clientInfo": {"name": "amesh-native-check", "title": "amesh native check",
+                                                          "version": "0"}})
+    check(f"{name}: the App Server takes a client through the proxy", "result" in answer, str(answer)[:300])
+    client.send({"method": "initialized", "params": {}})
+    answer = client.request("thread/start", {"cwd": work})
+    thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
+    check(f"{name}: a thread starts", thread is not None, str(answer)[:300])
+    return model, server, server_errors, client, thread
+
+
+def user_turn(client, thread, text):
+    """starts a turn with text and returns where in client.seen it began"""
+    sent_at = len(client.seen)
+    client.request("turn/start", {"threadId": thread, "input": [{"type": "text", "text": text, "textElements": []}]})
+    return sent_at
+
+
+def codex_live_session():
+    """six rounds of one Codex thread held loaded by a client of the App Server, as the TUI
+    holds it: whoami, one ask while the thread is loaded and idle (amesh starts a turn on it)
+    and one while a closing text is held (amesh steers the running turn)"""
+    home, env = profile_env("codex-live")
+    script = Script(whoami_rounds={1}, holds={4})
+    host = start_codex_live("codex live", env, script, "l2-codex-live", os.path.join(root, "cl"))
+    if not host:
+        return
+    model, server, server_errors, client, thread = host
+    completed = lambda message: message.get("method") == "turn/completed"
+    asks, unfinished = [], []
+
+    def turn_text(start, end):
+        return json.dumps(client.seen[start:end + 1])
+
+    for number in range(1, 7):
+        sent_at = user_turn(client, thread, f"round {number}")
+        hold = script.holds.get(number)
+        if hold:
+            holding, release = hold
+            if holding.wait(60):
+                asks.append(dict(send_ask(env, "l2-codex-live", "busy"), label=f"busy in round {number}"))
+                time.sleep(1.5)
+            release.set()
+        end_at = client.wait(completed, after=sent_at)
+        if end_at is None or not closes(number, turn_text(sent_at, end_at)):
+            unfinished.append(number)
+            break
+        if number == 1:
+            check("codex live: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        if number == 2:
+            ask = dict(send_ask(env, "l2-codex-live", "idle"), label="while the thread is loaded and idle")
+            asks.append(ask)
+            started_at = client.wait(lambda message: message.get("method") == "turn/started", after=end_at + 1, seconds=60)
+            check("codex live: an ask to an idle loaded thread starts a turn on it", started_at is not None)
+            if started_at is not None:
+                done_at = client.wait(completed, after=started_at)
+                check("codex live: that turn acks the ask", done_at is not None and "amesh_ack" in turn_text(started_at, done_at))
+        if hold and asks:
+            check("codex live: the ask sent while busy is acked inside the same turn", "amesh_ack" in turn_text(sent_at, end_at))
+    check("codex live: all six rounds end with the scripted reply", not unfinished,
+          f"rounds {unfinished}; last messages {[m.get('method') for m in client.seen[-10:]]}; "
+          f"server stderr {b''.join(server_errors)[-300:]}")
+    for ask in asks:
+        await_ack(env, ask)
+    check("codex live: whoami answers with the session's peer id",
+          any("l2-codex-live" in output for output in script.outputs), str(script.outputs[:3])[:400])
+    check_asks("codex live", model, script, asks, "l2-codex-live", env, 6)
+    end(client.process)
+    end(server)
+    model.stop()
+    stop_hub(env)
+
+
+def claude_asks_codex():
+    """one question from a Claude Code session to a Codex thread held loaded, both on one hub, and
+    its answer back: Claude's model asks through amesh_ask, Codex's model acks the ask it is
+    handed, and the ack reaches Claude's model as a peer message"""
+    home, env = profile_env("s3")
+    nonce = f"nonce-s3-{uuid.uuid4().hex[:10]}"
+    codex_script, claude_script = Script(), Script(asks_out={2: ("l2-codex-s3", nonce)})
+    codex = start_codex_live("s3", env, codex_script, "l2-codex-s3", os.path.join(root, "c3"))
+    claude = start_claude("s3", home, env, claude_script, "l2-claude-s3")
+    if not codex or not claude:
+        return
+    codex_model, server, server_errors, client, thread = codex
+    claude_model, process, events, errors = claude
+    completed = lambda message: message.get("method") == "turn/completed"
+    result = lambda event: event.get("type") == "result"
+    done = client.wait(completed, after=user_turn(client, thread, "round 1"))
+    check("s3: the Codex thread ends its first turn", done is not None)
+    sent_at = events.drain()
+    send_user(process, "round 1")
+    check("s3: the Claude session ends its first turn", events.wait(result, after=sent_at) is not None)
+    codex_at = len(client.seen)
+    sent_at = events.drain()
+    send_user(process, "round 2")
+    asked_at = events.wait(result, after=sent_at)
+    cid = next((match for output in claude_script.outputs
+                for match in re.findall(r'"correlation_id"\s*:\s*"(ask-[^"]+)"', output)), None)
+    check("s3: Claude's model asks Codex through amesh_ask", asked_at is not None and cid is not None,
+          str(claude_script.outputs[-2:])[:400])
+    turn_at = client.wait(lambda message: message.get("method") == "turn/started", after=codex_at, seconds=60)
+    acked_at = turn_at is not None and client.wait(completed, after=turn_at)
+    check("s3: the ask starts a turn on the Codex thread that acks it",
+          bool(acked_at) and "amesh_ack" in json.dumps(client.seen[turn_at:acked_at + 1]))
+    handed = any(f'correlation-id="{cid}"' in text and 'from="@l2-claude-s3"' in text and nonce in text
+                 for entry in codex_model.requests() if isinstance(entry["body"], dict) for text in strings(entry["body"]))
+    check("s3: Codex's model is handed the ask from Claude with Claude's nonce", handed)
+    result_row = await_ack(env, {"cid": cid}) if cid else {}
+    check("s3: the hub closes the ask with Codex's answer",
+          result_row.get("open") is False and result_row.get("reply") == f"got {nonce}", json.dumps(result_row)[:300])
+    back_at = events.wait(lambda event: event.get("type") == "assistant" and f"ack {cid}" in json.dumps(event),
+                          after=asked_at or 0, seconds=60)
+    check("s3: the answer reaches Claude's model as an ack peer message",
+          back_at is not None and (cid, f"got {nonce}") in claude_script.acks,
+          f"acks {claude_script.acks}; last events {[event.get('type') for event in events.seen[-8:]]}")
+    check("s3: Claude's turn for the answer ends", back_at is not None and events.wait(result, after=back_at) is not None)
+    process.stdin.close()
+    end(process)
+    end(client.process)
+    end(server)
+    codex_model.stop()
+    claude_model.stop()
+    stop_hub(env)
+
+
+def pi_session():
+    """twenty rounds in one Pi RPC session: whoami twice, one ask while Pi is idle, one while a
+    closing text is held and one while a tool call is held"""
     pi = program("pi")
     if not pi:
         return
     home, env = profile_env("pi")
-    model = FakeModel(lambda path, request: Text("stub reply from the model"), os.path.join(root, "pi-model.jsonl")).start()
+    script = Script(whoami_rounds={1, 15}, holds={10, 15})
+    model = FakeModel(script, os.path.join(root, "pi-model.jsonl")).start()
     agent = os.path.join(home, ".pi", "agent")
     os.makedirs(agent)
     env["PI_CODING_AGENT_DIR"] = agent
     with open(os.path.join(agent, "models.json"), "w", encoding="utf-8") as f:
         json.dump({"providers": {"stub": {"baseUrl": f"http://127.0.0.1:{model.port}/v1", "api": "openai-completions",
                                           "apiKey": "not-a-real-key", "models": [{"id": "stub-model"}]}}}, f)
-    code, _, err = run([exe, "setup", "pi"], env)
-    check("amesh setup pi succeeds", code == 0, err[-300:])
+    code, _, err = run([exe, "setup", "pi", "--peer-id", "l2-pi"], env)
+    check("pi: amesh setup succeeds", code == 0, err[-300:])
     process, lines, errors = start([pi, "--mode", "rpc", "--provider", "stub", "--model", "stub-model",
                                     "--session-dir", os.path.join(home, "pi-sessions")], env)
-    process.stdin.write((json.dumps({"id": "req-1", "type": "prompt", "message": "round 1"}) + "\n").encode())
-    process.stdin.flush()
-    seen, settled = events_until(lines, lambda event: event.get("type") == "agent_settled", 120)
-    check("Pi settles a turn against the scripted model", settled and "stub reply" in json.dumps(seen),
-          f"events {[event.get('type') for event in seen][-10:]}; stderr {b''.join(errors)[-300:]}")
-    print(f"     pi events: {[event.get('type') for event in seen][:16]}")
-    report("pi", model)
-    registered = [(peer.get("backend"), peer.get("peer_id")) for peer in peers(env)]
-    check("amesh registers the Pi session", any(backend == "pi" for backend, _ in registered), str(registered))
+    events = Events(lines)
+    settled = lambda event: event.get("type") == "agent_settled"
+    asks, unsettled = [], []
+    for number in range(1, 21):
+        prompt_at = len(events.seen)
+        process.stdin.write((json.dumps({"id": f"req-{number}", "type": "prompt", "message": f"round {number}"}) + "\n").encode())
+        process.stdin.flush()
+        hold = script.holds.get(number)
+        released_at = None
+        if hold:
+            holding, release = hold
+            if holding.wait(60):
+                asks.append(dict(send_ask(env, "l2-pi", "busy-text" if number == 10 else "busy-tool"), label=f"busy in round {number}"))
+                time.sleep(1.5)
+            released_at = events.drain()
+            release.set()
+        end_at = events.wait(settled, after=prompt_at, seconds=90)
+        if end_at is None:
+            unsettled.append(number)
+            break
+        done_text = any(closes(number, json.dumps(event)) for event in events.seen[prompt_at:end_at])
+        if not done_text:
+            unsettled.append(number)
+        if released_at is not None:
+            acked_in_run = any(event.get("type") == "tool_execution_start" and "amesh_ack" in json.dumps(event)
+                               for event in events.seen[released_at:end_at])
+            check(f"pi: the ask sent in round {number} is acked within the same run", acked_in_run,
+                  str([event.get("type") for event in events.seen[released_at:end_at]][:30]))
+        if number == 1:
+            check("pi: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        if number == 5:
+            ask = dict(send_ask(env, "l2-pi", "idle"), label="while Pi is idle")
+            asks.append(ask)
+            run_at = events.wait(lambda event: event.get("type") == "agent_start", after=end_at + 1, seconds=60)
+            check("pi: an ask to an idle session starts a run of its own", run_at is not None)
+            if run_at is not None:
+                events.wait(settled, after=run_at, seconds=90)
+    check("pi: all twenty rounds settle with the scripted reply", not unsettled,
+          f"rounds {unsettled}; last events {[event.get('type') for event in events.seen[-12:]]}; stderr {b''.join(errors)[-300:]}")
+    for ask in asks:
+        await_ack(env, ask)
+    check("pi: whoami answers with the session's peer id", sum("l2-pi" in output for output in script.outputs) >= 2,
+          str(script.outputs[:3])[:400])
+    check_asks("pi", model, script, asks, "l2-pi", env, 20)
     process.stdin.close()
     end(process)
     model.stop()
     stop_hub(env)
 
 
-def spike_opencode():
+def opencode_session():
+    """six rounds of one OpenCode session on a real `opencode serve`, one `opencode run --server`
+    per round: whoami, one ask while the session is idle between rounds and one while a closing
+    text is held"""
     opencode = program("opencode")
     if not opencode:
         return
     home, env = profile_env("opencode")
-    model = FakeModel(lambda path, request: Text("stub reply from the model"), os.path.join(root, "opencode-model.jsonl")).start()
+    script = Script(whoami_rounds={1}, holds={4})
+    model = FakeModel(script, os.path.join(root, "opencode-model.jsonl")).start()
     config = os.path.join(home, ".config", "opencode")
     os.makedirs(config)
     with open(os.path.join(config, "opencode.json"), "w", encoding="utf-8") as f:
@@ -298,13 +914,58 @@ def spike_opencode():
                                                                     "capabilities": {"tools": True, "input": ["text"],
                                                                                      "output": ["text"]}}}}}}, f)
     code, _, err = run([exe, "setup", "opencode"], env)
-    check("amesh setup opencode succeeds", code == 0, err[-300:])
-    code, out, err = run([opencode, "run", "--model", "stub/stub-model", "--format", "json", "round 1"], env, timeout=180)
-    check("opencode run finishes a turn against the scripted model", code == 0 and "stub reply" in out,
-          f"exit {code}; stdout {out[-300:]}; stderr {err[-400:]}")
-    report("opencode", model)
-    registered = [(peer.get("backend"), peer.get("peer_id")) for peer in peers(env)]
-    check("amesh registers the OpenCode session", any(backend == "opencode" for backend, _ in registered), str(registered))
+    check("opencode: amesh setup succeeds", code == 0, err[-300:])
+    env["OPENCODE_PASSWORD"] = "not-a-real-password"
+    port = free_port()
+    server, _, server_errors = start([opencode, "serve", "--hostname", "127.0.0.1", "--port", str(port)], env)
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and server.poll() is None:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.2)
+    session, peer_id, asks, unfinished = None, None, [], []
+    for number in range(1, 7):
+        argv = [opencode, "run", "--server", url, "--format", "json"] + (["-s", session] if session else []) + [f"round {number}"]
+        process = subprocess.Popen(argv, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        hold = script.holds.get(number)
+        if hold:
+            holding, release = hold
+            if holding.wait(60):
+                asks.append(dict(send_ask(env, peer_id, "busy"), label=f"busy in round {number}"))
+                time.sleep(1.5)
+            release.set()
+        try:
+            out, err = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            end(process)
+            out, err = process.communicate()
+        out, err = out.decode(errors="replace"), err.decode(errors="replace")
+        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        session = session or next((event.get("sessionID") for event in events if event.get("sessionID")), None)
+        if process.returncode != 0 or not closes(number, out):
+            unfinished.append((number, process.returncode, out[-300:], err[-300:]))
+            break
+        if number == 1:
+            peer_id = next((peer.get("peer_id") for peer in peers(env) if peer.get("backend") == "opencode"), None)
+            check("opencode: the session registers with the hub", peer_id is not None, str(peers(env)))
+            check("opencode: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+        if number == 2:
+            asks.append(dict(send_ask(env, peer_id, "idle"), label="while the session is idle"))
+            await_ack(env, asks[-1])
+        if hold and asks:
+            check("opencode: the ask sent while busy is acked inside the same run", "amesh_ack" in out, out[-600:])
+    check("opencode: all six rounds end with the scripted reply", not unfinished,
+          f"{unfinished}; server stderr {b''.join(server_errors)[-300:]}")
+    for ask in asks:
+        await_ack(env, ask)
+    check("opencode: whoami answers with the session's peer id", bool(peer_id) and any(peer_id in output for output in script.outputs),
+          str(script.outputs[:3])[:400])
+    check_asks("opencode", model, script, asks, peer_id, env, 6)
+    end(server)
     model.stop()
     stop_hub(env)
 
@@ -313,13 +974,18 @@ try:
     for host in hosts:
         print(f"---- {host}", flush=True)
         try:
-            {"claude": spike_claude, "codex": spike_codex, "pi": spike_pi, "opencode": spike_opencode}[host]()
+            {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex, "pi": pi_session, "opencode": opencode_session}[host]()
         except Exception as error:  # a spike that breaks reports, and the next host still runs
             check(f"the {host} spike runs to its end", False, repr(error))
 finally:
     for process in started:
         end(process)
-    shutil.rmtree(root, ignore_errors=True)
+    for env in profiles:
+        stop_hub(env)
+    if failures:
+        print(f"kept {root}: each host's model record and amesh state are there")
+    else:
+        shutil.rmtree(root, ignore_errors=True)
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
 sys.exit(1 if failures else 0)
