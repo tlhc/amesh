@@ -184,6 +184,8 @@ def stop_hub(env):
 PEER_MESSAGE = re.compile(r'<peer-message((?:\s+[\w-]+="[^"]*")*)>((?:(?!<peer-message).)*?)</peer-message>', re.S)
 ATTRIBUTE = re.compile(r'([\w-]+)="([^"]*)"')
 PENDING = re.compile(r'Pending asks:\s*(\[.*?\n\])', re.S)
+# the start of the one instruction a list adds for its rows that name an ask by id and sender
+READ_BACK = "Rows that name only a correlation_id and from_peer"
 
 
 def peer_messages(text):
@@ -273,25 +275,33 @@ class Script:
 
     def shown(self, new_text, side, rebuilt=False):
         """the asks this input shows the model, each once, with any second showing noted. The
-        first input after a compaction is the history the host rebuilt, and an ask's own message
-        in it is one the host kept through the compaction, which amesh did not send again"""
+        first turn input after a compaction is the history the host rebuilt: an ask's own message
+        in it is one the host kept through the compaction, which amesh did not send again, and
+        it may be kept once; that input alone may hand an open ask back, once, in a pending list.
+        Any full text after it is a second showing again"""
         forms = {}
+        kept = {}
         for cid, text, form in peer_asks(new_text):
             if rebuilt and form == "message" and cid in self.handled:
+                kept[cid] = kept.get(cid, 0) + 1
                 continue
             forms.setdefault(cid, []).append((text, form))
+        for cid, times in kept.items():
+            if times > 1:
+                self.duplicates.append(f"{cid}'s own message kept {times} times through the compaction")
         fresh = {}
         for cid, shows in forms.items():
             where = "+".join(form for _, form in shows) + (" in a side request" if side else "")
             if len(shows) > 1:
                 self.duplicates.append(f"{cid} shown {len(shows)} times in one input ({where})")
-            if cid in self.restorable and not side:
-                self.restorable.discard(cid)
+            if rebuilt and cid in self.restorable and all(form == "pending" for _, form in shows):
                 self.restored.append(cid)
             elif cid in self.handled:
                 self.duplicates.append(f"{cid} shown again after the model had it ({where})")
             elif not side:
                 fresh[cid] = shows[0][0]
+        if rebuilt:
+            self.restorable = set()
         return fresh
 
     def __call__(self, path, body):
@@ -436,11 +446,10 @@ def snapshot(env):
         return {}
 
 
-def carries_history(host, requests, last_round, first_round, asks, as_message, skip=lambda entry: False):
-    """the last request of round last_round still carries every round since first_round before it
-    and each of asks (once, where it came as a peer message), a summary request left aside"""
-    last = next((entry["body"] for entry in reversed(requests)
-                 if not skip(entry) and f"round {last_round}" in json.dumps(entry["body"])), {})
+def carries_history(host, requests, last_round, first_round, asks, as_message):
+    """the last of requests naming round last_round still carries every round since first_round
+    before it and each of asks (once, where it came as a peer message)"""
+    last = next((entry["body"] for entry in reversed(requests) if f"round {last_round}" in json.dumps(entry["body"])), {})
     history, carried = json.dumps(last), asks_in(last)
     missing = [n for n in range(first_round, last_round) if not re.search(rf"\bround {n}\b", history)]
     kept = [ask["cid"] in asks_seen(last) and (carried.get(ask["cid"]) == 1 or not as_message) for ask in asks]
@@ -449,13 +458,21 @@ def carries_history(host, requests, last_round, first_round, asks, as_message, s
           + (" once" if as_message else ""), not missing and all(kept), f"missing rounds {missing}, asks {carried}")
 
 
+def session_of(env, peer_id):
+    """the session id the hub holds for a peer, from its peer list (the snapshot leaves it out)"""
+    rows = amesh_json(env, "peer", "list")
+    return next((row.get("session_id") for row in rows if isinstance(row, dict) and row.get("peer_id") == peer_id),
+                None) if isinstance(rows, list) else None
+
+
 def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=True, compaction=None):
     """the hub comes to owe the session nothing, each ask reached the model after it was sent, was
     shown to it once and acked once with its own nonce, and the last round still carries every
     earlier one and each ask (once, where it came as a peer message; Codex between exec runs gets
-    them from its hooks' pending lists). A compaction, (its round, when it began, when it ended),
-    splits the history: before it, the compacted round's last request carries what came before;
-    after it, the last round carries what came since"""
+    them from its hooks' pending lists). A compaction splits the history at its requests: of the
+    requests before it, the compacted round's last carries what came before; of the requests
+    after it, the last round's carries what came since. A host keeps old rounds through a
+    compaction, so neither half looks into the other's requests"""
     # a drainer settles a record once it finds its receipt (a steered one on its next beat), so the
     # hub gets a while; anything delivered again meanwhile shows in the checks after it
     deadline = time.monotonic() + 30
@@ -486,12 +503,12 @@ def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=T
     if compaction is None:
         carries_history(host, requests, last_round, 1, asks, as_message)
         return
-    compacted_round, began, ended = compaction
-    summaries = lambda entry: began < entry["time"] <= ended
-    carries_history(host, requests, compacted_round, 1, [ask for ask in asks if ask["sent"] <= began],
-                    as_message, skip=summaries)
-    carries_history(host, requests, last_round, compacted_round + 1, [ask for ask in asks if ask["sent"] > ended],
-                    as_message, skip=summaries)
+    before = [entry for entry in requests if entry["seq"] <= compaction["from_seq"]]
+    after = [entry for entry in requests if entry["seq"] > compaction["to_seq"]]
+    carries_history(host, before, compaction["round"], 1,
+                    [ask for ask in asks if ask["sent"] <= compaction["began"]], as_message)
+    carries_history(host, after, last_round, compaction["round"] + 1,
+                    [ask for ask in asks if ask["sent"] > compaction["began"]], as_message)
 
 
 def send_user(process, text):
@@ -544,27 +561,77 @@ def hook_inputs(peer_id, event):
     return [given for given in inputs if given.get("hook_event_name") == event]
 
 
+def last_seq(model):
+    return max((entry["seq"] for entry in model.requests()), default=0)
+
+
+def pending_rows(text):
+    """every row of every pending-ask list in text, whatever its form"""
+    rows = []
+    for match in PENDING.finditer(text):
+        try:
+            listed = json.loads(match.group(1))
+        except ValueError:
+            continue
+        rows += [row for row in listed if isinstance(row, dict)] if isinstance(listed, list) else []
+    return rows
+
+
+def compaction_begins(model, script):
+    """marks where the model's requests stand as the host starts summarizing"""
+    script.begin_compaction()
+    return {"from_seq": last_seq(model), "began": time.time()}
+
+
+def compaction_ends(compaction, model, script, still_open, compacted_round):
+    """marks where the summary requests end, and lets the asks still open come back once"""
+    script.end_compaction(still_open)
+    return dict(compaction, to_seq=last_seq(model), round=compacted_round)
+
+
 def first_turn_request(model, after):
-    """the body of the first request past seq after that offers tools: a turn's, not a side call's"""
-    return next((entry["body"] for entry in model.requests() if entry["seq"] > after
-                 and isinstance(entry["body"], dict) and offered_tools(entry["body"])), {})
+    """the first request past seq after that offers tools: a turn's, not a side call's"""
+    return next((entry for entry in model.requests() if entry["seq"] > after
+                 and isinstance(entry["body"], dict) and offered_tools(entry["body"])), None)
 
 
-def check_restored(host, model, script, ask, peer_id, compacted_at):
-    """after a compaction the session's first turn request hands back the open ask's text once and
-    the mesh's rules, which the summary left out"""
-    body = first_turn_request(model, compacted_at)
-    text = "\n".join(strings(body))
+def check_named(host, model, ask, after, before):
+    """a reminder between seq after and seq before names the ask put off by its id and sender
+    alone, its text left out, and each list naming asks that way carries the shared instruction
+    for reading them back once (Claude renders a stop's reason twice, so a request can hold the
+    same list twice)"""
+    named = []
+    for entry in model.requests():
+        if not (after < entry["seq"] <= before) or not isinstance(entry["body"], dict):
+            continue
+        text = "\n".join(strings(latest_input(entry["path"], entry["body"])))
+        rows = [row for row in pending_rows(text) if row.get("correlation_id") == ask["cid"]]
+        naming = sum(1 for match in PENDING.finditer(text)
+                     if any(set(row) == {"correlation_id", "from_peer"} for row in pending_rows(match.group(0))))
+        if rows and all(set(row) == {"correlation_id", "from_peer"} for row in rows) \
+                and ask["nonce"] not in text and naming >= 1 and text.count(READ_BACK) == naming:
+            named.append(entry["seq"])
+    check(f"{host}: a reminder names the ask put off by its id and sender alone, with one reading instruction",
+          bool(named), f"no request between {after} and {before} does")
+
+
+def check_restored(host, model, script, ask, peer_id, compaction):
+    """after a compaction the session's first turn request hands the open ask back once, in a
+    pending list, whole and marked as restored, keeps no ask's own message twice, and carries the
+    mesh's rules again: the summary left all of that out"""
+    entry = first_turn_request(model, compaction["to_seq"])
+    body = entry["body"] if entry else {}
+    latest = "\n".join(strings(latest_input(entry["path"], body))) if entry else ""
+    rows = [row for row in pending_rows(latest) if row.get("correlation_id") == ask["cid"] and "text" in row]
     check(f"{host}: the host summarizes its history through the model", script.summaries >= 1)
-    # a host keeps its latest messages whole beside the summary, so the ask's own message may
-    # still be there; the restoring list adds one more copy, which the design accepts
-    print(f"     {host}: the first request after the compaction holds the ask's text "
-          f"{text.count(ask['nonce'])} times", flush=True)
-    check(f"{host}: the first request after the compaction hands the open ask back once",
-          script.restored.count(ask["cid"]) == 1 and ask["nonce"] in text,
-          f"restored {script.restored}, nonce {text.count(ask['nonce'])} times")
-    check(f"{host}: the first request after the compaction carries the mesh's rules again",
-          f"you are {peer_id} in circle" in text, text[-400:])
+    check(f"{host}: the first turn request after the compaction hands the open ask back once, whole and marked restored",
+          len(rows) == 1 and str(rows[0].get("text", "")).strip() == ask["nonce"]
+          and "context restored" in str(rows[0].get("status", "")) and script.restored == [ask["cid"]],
+          f"rows {json.dumps(rows)[:300]}; restored {script.restored}")
+    kept = {cid: times for cid, times in asks_in(body).items() if times > 1}
+    check(f"{host}: the first turn request after the compaction keeps no ask's own message twice", not kept, str(kept))
+    check(f"{host}: the first turn request after the compaction carries the mesh's rules again",
+          f"you are {peer_id} in circle" in "\n".join(strings(body)), latest[-400:])
 
 
 def quit_claude(process):
@@ -590,7 +657,7 @@ def claude_session():
         return
     model, process, events, errors = host
     result = lambda event: event.get("type") == "result"
-    asks, unfinished, compacted_at, compaction = [], [], None, None
+    asks, unfinished, compaction = [], [], None
 
     def acked_at(ask):
         """waits for the hub to close the ask, then returns where the model's ack of it is"""
@@ -628,25 +695,23 @@ def claude_session():
             check("claude: an ask to an idle session is acked in a turn of its own",
                   at is not None and at > end_at and events.wait(result, after=at, seconds=60) is not None)
         if number == 7:
-            deferred = dict(send_ask(env, "l2-claude", "defer"), label="put off to the next round")
+            deferred = dict(send_ask(env, "l2-claude", "defer"), label="put off to the next round", after=last_seq(model))
             asks.append(deferred)
             started_at = events.wait(lambda event: event.get("type") == "assistant"
                                      and deferred["cid"] in json.dumps(event), after=end_at, seconds=60)
-            check("claude: an ask the model puts off ends its turn open", started_at is not None
-                  and events.wait(result, after=started_at, seconds=60) is not None)
+            ended_at = events.wait(result, after=started_at, seconds=60) if started_at is not None else None
+            look = amesh_json(env, "peer", "wait", deferred["cid"], "--timeout-seconds", "0")
+            check("claude: an ask the model puts off ends its turn open", ended_at is not None and look.get("open") is True,
+                  json.dumps(look)[:300])
             # the user compacts while the ask is still open, and the summary drops it
-            compact_began = time.time()
-            script.begin_compaction()
+            compaction = compaction_begins(model, script)
             compact_at = events.drain()
             send_user(process, "/compact")
             boundary = events.wait(lambda event: event.get("type") == "system"
                                    and event.get("subtype") == "compact_boundary", after=compact_at, seconds=90)
-            if boundary is not None:
-                events.wait(result, after=boundary, seconds=30)
-            script.end_compaction([deferred["cid"]])
-            compacted_at = max((entry["seq"] for entry in model.requests()), default=0)
-            compaction = (7, compact_began, time.time())
-            check("claude: /compact compacts the session", boundary is not None,
+            done = events.wait(result, after=boundary, seconds=30) if boundary is not None else None
+            compaction = compaction_ends(compaction, model, script, [deferred["cid"]], 7)
+            check("claude: /compact compacts the session and ends its command", boundary is not None and done is not None,
                   str([(event.get("type"), event.get("subtype")) for event in events.seen[compact_at:]][:12]))
         if busy:
             at = acked_at(busy)
@@ -666,18 +731,14 @@ def claude_session():
     for ask in asks:
         if "result" not in ask:
             await_ack(env, ask)
-    deferred = next(ask for ask in asks if ask["label"] == "put off to the next round")
-    reminded = [entry["seq"] for entry in model.requests() if isinstance(entry["body"], dict)
-                and deferred["cid"] in "\n".join(strings(latest_input(entry["path"], entry["body"])))
-                and deferred["nonce"] not in "\n".join(strings(latest_input(entry["path"], entry["body"])))]
-    check("claude: a reminder names the ask put off without its text", bool(reminded),
-          "no request carries its id alone")
-    if compacted_at is not None:
+    if compaction is not None:
+        deferred = next(ask for ask in asks if ask["label"] == "put off to the next round")
+        check_named("claude", model, deferred, deferred["after"], compaction["from_seq"])
         starts = [given for given in hook_inputs("l2-claude", "SessionStart") if given.get("source") == "compact"]
         check("claude: the compaction runs SessionStart with source compact in the session's own id",
               len(starts) == 1 and starts[0].get("session_id") in sessions,
               f"{[(given.get('source'), given.get('session_id')) for given in hook_inputs('l2-claude', 'SessionStart')]}; sessions {sessions}")
-        check_restored("claude", model, script, deferred, "l2-claude", compacted_at)
+        check_restored("claude", model, script, deferred, "l2-claude", compaction)
     prompts = prompts_of("l2-claude")
     unprompted = [ask["label"] for ask in asks if not any(f'correlation-id="{ask["cid"]}"' in prompt for prompt in prompts)]
     check("claude: each ask reached the model as the prompt of a UserPromptSubmit", not unprompted,
@@ -941,7 +1002,7 @@ def codex_live_session():
         return
     model, server, server_errors, client, thread = host
     completed = lambda message: message.get("method") == "turn/completed"
-    asks, unfinished, compacted_at, compaction = [], [], None, None
+    asks, unfinished, compaction = [], [], None
 
     def turn_text(start, end):
         return json.dumps(client.seen[start:end + 1])
@@ -973,7 +1034,7 @@ def codex_live_session():
             check("codex live: the ask sent while busy is acked inside the same turn",
                   "amesh_ack" in turn_text(sent_at, end_at) and asks[-1]["cid"] in turn_text(sent_at, end_at))
         if number == 5:
-            deferred = dict(send_ask(env, "l2-codex-live", "defer"), label="put off to the next round")
+            deferred = dict(send_ask(env, "l2-codex-live", "defer"), label="put off to the next round", after=last_seq(model))
             asks.append(deferred)
             started_at = client.wait(lambda message: message.get("method") == "turn/started", after=end_at + 1, seconds=60)
             done_at = client.wait(completed, after=started_at) if started_at is not None else None
@@ -981,19 +1042,21 @@ def codex_live_session():
             check("codex live: an ask the model puts off ends its turn open", done_at is not None and look.get("open") is True,
                   json.dumps(look)[:300])
             # the user compacts the thread while the ask is still open, and the summary drops it
-            compact_began = time.time()
-            script.begin_compaction()
+            session = session_of(env, "l2-codex-live")
+            compaction = compaction_begins(model, script)
             compact_seen = len(client.seen)
             answer = client.request("thread/compact/start", {"threadId": thread})
-            compacted = client.wait(lambda message: "contextCompaction" in json.dumps(message)
-                                    and message.get("method") == "item/completed", after=compact_seen, seconds=90)
-            if compacted is not None:
-                client.wait(completed, after=compact_seen, seconds=30)
-            script.end_compaction([deferred["cid"]])
-            compacted_at = max((entry["seq"] for entry in model.requests()), default=0)
-            compaction = (5, compact_began, time.time())
-            check("codex live: thread/compact/start compacts the thread", "result" in answer and compacted is not None,
+            on_thread = lambda message: thread in json.dumps(message.get("params") or {})
+            compacted = client.wait(lambda message: message.get("method") == "item/completed" and on_thread(message)
+                                    and "contextCompaction" in json.dumps(message), after=compact_seen, seconds=90)
+            finished = client.wait(lambda message: completed(message) and on_thread(message),
+                                   after=compacted, seconds=30) if compacted is not None else None
+            compaction = compaction_ends(compaction, model, script, [deferred["cid"]], 5)
+            check("codex live: thread/compact/start compacts the thread and ends its turn",
+                  "result" in answer and compacted is not None and finished is not None,
                   f"{str(answer)[:200]}; {[message.get('method') for message in client.seen[compact_seen:]][:16]}")
+            check("codex live: the session stays the one the hub holds through the compaction",
+                  session is not None and session_of(env, "l2-codex-live") == session, str(session))
     check("codex live: all six rounds end with the scripted reply", not unfinished,
           f"rounds {unfinished}; last messages {[m.get('method') for m in client.seen[-10:]]}; "
           f"server stderr {b''.join(server_errors)[-300:]}")
@@ -1001,13 +1064,9 @@ def codex_live_session():
         await_ack(env, ask)
     check("codex live: whoami answers with the session's peer id",
           any("l2-codex-live" in output for output in script.outputs), str(script.outputs[:3])[:400])
-    if compacted_at is not None:
-        reminded = [entry["seq"] for entry in model.requests() if isinstance(entry["body"], dict)
-                    and deferred["cid"] in "\n".join(strings(latest_input(entry["path"], entry["body"])))
-                    and deferred["nonce"] not in "\n".join(strings(latest_input(entry["path"], entry["body"])))]
-        check("codex live: a reminder names the ask put off without its text", bool(reminded),
-              "no request carries its id alone")
-        check_restored("codex live", model, script, deferred, "l2-codex-live", compacted_at)
+    if compaction is not None:
+        check_named("codex live", model, deferred, deferred["after"], compaction["from_seq"])
+        check_restored("codex live", model, script, deferred, "l2-codex-live", compaction)
     check_asks("codex live", model, script, asks, "l2-codex-live", env, 6, compaction=compaction)
     end(client.process)
     end(server)
@@ -1102,7 +1161,7 @@ def pi_session():
                                     "--session-dir", os.path.join(home, "pi-sessions")], env)
     events = Events(lines)
     settled = lambda event: event.get("type") == "agent_settled"
-    asks, unsettled, compacted_at, compaction = [], [], None, None
+    asks, unsettled, compaction = [], [], None
     for number in range(1, 21):
         prompt_at = len(events.seen)
         process.stdin.write((json.dumps({"id": f"req-{number}", "type": "prompt", "message": f"round {number}"}) + "\n").encode())
@@ -1138,7 +1197,7 @@ def pi_session():
             if run_at is not None:
                 events.wait(settled, after=run_at, seconds=90)
         if number == 12:
-            deferred = dict(send_ask(env, "l2-pi", "defer"), label="put off to the next round")
+            deferred = dict(send_ask(env, "l2-pi", "defer"), label="put off to the next round", after=last_seq(model))
             asks.append(deferred)
             run_at = events.wait(lambda event: event.get("type") == "agent_start", after=end_at + 1, seconds=60)
             done_at = events.wait(settled, after=run_at, seconds=90) if run_at is not None else None
@@ -1146,31 +1205,28 @@ def pi_session():
             check("pi: an ask the model puts off ends its run open", done_at is not None and look.get("open") is True,
                   json.dumps(look)[:300])
             # the user compacts the session while the ask is still open, and the summary drops it
-            compact_began = time.time()
-            script.begin_compaction()
+            session = session_of(env, "l2-pi")
+            compaction = compaction_begins(model, script)
             compact_at = len(events.seen)
             process.stdin.write((json.dumps({"id": "compact-1", "type": "compact"}) + "\n").encode())
             process.stdin.flush()
-            answer_at = events.wait(lambda event: event.get("type") == "response" and event.get("command") == "compact",
-                                    after=compact_at, seconds=90)
+            answer_at = events.wait(lambda event: event.get("type") == "response" and event.get("command") == "compact"
+                                    and event.get("id") == "compact-1", after=compact_at, seconds=90)
             answer = events.seen[answer_at] if answer_at is not None else {}
-            script.end_compaction([deferred["cid"]])
-            compacted_at = max((entry["seq"] for entry in model.requests()), default=0)
-            compaction = (12, compact_began, time.time())
+            compaction = compaction_ends(compaction, model, script, [deferred["cid"]], 12)
             check("pi: compact compacts the session", answer.get("success") is True,
                   f"{json.dumps(answer)[:300]}; {[event.get('type') for event in events.seen[compact_at:]][:16]}")
+            check("pi: the session stays the one the hub holds through the compaction",
+                  session is not None and session_of(env, "l2-pi") == session, str(session))
     check("pi: all twenty rounds settle with the scripted reply", not unsettled,
           f"rounds {unsettled}; last events {[event.get('type') for event in events.seen[-12:]]}; stderr {b''.join(errors)[-300:]}")
     for ask in asks:
         await_ack(env, ask)
     check("pi: whoami answers with the session's peer id", sum("l2-pi" in output for output in script.outputs) >= 2,
           str(script.outputs[:3])[:400])
-    if compacted_at is not None:
-        reminded = [entry["seq"] for entry in model.requests() if isinstance(entry["body"], dict)
-                    and deferred["cid"] in "\n".join(strings(latest_input(entry["path"], entry["body"])))
-                    and deferred["nonce"] not in "\n".join(strings(latest_input(entry["path"], entry["body"])))]
-        check("pi: a reminder names the ask put off without its text", bool(reminded), "no request carries its id alone")
-        check_restored("pi", model, script, deferred, "l2-pi", compacted_at)
+    if compaction is not None:
+        check_named("pi", model, deferred, deferred["after"], compaction["from_seq"])
+        check_restored("pi", model, script, deferred, "l2-pi", compaction)
     check_asks("pi", model, script, asks, "l2-pi", env, 20, compaction=compaction)
     process.stdin.close()
     end(process)
