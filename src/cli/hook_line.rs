@@ -133,11 +133,16 @@ fn fits(words: &[String], subcommand: &str, backend: Backend) -> bool {
         && words == amesh_words(subcommand, backend, peer_id).as_slice()
 }
 
+/* the program an amesh handler for this event and host runs, as some amesh wrote it */
+pub(super) fn amesh_program(handler: &Value, subcommand: &str, backend: Backend) -> Option<String> {
+    parts(handler, backend).and_then(|(program, words)| {
+        (is_amesh_program(&program) && fits(&words, subcommand, backend)).then_some(program)
+    })
+}
+
 /* whether a handler is amesh's hook for this event and host, as some amesh wrote it */
 pub(super) fn is_amesh(handler: &Value, subcommand: &str, backend: Backend) -> bool {
-    parts(handler, backend).is_some_and(|(program, words)| {
-        is_amesh_program(&program) && fits(&words, subcommand, backend)
-    })
+    amesh_program(handler, subcommand, backend).is_some()
 }
 
 /* The command a handler runs from now on, when it is amesh's hook for this event as the amesh
