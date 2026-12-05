@@ -84,6 +84,7 @@ env["AMESH_BIND"] = bind
 env["AMESH_HUB_START_SECS"] = "20"
 env["CODEX_HOME"] = codex_home
 env["CODEX_THREAD_ID"] = thread_id
+probe_text = "transport probe: deliver me to an App Server thread"
 drainer_id = "codex-transport"
 sender_id = "codex-sender"
 log_paths = {}
@@ -131,6 +132,16 @@ def post(path, body):
 def hub_ok():
     answer = health()
     return bool(answer and answer.get("ok"))
+
+
+def peer_view(peer_id):
+    """the hub's own row for a peer: acks is the recv claim, queued the records it still owes"""
+    snapshot = get("/snapshot") or {}
+    for field in ("peers", "roster"):
+        for row in snapshot.get(field) or []:
+            if row.get("peer_id") == peer_id:
+                return row
+    return None
 
 
 def amesh(*args, timeout=60):
@@ -285,6 +296,7 @@ check("the codex command is on PATH", codex_bin is not None,
 sock = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
 drainer = None
 server = None
+notified = False
 try:
     if codex_bin:
         native_bin, native_env = codex_native(codex_bin)
@@ -311,13 +323,17 @@ try:
                   p.get("peer_id") == drainer_id and p.get("status") == "online"
                   for p in (get("/peers") or [])
               ), 30) is not None)
+        check("the drainer claims recv",
+              wait_for("acks", lambda: (peer_view(drainer_id) or {}).get("acks") is True, 30) is not None,
+              "the drainer is online but the hub never marked its connection as taking records")
 
     code, out, err = amesh("peer", "register", "--name", "codex-sender", "--backend", "pi", "--peer-id", sender_id, "--path", work)
     check("a sender registers", code == 0, err[-300:])
 
     if not failures:
-        post("/notify", {"from_peer": sender_id, "to_peer": drainer_id,
-                         "message": "transport probe: deliver me to an App Server thread"})
+        answer = post("/notify", {"from_peer": sender_id, "to_peer": drainer_id, "message": probe_text})
+        notified = "error" not in answer
+        check("the hub takes the notify", notified, str(answer)[:300])
 
         def not_loaded():
             return f"trusted thread {thread_id} is not loaded" in read_log("drainer")
@@ -326,6 +342,15 @@ try:
             check("the drainer reaches the App Server and names its unloaded thread",
                   wait_for("line", not_loaded, 40) is not None,
                   f"the line never appeared; drainer stderr: {read_log('drainer')[-500:]}")
+            # the thread is not loaded, so nothing was delivered. Keeping the recv claim is what
+            # makes the queue below readable: acks true says the drainer is still there, queued
+            # one says it has not acknowledged a record it could not hand over.
+            check("the drainer keeps claiming recv while the thread is unloaded",
+                  (peer_view(drainer_id) or {}).get("acks") is True,
+                  "acks went false, so a queue below could not tell 'not delivered' from 'nobody is claiming'")
+            check("the undelivered record is still owed",
+                  wait_for("queued", lambda: (peer_view(drainer_id) or {}).get("queued") == 1, 15) is not None,
+                  f"queued reads {(peer_view(drainer_id) or {}).get('queued')}: an ack here loses the record")
         else:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline and not not_loaded():
@@ -348,6 +373,18 @@ finally:
     notes = []
     if drainer is not None:
         stop(drainer, "drainer", notes)
+    if notified and expect == "transport":
+        check("the drainer's recv claim is gone with it",
+              wait_for("acks", lambda: not (peer_view(drainer_id) or {}).get("acks", False), 15) is not None,
+              "acks stayed true after the drainer stopped")
+        code, out, err = amesh("peer", "asks", "--peer-id", drainer_id)
+        try:
+            inbox = (json.loads(out) or {}).get("inbox") or []
+        except ValueError:
+            inbox = []
+        check("the record the App Server never took is claimable again",
+              any(probe_text in json.dumps(row) for row in inbox),
+              f"exit {code}, inbox {len(inbox)}: {err[-200:]}")
     if server is not None:
         stop(server, "app-server", notes)
     pid = listening_pid()
