@@ -61,14 +61,28 @@ async fn receipt_streams() -> (
     impl std::io::Read + std::io::Write + Send,
 ) {
     use socket2::{Domain, SockAddr, Socket, Type};
+    struct SocketPath(std::path::PathBuf);
+    impl Drop for SocketPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let path = std::env::temp_dir().join(format!("ar-{}.sock", uuid::Uuid::new_v4().simple()));
+    let length = path
+        .to_str()
+        .unwrap_or_else(|| panic!("Windows AF_UNIX test socket path is not UTF-8: {path:?}"))
+        .len();
+    assert!(
+        length < 108,
+        "Windows AF_UNIX test socket path is too long ({length} bytes, maximum 107): {path:?}"
+    );
+    let path = SocketPath(path);
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-    listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+    listener.bind(&SockAddr::unix(&path.0).unwrap()).unwrap();
     listener.listen(1).unwrap();
-    let client = crate::sys::connect_local(&path).await.unwrap();
+    let client = crate::sys::connect_local(&path.0).await.unwrap();
     let (server, _) = listener.accept().unwrap();
-    drop(listener);
-    let _ = std::fs::remove_file(path);
     (client, server)
 }
 

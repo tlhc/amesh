@@ -215,6 +215,8 @@ impl CodexDelivery {
             (turns, next.is_none())
         };
         let latest = turns.first().and_then(turn_id);
+        /* keep fresh submissions' shared turn through history lag; this is an optimization,
+        since submit refreshes ended turns and retries a stale steer on -32600. */
         if !found_only
             && ids.iter().all(|(_, id)| now >= self.pending[id].retry_after)
             && latest != sink.active_turn.as_deref()
