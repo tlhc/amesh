@@ -3030,7 +3030,6 @@ fn set_toml(document: &mut DocumentMut, path: &[&str], value: toml_edit::Item) -
 /* the whole message is ready before the connection opens: Claude Code closes one that has
 not sent a complete first line in time */
 async fn inject_claude_inbox(socket: &str, token: Option<&str>, text: &str) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
     let mut message = Vec::new();
     if let Some(token) = token.filter(|value| !value.is_empty()) {
         serde_json::to_writer(&mut message, &json!({"type": "auth", "token": token}))?;
@@ -3041,13 +3040,7 @@ async fn inject_claude_inbox(socket: &str, token: Option<&str>, text: &str) -> i
         &json!({"type": "user", "message": {"role": "user", "content": text}}),
     )?;
     message.push(b'\n');
-    let send = async {
-        let mut conn = crate::sys::connect_local(claude_inbox_path(socket)).await?;
-        conn.write_all(&message).await
-    };
-    tokio::time::timeout(Duration::from_secs(2), send)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the inbox took longer than 2 s"))?
+    crate::sys::send_local(claude_inbox_path(socket), message, Duration::from_secs(2)).await
 }
 
 fn claude_inbox_socket() -> Option<String> {

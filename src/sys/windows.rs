@@ -11,16 +11,17 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
+use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
-    ERROR_SEM_TIMEOUT, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME,
-    WAIT_OBJECT_0,
+    SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FILETIME, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, FILE_APPEND_DATA, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_WRITE_DATA, SYNCHRONIZE,
+    FileIdInfo, GetFileInformationByHandleEx, WriteFile, FILE_APPEND_DATA, FILE_FLAG_OVERLAPPED,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA, SECURITY_IDENTIFICATION, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -30,13 +31,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /* the user's profile directory: USERPROFILE, else the one Windows keeps for the account */
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -119,7 +121,7 @@ pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>>
     }
 }
 
-/* a stream to a local host: Claude Code's inbox is a named pipe here */
+/* a stream to a local host; the Codex App Server socket is reached in a later step */
 pub(crate) type LocalStream = Box<dyn LocalIo>;
 
 pub(crate) trait LocalIo:
@@ -136,22 +138,105 @@ fn is_pipe(path: &Path) -> bool {
         .starts_with(r"\\.\pipe\")
 }
 
-/* a pipe whose every instance is taken opens another soon after; the caller bounds the wait */
-pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
+pub(crate) async fn connect_local(_: &Path) -> io::Result<LocalStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the Codex app-server socket is not supported on Windows yet",
+    ))
+}
+
+/* One whole message to Claude Code's inbox pipe, sent once Windows has finished the write.
+tokio reports an overlapped pipe write as done when it is only queued, and a failure after
+that goes unseen once the pipe is closed. At the limit a write still running is cancelled,
+and the cancellation is waited for, which can take a little longer, so nothing keeps
+writing behind the caller. Only a pipe is opened: a plain file there would take the write */
+pub(crate) async fn send_local(path: &Path, message: Vec<u8>, limit: Duration) -> io::Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || send_pipe(&path, &message, limit))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn send_pipe(path: &Path, message: &[u8], limit: Duration) -> io::Result<()> {
     if !is_pipe(path) {
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the Codex app-server socket is not supported on Windows yet",
+            io::ErrorKind::InvalidInput,
+            "the inbox is not a named pipe",
         ));
     }
-    loop {
-        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+    let deadline = Instant::now() + limit;
+    let left = || {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        u32::try_from(left).unwrap_or(u32::MAX)
+    };
+    let too_long = || io::Error::new(io::ErrorKind::TimedOut, "the inbox pipe took too long");
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    /* a pipe whose every instance is taken opens another soon after */
+    let pipe = loop {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path)
+        {
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let wait = left();
+                if wait == 0 {
+                    return Err(too_long());
+                }
+                if unsafe { WaitNamedPipeW(name.as_ptr(), wait) } == 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                        return Err(too_long());
+                    }
+                    return Err(error);
+                }
             }
-            result => return Ok(Box::new(result?)),
+            result => break result?,
+        }
+    };
+    let length =
+        u32::try_from(message.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event.as_raw_handle();
+    let handle = pipe.as_raw_handle();
+    let done = unsafe {
+        WriteFile(
+            handle,
+            message.as_ptr(),
+            length,
+            std::ptr::null_mut(),
+            &mut overlapped,
+        )
+    };
+    if done == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(error);
+        }
+        if unsafe { WaitForSingleObject(overlapped.hEvent, left()) } != WAIT_OBJECT_0 {
+            unsafe { CancelIoEx(handle, &overlapped) };
         }
     }
+    let mut written = 0;
+    if unsafe { GetOverlappedResult(handle, &overlapped, &mut written, 1) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+            return Err(too_long());
+        }
+        return Err(error);
+    }
+    if written != length {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    Ok(())
 }
 
 /* whether anything is at the name a local endpoint goes by. Opening a pipe takes one of its

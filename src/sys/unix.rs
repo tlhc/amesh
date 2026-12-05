@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
+use std::time::Duration;
 
 /* the user's home directory, as the environment names it */
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -39,6 +40,18 @@ pub(crate) type LocalStream = tokio::net::UnixStream;
 
 pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
+}
+
+/* one whole message to a local host, sent once the kernel has taken all of it */
+pub(crate) async fn send_local(path: &Path, message: Vec<u8>, limit: Duration) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let send = async {
+        let mut conn = connect_local(path).await?;
+        conn.write_all(&message).await
+    };
+    tokio::time::timeout(limit, send)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the local host took too long"))?
 }
 
 /* whether anything is at the name a local endpoint goes by */
