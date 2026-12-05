@@ -2854,7 +2854,13 @@ pub(super) enum SessionStartTrigger {
 /* Hands a group the compact source, and only a group whose handlers all belong to the
 installation this upgrade moves: a group that another program's or another installation's hook
 shares runs on this trigger too, and its approval named that trigger. A group with no trigger
-already takes every source, so nothing changes there */
+already takes every source, so nothing changes there, and a group this installation has no hook
+in is not amesh's to move at all.
+
+Whose handler it is reads off the program's file name, so an installation whose command is a
+renamed link to amesh, or is spelled so its file name no longer reads as amesh's, stays out of
+reach: this upgrade does not move that handler and does not hand its group a new trigger. That
+lies outside amesh's file naming, and neither this function nor the move widens it */
 pub(super) fn take_compact_source(
     group: &mut Value,
     owned: &impl Fn(&str) -> bool,
@@ -2862,15 +2868,15 @@ pub(super) fn take_compact_source(
     let Some(handlers) = group["hooks"].as_array() else {
         return SessionStartTrigger::Absent;
     };
-    let mine: Vec<Option<String>> = handlers
+    let mine = handlers
         .iter()
-        .map(|handler| hook_line::amesh_program(handler, "session", Backend::Codex))
-        .collect();
-    let amesh = mine.iter().filter(|program| program.is_some()).count();
-    if amesh == 0 {
+        .filter_map(|handler| hook_line::amesh_program(handler, "session", Backend::Codex))
+        .filter(|program| owned(program))
+        .count();
+    if mine == 0 {
         return SessionStartTrigger::Absent;
     }
-    if amesh != handlers.len() || mine.iter().flatten().any(|program| !owned(program)) {
+    if mine != handlers.len() {
         return SessionStartTrigger::Shared;
     }
     match group.get("matcher").and_then(Value::as_str) {

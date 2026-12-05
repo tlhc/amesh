@@ -4571,6 +4571,11 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !stderr.contains("also holds a hook of another program"),
+        "a group of another installation alone is not amesh's to move: {stderr}"
+    );
     let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     let group = &after["hooks"]["SessionStart"][0];
     assert_eq!(group["matcher"], json!("startup|resume|clear|compact"), "{after}");
@@ -4651,6 +4656,11 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("also holds a hook of another program"),
+        "the shared group is named, so its trigger stays as it is: {stderr}"
+    );
     let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     let group_after = &after["hooks"]["SessionStart"][0];
     assert_eq!(group_after["matcher"], json!(old), "{after}");
@@ -4670,6 +4680,76 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
         Some(trust(&moved_handler, old).as_str()),
         "{config}"
     );
+}
+
+/* An upgrade that moves one installation and rewrites no trust record leaves the config file
+untouched: the other installation's approved hash is the same hash after the group keeps its
+trigger, and writing it back would rewrite a file amesh has no business changing */
+#[test]
+fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let config_path = codex.join("config.toml");
+    let amesh = |program: &str| {
+        json!({"type": "command", "command": format!("'{}' hook session --backend=codex", program), "timeout": 10})
+    };
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity = json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let group = json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), amesh("/other dir/amesh")]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
+    )
+    .unwrap();
+    /* only the other installation's record exists, and it carries the quoting and the comment a
+    person wrote; the moved handler has none */
+    let key = format!("{}:session_start:0:1", hooks_path.display());
+    let written = format!(
+        "# edited by hand\n\n[hooks.state.\"{key}\"]\ntrusted_hash = '{}'  # approved\n",
+        trust(&group["hooks"][1], old)
+    );
+    fs::write(&config_path, &written).unwrap();
+    let before = fs::metadata(&config_path).unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), written);
+    let after = fs::metadata(&config_path).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap(), "written back");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.ino(), before.ino(), "written back through a new file");
+    }
+    let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group_after = &hooks["hooks"]["SessionStart"][0];
+    assert_eq!(group_after["matcher"], json!(old), "{hooks}");
+    assert_eq!(
+        group_after["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{hooks}"
+    );
+    assert_eq!(group_after["hooks"][1], group["hooks"][1], "{hooks}");
 }
 
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
