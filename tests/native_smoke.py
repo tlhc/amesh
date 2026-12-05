@@ -2,11 +2,13 @@
 
 usage: python tests/native_smoke.py <path to amesh or amesh.exe>
 
-It gives the run a home of its own (USERPROFILE on Windows, HOME elsewhere), a port of its
-own and a working directory with a non-ASCII name, then checks what a first agent on a fresh
-machine relies on: a hub started by a short-lived client outlives it, its log is cut once it
-is over the cap, its state lands under that home, MCP answers, and a peer, a status and an
-attachment go through. Exit status 0 when every check holds.
+The run copies the binary into a directory of its own and gives it a home of its own
+(USERPROFILE on Windows, HOME elsewhere), a port of its own and a working directory with a
+non-ASCII name. It then checks what a first agent on a fresh machine relies on: a hub started
+by a short-lived client outlives it, and the client's output still ends when the client does;
+the hub cuts its log once it is over the cap and keeps its state under that home; MCP, a
+status, a peer and an attachment go through. Commands write to files, so a child that holds
+an output open cannot keep this script waiting. Exit status 0 when every check holds.
 """
 import json
 import os
@@ -15,10 +17,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
-exe = os.path.abspath(sys.argv[1])
 windows = os.name == "nt"
 failures = []
 
@@ -36,6 +38,8 @@ def free_port():
 
 
 root = tempfile.mkdtemp(prefix="amesh-smoke-")
+exe = os.path.join(root, os.path.basename(sys.argv[1]))
+shutil.copy2(sys.argv[1], exe)
 home = os.path.join(root, "home")
 work = os.path.join(root, "工作区")
 os.makedirs(home)
@@ -49,8 +53,20 @@ env["AMESH_BIND"] = bind
 env["AMESH_HUB_START_SECS"] = "20"
 
 
-def amesh(*args, stdin=None, timeout=60):
-    return subprocess.run([exe, *args], input=stdin, capture_output=True, env=env, cwd=work, timeout=timeout)
+def amesh(*args, timeout=60):
+    out_path, err_path = os.path.join(root, "out.txt"), os.path.join(root, "err.txt")
+    with open(out_path, "wb") as out, open(err_path, "wb") as err:
+        process = subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, cwd=work)
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = None
+    with open(out_path, "rb") as f:
+        stdout = f.read()
+    with open(err_path, "rb") as f:
+        stderr = f.read().decode(errors="replace")
+    return code, stdout, stderr
 
 
 def health():
@@ -74,19 +90,25 @@ def listening_pid():
 
 
 def program_of(pid):
-    """the program file of a process, to tell this run's hub from whatever else took the port"""
+    """the program file a process runs: this run's copy of the binary is in a directory no other
+    run uses, and the directory has no space, so the first word of a Unix command line is it"""
     if windows:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).Path"],
                              capture_output=True, text=True).stdout.strip()
-        return os.path.normcase(os.path.abspath(out)) if out else None
-    out = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout.split()
-    return os.path.abspath(out[0]) if out else None
+    else:
+        words = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout.split()
+        out = words[0] if words else ""
+    return out or None
+
+
+def same_file(a, b):
+    """one file under two spellings: the runner's TEMP is an 8.3 short name and macOS's
+    /var is a link, while a process reports the long, resolved path"""
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def file_system(path):
     """the file system a path lives on, as Windows names it; the runners' drives are not all NTFS"""
-    if not windows:
-        return None
     import ctypes
     name = ctypes.create_unicode_buffer(64)
     drive = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
@@ -109,18 +131,36 @@ try:
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
-    feed = "".join(json.dumps(r) + "\n" for r in requests).encode()
     started = time.monotonic()
-    mcp = amesh("mcp", stdin=feed)
+    with open(os.path.join(root, "mcp-err.txt"), "wb") as err:
+        mcp = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env, cwd=work)
+        lines = []
+
+        def collect():
+            for line in mcp.stdout:
+                lines.append(line)
+
+        reader = threading.Thread(target=collect, daemon=True)
+        reader.start()
+        mcp.stdin.write("".join(json.dumps(r) + "\n" for r in requests).encode())
+        mcp.stdin.close()
+        try:
+            code = mcp.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            mcp.kill()
+            code = None
+    check("mcp exits once its input ends", code == 0, f"exit {code}")
+    reader.join(timeout=10)
+    check("mcp's output ends when mcp does", not reader.is_alive(),
+          "still open 10 s after mcp exited: a process it started holds it")
     replies = {}
-    for line in mcp.stdout.decode(errors="replace").splitlines():
+    for line in lines:
         try:
             reply = json.loads(line)
         except ValueError:
             continue
         if "id" in reply:
             replies[reply["id"]] = reply
-    check("mcp exits once its input ends", mcp.returncode == 0, mcp.stderr.decode(errors="replace")[-400:])
     check("mcp answers initialize", "result" in replies.get(1, {}), str(replies.get(1))[:300])
     tools = replies.get(2, {}).get("result", {}).get("tools", [])
     check("mcp lists its tools", any(t.get("name") == "amesh_whoami" for t in tools), f"{len(tools)} tools")
@@ -130,39 +170,38 @@ try:
     check("the hub cut the log that was over its cap", os.path.getsize(log) < 1_000_000, f"{os.path.getsize(log)} bytes")
     check("the state lands under the home", os.path.exists(os.path.join(state_dir, "state.db")), os.listdir(state_dir))
 
-    status = amesh("status")
+    code, out, err = amesh("status")
     try:
-        daemon = json.loads(status.stdout)["daemon"]
+        daemon = json.loads(out)["daemon"]
     except (ValueError, KeyError):
         daemon = {}
-    check("status reaches the hub", status.returncode == 0 and daemon.get("ok") is True, status.stderr.decode(errors="replace")[-300:])
+    check("status reaches the hub", code == 0 and daemon.get("ok") is True, err[-300:])
 
-    register = amesh("peer", "register", "--name", "smoke", "--backend", "pi", "--peer-id", "smoke-1", "--path", work)
-    check("a peer registers", register.returncode == 0, register.stderr.decode(errors="replace")[-300:])
-    listed = amesh("peer", "list")
+    code, out, err = amesh("peer", "register", "--name", "smoke", "--backend", "pi", "--peer-id", "smoke-1", "--path", work)
+    check("a peer registers", code == 0, err[-300:])
+    code, out, err = amesh("peer", "list")
     try:
-        peers = json.loads(listed.stdout)
+        peers = json.loads(out)
     except ValueError:
         peers = []
-    check("the peer is listed", any(p.get("peer_id") == "smoke-1" for p in peers), listed.stdout[:300])
+    check("the peer is listed", any(p.get("peer_id") == "smoke-1" for p in peers), out[:300])
 
     blob = bytes(range(256)) * 4 + b"tail"
     upload = os.path.join(work, "附件.bin")
     with open(upload, "wb") as f:
         f.write(blob)
-    attach = amesh("peer", "attach", upload)
+    code, out, err = amesh("peer", "attach", upload)
     try:
-        stored = json.loads(attach.stdout)["path"]
+        stored = json.loads(out)["path"]
         with open(stored, "rb") as f:
             same = f.read() == blob
     except (ValueError, KeyError, OSError) as error:
         same, stored = False, str(error)
-    check("an attachment arrives byte for byte", attach.returncode == 0 and same, f"{stored} {attach.stderr.decode(errors='replace')[-300:]}")
+    check("an attachment arrives byte for byte", code == 0 and same, f"{stored} {err[-300:]}")
 finally:
     pid = listening_pid()
     program = program_of(pid) if pid else None
-    mine = os.path.normcase(exe) if windows else exe
-    if pid and program == mine:
+    if pid and program and same_file(program, exe):
         if windows:
             subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
         else:

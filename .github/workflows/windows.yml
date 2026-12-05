@@ -1,15 +1,16 @@
 name: windows (temporary)
 
-# Runs only for the temporary branch that carries the Windows port. ci.yml and release.yml
-# stay untouched: neither is triggered by a push to this branch.
+# Runs only for the temporary branches that carry the Windows port. ci.yml and release.yml
+# stay untouched: neither is triggered by a push to these branches.
 on:
   push:
-    branches: [tmp/windows-ci]
+    branches: [tmp/windows-ci, tmp/windows-ci-neg]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -21,4 +22,5 @@ jobs:
       - name: Clippy on Windows
         run: cargo clippy --locked --bins -- -D warnings
       - name: Smoke run of amesh.exe
+        timeout-minutes: 5
         run: python tests/native_smoke.py target\debug\amesh.exe
