@@ -4961,7 +4961,10 @@ fn hook(raw: &[String]) -> Result<()> {
         .or_else(|| pending["asks"].as_array())
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
-    /* In-transit records and the input's own messages already have a delivery path. */
+    /* an ask's own input, a leased record, or a record on its way through the Claude inbox
+    already carries its text. Pi also names records its extension is bringing into the
+    session. The list names asks already shown, with one shared instruction for reading
+    them back; a compact or clear restores their text as old work, not a new assignment. */
     let prompt = if event == "UserPromptSubmit" {
         payload["prompt"].as_str().unwrap_or("")
     } else {
@@ -5077,13 +5080,9 @@ fn hook(raw: &[String]) -> Result<()> {
         && matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop")
     {
         let printed = |id: &str| {
-            listed
-                .iter()
-                .any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
+            listed.iter().any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
                 || inbox.is_some_and(|records| {
-                    records
-                        .iter()
-                        .any(|record| record["type"] == "ask" && record["correlation_id"] == id)
+                    records.iter().any(|record| record["type"] == "ask" && record["correlation_id"] == id)
                 })
         };
         let shown: Vec<&str> = asks
@@ -5092,14 +5091,11 @@ fn hook(raw: &[String]) -> Result<()> {
             .filter(|id| {
                 printed(id)
                     || (!prompt.is_empty()
-                        && asks
-                            .iter()
-                            .any(|ask| ask["correlation_id"] == *id && carried(ask)))
+                        && asks.iter().any(|ask| ask["correlation_id"] == *id && carried(ask)))
             })
             .collect();
         if !shown.is_empty() {
-            let report =
-                json!({"peer_id": peer_id, "session_id": session, "correlation_ids": shown});
+            let report = json!({"peer_id": peer_id, "session_id": session, "correlation_ids": shown});
             if let Err(error) = request("POST", "/asks/shown", Some(report)) {
                 eprintln!("amesh: report the asks the model has been shown: {error}");
             }

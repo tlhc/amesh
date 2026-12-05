@@ -4463,6 +4463,7 @@ fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset()
     let initial = read("prompt", "");
     assert_eq!(initial.matches("alpha original").count(), 1);
     assert_eq!(initial.matches("beta original").count(), 1);
+    assert!(!initial.contains("These are still-open asks shown earlier"), "{initial}");
     let named = read("prompt", "");
     assert!(named.contains(&first) && named.contains(&second));
     assert!(!named.contains("alpha original") && !named.contains("beta original"));
@@ -4510,6 +4511,16 @@ fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset()
             "{source}: {resumed}"
         );
     }
+    let unseen = send("gamma original");
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let restored = read("session", "compact");
+    let rows = restored.split_once("Pending asks:\n").unwrap().1;
+    let end = rows.find("\n]").unwrap() + 2;
+    let list: Value = serde_json::from_str(&rows[..end]).unwrap();
+    let fresh = list.as_array().unwrap().iter().find(|a| a["correlation_id"] == unseen).unwrap();
+    assert_eq!(fresh["text"], "gamma original");
+    assert!(fresh.get("status").is_none(), "unseen asks are not restored: {fresh}");
+
 }
 
 #[test]
