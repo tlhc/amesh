@@ -66,6 +66,9 @@ pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
 only when it is handed them */
 pub(crate) fn keep_std_handles_private() {}
 
+/* spawn_detached's setsid already takes the hub out of its starter's session */
+pub(crate) fn leave_starters_tree() {}
+
 /* Starts the command so that it outlives this process and leaves its session. Some is the
 child, to watch and to reap; None would mean the start went through another process and no
 handle on the new one came back, which Unix never needs. Either way an error is a start that

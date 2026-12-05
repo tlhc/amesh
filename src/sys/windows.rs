@@ -11,7 +11,7 @@ use std::os::windows::io::{
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
@@ -104,20 +104,55 @@ pub(crate) fn keep_std_handles_private() {
     }
 }
 
-/* Out of the starter's console and, where its job allows, out of the job, so that the hub
-stays up when the window or the host that started it closes. A job that keeps its processes
-refuses the second part; the hub then still leaves the console, and goes when the job ends */
+/* set on a program spawn_detached starts; leave_starters_tree acts on it */
+const RELAUNCH: &str = "AMESH_RELAUNCH_DETACHED";
+
+/* The hub must outlive the host that started it, and a host may end the whole process tree it
+started, as Claude Code does with an MCP server that has not exited 300 ms after its input
+closed. A tree is followed through parent processes, so the program started here starts
+itself once more and exits: the hub's parent is then gone and no tree reaches it. No handle
+on the hub comes back; its health answer tells that it is up */
 pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Option<Child>> {
+    command.env(RELAUNCH, "1");
+    spawn_away(command)?;
+    Ok(None)
+}
+
+/* in a program spawn_detached started: start the same program again, out of reach of the
+tree that holds this one, and end this one. A failed start keeps this process as the hub */
+pub(crate) fn leave_starters_tree() {
+    if std::env::var_os(RELAUNCH).is_none() {
+        return;
+    }
+    let relaunched = std::env::current_exe().and_then(|exe| {
+        spawn_away(
+            Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .env_remove(RELAUNCH)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit()),
+        )
+    });
+    match relaunched {
+        Ok(_) => std::process::exit(0),
+        Err(error) => eprintln!("amesh: staying in the starter's process tree: {error}"),
+    }
+}
+
+/* Out of the starter's console and, where its job allows, out of the job, so that closing the
+window or the job leaves the program running. A job that keeps its processes refuses the
+second part; the program then still leaves the console */
+fn spawn_away(command: &mut Command) -> io::Result<Child> {
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     match command.spawn() {
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            eprintln!(
-                "amesh: the job that started this process keeps its children, so the hub ends with it"
-            );
             command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-            command.spawn().map(Some)
+            let child = command.spawn()?;
+            eprintln!("amesh: the job that started this process keeps its children; the hub may end with it");
+            Ok(child)
         }
-        result => result.map(Some),
+        result => result,
     }
 }
 
