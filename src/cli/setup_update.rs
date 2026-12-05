@@ -151,12 +151,14 @@ fn update_hooks(
         .get_mut("mcp_servers")
         .and_then(|servers| servers.get_mut("amesh"))
     {
-        if toml_amesh_mcp_owned(server)
-            && server["command"].as_str().is_some_and(owned)
-            && server["command"].as_str() != Some(executable)
-        {
-            server["command"] = value(executable);
-            config_changed = true;
+        if toml_amesh_mcp_owned(server) && server["command"].as_str().is_some_and(owned) {
+            if server["command"].as_str() != Some(executable) {
+                server["command"] = value(executable);
+                config_changed = true;
+            }
+            /* an upgrade in place runs setup --from too, so an entry an earlier amesh wrote
+            learns the name here */
+            config_changed |= forward_codex_home(server);
         }
     }
     let source = read_optional(path)?;

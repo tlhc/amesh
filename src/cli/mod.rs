@@ -2803,14 +2803,7 @@ fn install_hooks(
             &["mcp_servers", "amesh", "env", "AMESH_BACKEND"],
             value("codex"),
         )?;
-        /* Codex starts the server without CODEX_HOME, and its drainer finds the App Server
-        socket under it */
-        let home = path.parent().map(Path::to_string_lossy).unwrap_or_default();
-        set_toml(
-            &mut config,
-            &["mcp_servers", "amesh", "env", "CODEX_HOME"],
-            value(home.as_ref()),
-        )?;
+        forward_codex_home(&mut config["mcp_servers"]["amesh"]);
         if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
             set_toml(
                 &mut config,
@@ -2822,6 +2815,24 @@ fn install_hooks(
     }
     files.push((path.to_path_buf(), serde_json::to_vec_pretty(&settings)?));
     write_together(&files)
+}
+
+/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME only when the entry
+names it in env_vars (Codex 0.47.0 on); the server's drainer finds the App Server socket under it.
+Named rather than written as a path, it follows whichever Codex reads a config shared between
+homes. Returns whether the name was added */
+fn forward_codex_home(server: &mut toml_edit::Item) -> bool {
+    let names = &mut server["env_vars"];
+    if names.is_none() {
+        *names = toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new()));
+    }
+    match names.as_array_mut() {
+        Some(names) if !names.iter().any(|name| name.as_str() == Some("CODEX_HOME")) => {
+            names.push("CODEX_HOME");
+            true
+        }
+        _ => false,
+    }
 }
 
 /* where a handler sits among an event's groups: its group's index, then its own */

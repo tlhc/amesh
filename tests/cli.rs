@@ -116,6 +116,41 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     }
 }
 
+/* an upgrade runs setup --from in place, so an entry an earlier amesh wrote learns to forward
+CODEX_HOME there, once */
+#[test]
+fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let binary = root.join("bin/amesh");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &binary).unwrap();
+    let config = root.join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "[mcp_servers.amesh]\ncommand = {:?}\nargs = [\"mcp\"]\n\n[mcp_servers.amesh.env]\nAMESH_BACKEND = \"codex\"\n",
+            binary.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let run = || {
+        let result = isolate_session_env(&mut Command::new(&binary), root)
+            .env("HOME", root)
+            .env_remove("CODEX_HOME")
+            .current_dir(root)
+            .args(["setup", "codex", "--from", binary.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        fs::read_to_string(&config).unwrap()
+    };
+    let upgraded = run();
+    assert!(upgraded.contains("env_vars = [\"CODEX_HOME\"]"), "{upgraded}");
+    assert_eq!(run(), upgraded);
+}
+
 /* setup --from takes over only the lines the earlier amesh wrote for this backend, and writes
 them back in the same form, word for word */
 #[test]

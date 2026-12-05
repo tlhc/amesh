@@ -1555,24 +1555,27 @@ fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/* Codex starts an MCP server with HOME, PATH and a few more, never CODEX_HOME, and the server's
-drainer finds the App Server socket under CODEX_HOME, so the entry names the directory its
-config lives in */
+/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME only when the entry
+names it; the server's drainer finds the App Server socket under it. Named, not written as a path,
+it follows whichever Codex reads the entry, and a name the user listed stays */
 #[test]
-fn a_codex_mcp_entry_names_the_codex_directory_it_lives_in() {
+fn a_codex_mcp_entry_forwards_codex_home_by_name() {
     let dir = std::env::temp_dir().join(format!("amesh-codex-home-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "[mcp_servers.amesh]\nenv_vars = [\"HTTPS_PROXY\"]\n").unwrap();
+    let names = || {
+        let config = fs::read_to_string(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let server = &config["mcp_servers"]["amesh"];
+        assert!(server["env"].get("CODEX_HOME").is_none(), "{config}");
+        server["env_vars"]
+            .as_array()
+            .map(|names| names.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect::<Vec<_>>())
+    };
     install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
-    let config = fs::read_to_string(dir.join("config.toml"))
-        .unwrap()
-        .parse::<DocumentMut>()
-        .unwrap();
-    assert_eq!(
-        config["mcp_servers"]["amesh"]["env"]
-            .get("CODEX_HOME")
-            .and_then(|item| item.as_str()),
-        Some(dir.to_string_lossy().as_ref())
-    );
+    assert_eq!(names(), Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()]));
+    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
+    assert_eq!(names(), Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()]));
     let _ = fs::remove_dir_all(&dir);
 }
 
