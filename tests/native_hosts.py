@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_model import FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
+from fake_model import ROUTES, FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
 
 windows = os.name == "nt"
 failures = []
@@ -590,29 +590,33 @@ def compaction_ends(compaction, model, script, still_open, compacted_round):
 
 
 def first_turn_request(model, after):
-    """the first request past seq after that offers tools: a turn's, not a side call's"""
-    return next((entry for entry in model.requests() if entry["seq"] > after
+    """the first model call past seq after that offers tools: a turn's, not a side call's or a
+    token count's"""
+    return next((entry for entry in model.requests() if entry["seq"] > after and entry["path"] in ROUTES
                  and isinstance(entry["body"], dict) and offered_tools(entry["body"])), None)
 
 
 def check_named(host, model, ask, after, before):
-    """a reminder between seq after and seq before names the ask put off by its id and sender
-    alone, its text left out, and each list naming asks that way carries the shared instruction
-    for reading them back once (Claude renders a stop's reason twice, so a request can hold the
-    same list twice)"""
-    named = []
+    """every reminder of the ask put off between seq after and seq before names it by its id and
+    sender alone, its text left out, and each list naming asks that way carries the shared
+    instruction for reading them back once (Claude renders a stop's reason twice, so a request
+    can hold the same list twice); there is at least one such reminder"""
+    exact = {"correlation_id": ask["cid"], "from_peer": "l2-sender"}
+    reminders, wrong = [], []
     for entry in model.requests():
-        if not (after < entry["seq"] <= before) or not isinstance(entry["body"], dict):
+        if not (after < entry["seq"] <= before) or entry["path"] not in ROUTES or not isinstance(entry["body"], dict):
             continue
         text = "\n".join(strings(latest_input(entry["path"], entry["body"])))
         rows = [row for row in pending_rows(text) if row.get("correlation_id") == ask["cid"]]
+        if not rows:
+            continue
+        reminders.append(entry["seq"])
         naming = sum(1 for match in PENDING.finditer(text)
                      if any(set(row) == {"correlation_id", "from_peer"} for row in pending_rows(match.group(0))))
-        if rows and all(set(row) == {"correlation_id", "from_peer"} for row in rows) \
-                and ask["nonce"] not in text and naming >= 1 and text.count(READ_BACK) == naming:
-            named.append(entry["seq"])
-    check(f"{host}: a reminder names the ask put off by its id and sender alone, with one reading instruction",
-          bool(named), f"no request between {after} and {before} does")
+        if not (all(row == exact for row in rows) and ask["nonce"] not in text and text.count(READ_BACK) == naming):
+            wrong.append((entry["seq"], rows[:2], text.count(READ_BACK), naming))
+    check(f"{host}: every reminder of the ask put off names it by id and sender alone, with one reading instruction a list",
+          bool(reminders) and not wrong, f"reminders {reminders}; wrong {json.dumps(wrong)[:400]}")
 
 
 def check_restored(host, model, script, ask, peer_id, compaction):
@@ -695,7 +699,10 @@ def claude_session():
             check("claude: an ask to an idle session is acked in a turn of its own",
                   at is not None and at > end_at and events.wait(result, after=at, seconds=60) is not None)
         if number == 7:
-            deferred = dict(send_ask(env, "l2-claude", "defer"), label="put off to the next round", after=last_seq(model))
+            # the seq is taken before the ask goes out: the host may run its turn, reminder and
+            # all, before the sending command returns
+            after = last_seq(model)
+            deferred = dict(send_ask(env, "l2-claude", "defer"), label="put off to the next round", after=after)
             asks.append(deferred)
             started_at = events.wait(lambda event: event.get("type") == "assistant"
                                      and deferred["cid"] in json.dumps(event), after=end_at, seconds=60)
@@ -1034,7 +1041,10 @@ def codex_live_session():
             check("codex live: the ask sent while busy is acked inside the same turn",
                   "amesh_ack" in turn_text(sent_at, end_at) and asks[-1]["cid"] in turn_text(sent_at, end_at))
         if number == 5:
-            deferred = dict(send_ask(env, "l2-codex-live", "defer"), label="put off to the next round", after=last_seq(model))
+            # the seq is taken before the ask goes out: the host may run its turn, reminder and
+            # all, before the sending command returns
+            after = last_seq(model)
+            deferred = dict(send_ask(env, "l2-codex-live", "defer"), label="put off to the next round", after=after)
             asks.append(deferred)
             started_at = client.wait(lambda message: message.get("method") == "turn/started", after=end_at + 1, seconds=60)
             done_at = client.wait(completed, after=started_at) if started_at is not None else None
@@ -1056,7 +1066,7 @@ def codex_live_session():
                   "result" in answer and compacted is not None and finished is not None,
                   f"{str(answer)[:200]}; {[message.get('method') for message in client.seen[compact_seen:]][:16]}")
             check("codex live: the session stays the one the hub holds through the compaction",
-                  session is not None and session_of(env, "l2-codex-live") == session, str(session))
+                  bool(session) and session_of(env, "l2-codex-live") == session, str(session))
     check("codex live: all six rounds end with the scripted reply", not unfinished,
           f"rounds {unfinished}; last messages {[m.get('method') for m in client.seen[-10:]]}; "
           f"server stderr {b''.join(server_errors)[-300:]}")
@@ -1065,6 +1075,9 @@ def codex_live_session():
     check("codex live: whoami answers with the session's peer id",
           any("l2-codex-live" in output for output in script.outputs), str(script.outputs[:3])[:400])
     if compaction is not None:
+        # Codex runs the compaction's SessionStart at the next turn: the session still holds after it
+        check("codex live: the session still holds after the turns that follow the compaction",
+              session_of(env, "l2-codex-live") == session, str(session))
         check_named("codex live", model, deferred, deferred["after"], compaction["from_seq"])
         check_restored("codex live", model, script, deferred, "l2-codex-live", compaction)
     check_asks("codex live", model, script, asks, "l2-codex-live", env, 6, compaction=compaction)
@@ -1197,7 +1210,10 @@ def pi_session():
             if run_at is not None:
                 events.wait(settled, after=run_at, seconds=90)
         if number == 12:
-            deferred = dict(send_ask(env, "l2-pi", "defer"), label="put off to the next round", after=last_seq(model))
+            # the seq is taken before the ask goes out: the host may run its turn, reminder and
+            # all, before the sending command returns
+            after = last_seq(model)
+            deferred = dict(send_ask(env, "l2-pi", "defer"), label="put off to the next round", after=after)
             asks.append(deferred)
             run_at = events.wait(lambda event: event.get("type") == "agent_start", after=end_at + 1, seconds=60)
             done_at = events.wait(settled, after=run_at, seconds=90) if run_at is not None else None
@@ -1217,7 +1233,7 @@ def pi_session():
             check("pi: compact compacts the session", answer.get("success") is True,
                   f"{json.dumps(answer)[:300]}; {[event.get('type') for event in events.seen[compact_at:]][:16]}")
             check("pi: the session stays the one the hub holds through the compaction",
-                  session is not None and session_of(env, "l2-pi") == session, str(session))
+                  bool(session) and session_of(env, "l2-pi") == session, str(session))
     check("pi: all twenty rounds settle with the scripted reply", not unsettled,
           f"rounds {unsettled}; last events {[event.get('type') for event in events.seen[-12:]]}; stderr {b''.join(errors)[-300:]}")
     for ask in asks:
@@ -1225,6 +1241,8 @@ def pi_session():
     check("pi: whoami answers with the session's peer id", sum("l2-pi" in output for output in script.outputs) >= 2,
           str(script.outputs[:3])[:400])
     if compaction is not None:
+        check("pi: the session still holds after the turns that follow the compaction",
+              session_of(env, "l2-pi") == session, str(session))
         check_named("pi", model, deferred, deferred["after"], compaction["from_seq"])
         check_restored("pi", model, script, deferred, "l2-pi", compaction)
     check_asks("pi", model, script, asks, "l2-pi", env, 20, compaction=compaction)
