@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -1614,7 +1615,7 @@ await test("a settle reminder fires once per chain and only for a completed run"
     context: { canContinue: false },
     ...over,
   });
-  let ask = SendInbox(state, "ask", "m2-pending");
+  let ask = TakeAsk(state.id, "m2-pending");
   try {
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);
@@ -1662,7 +1663,7 @@ await test("the reminder re-reads the asks and keeps the inbox it took", async (
   const state = InboxSession();
   wsFailRemaining = 0;
   const instance = InboxInstance(state);
-  let stale = SendInbox(state, "ask", "m2-stale");
+  let stale = TakeAsk(state.id, "m2-stale");
   let fresh;
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
@@ -1673,12 +1674,17 @@ await test("the reminder re-reads the asks and keeps the inbox it took", async (
     execFileSync(executable, ["peer", "ack", stale.correlation_id], { encoding: "utf8" });
     stale = null;
     fresh = SendInbox(state, "ask", "m2-fresh");
-    const reminder = await instance.handlers.get("agent_before_settle")(
+    /* the fresh ask is in the delivery queue: the hook leaves it out of the pending list (C3
+    carried), so no reminder fires for it — the steer that carries it to the model is the
+    delivery */
+    const reminder = await instance.handlers.get("agent_before_settle")( 
       { type: "agent_before_settle", outcome: "completed", entries: [], context: { canContinue: false } },
       state.ctx,
     );
-    assert.equal(reminder?.continue, true, "the fresh ask is still reminded");
-    assert.match(reminder.entries[0].content, new RegExp(fresh.correlation_id));
+    assert.ok(!reminder || !new RegExp(fresh.correlation_id).test(reminder.entries?.[0]?.content ?? ""),
+      "the in-flight fresh ask is not reminded again");
+    await instance.handlers.get("agent_settled")({}, state.ctx);
+    assert.ok(instance.users.some(({ content }) => content.includes(fresh.correlation_id)), "the leased ask is delivered once by steer");
     const deliveredBefore = instance.users.length;
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);
@@ -2740,15 +2746,16 @@ await test("MCP target errors reject without creating jobs and allow one correct
 function VerifyInstance(state) {
   const handlers = new Map();
   const users = [];
+  const messages = [];
   const sockets = [];
   socketSink = sockets;
   AmeshHooks({
     on(event, handler) { handlers.set(event, handler); },
-    sendMessage() {},
+    sendMessage(message, options) { messages.push({ message, options }); },
     sendUserMessage(content, options) { users.push({ content, options }); },
     registerTool() {},
   });
-  return { handlers, users, sockets };
+  return { handlers, users, sockets, messages };
 }
 
 let verifySessionIndex = 0;
@@ -2778,6 +2785,192 @@ async function verifyStarted(state, instance) {
 function deliver(state, text) {
   state.history.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 }
+
+function ReminderPeer(instance) {
+  return JSON.parse(instance.sockets[0].sent[0]).peer_id;
+}
+
+function PendingFor(peer, cid) {
+  const data = JSON.parse(execFileSync(executable, ["peer", "asks", "--peer-id", peer], { encoding: "utf8" }));
+  return data.asks.find((ask) => ask.correlation_id === cid);
+}
+
+function TakeAsk(peer, text) {
+  const ask = SendInbox({ id: peer }, "ask", text);
+  const data = JSON.parse(execFileSync(executable, ["peer", "asks", "--peer-id", peer], { encoding: "utf8" }));
+  const record = data.inbox.find((record) => record.correlation_id === ask.correlation_id);
+  assert.ok(record, "fixture takes the real queued record");
+  return { ...ask, record };
+}
+
+const settleEvent = { type: "agent_before_settle", outcome: "completed", entries: [], context: { canContinue: false } };
+
+await test("shown follows the native steer marker before the settle reminder", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let ask;
+  const request = http.request;
+  http.request = function (options, ...args) {
+    const req = request.call(this, options, ...args);
+    if (options.path === "/asks/shown") {
+      const end = req.end;
+      req.end = function (...body) {
+        setTimeout(() => end.apply(this, body), 150);
+        return this;
+      };
+    }
+    return req;
+  };
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "native shown before reminder");
+    fire(instance.sockets[0], ask.record);
+    assert.equal(instance.users.length, 1);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "send is not native evidence");
+    assert.equal(await instance.handlers.get("agent_before_settle")(settleEvent, state.ctx), undefined, "carried asks are not listed");
+    /* the marker lands after agent_end's carried-only read, before settlement; no timer
+    or second agent_end is needed to arm the reminder and finish its shown report. */
+    deliver(state, instance.users[0].content);
+    const reminder = await instance.handlers.get("agent_before_settle")(settleEvent, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, true, "the native marker is reported before the hook rereads");
+    assert.match(reminder?.entries[0].content ?? "", new RegExp(ask.correlation_id));
+    assert.doesNotMatch(reminder.entries[0].content, /native shown before reminder/);
+  } finally {
+    http.request = request;
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("a second steer preserves native evidence of the first before the timer", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let first, second;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    first = TakeAsk(peer, "first native batch");
+    second = TakeAsk(peer, "second native batch");
+    fire(instance.sockets[0], first.record);
+    fire(instance.sockets[0], second.record);
+    assert.equal(instance.users.length, 1);
+    deliver(state, instance.users[0].content);
+    instance.handlers.get("message_start")({ message: { role: "user", content: instance.users[0].content } }, state.ctx);
+    assert.equal(instance.users.length, 2);
+    deliver(state, instance.users[1].content);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, first.correlation_id).shown, true);
+    assert.equal(PendingFor(peer, second.correlation_id).shown, true);
+  } finally {
+    for (const ask of [first, second]) if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("a whole reminder is reported only after its own custom entry lands", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let ask;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "whole native reminder");
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    const reminder = await instance.handlers.get("agent_before_settle")(settleEvent, state.ctx);
+    assert.match(reminder?.entries[0].content ?? "", /whole native reminder/);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false);
+    state.history.push({ type: "custom_message", customType: "amesh-reminder", content: "Pending asks: old" });
+    await instance.handlers.get("agent_settled")({}, state.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "an old custom entry is not evidence");
+    state.history.push({ ...reminder.entries[0], content: "changed by another extension" });
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "the marker alone does not prove the whole text");
+    state.history.push(reminder.entries[0]);
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, true, "the exact delayed entry is evidence");
+  } finally {
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("a draft from the previous session cannot report shown in the replacement", async () => {
+  const state = VerifySession();
+  const other = VerifySession();
+  const instance = VerifyInstance(state);
+  const sent = [];
+  const request = http.request;
+  let ask, steer;
+  http.request = function (options, ...args) {
+    const req = request.call(this, options, ...args);
+    if (options.path === "/asks/shown") {
+      const end = req.end;
+      req.end = function (body, ...xs) {
+        sent.push(JSON.parse(body));
+        return end.call(this, body, ...xs);
+      };
+    }
+    return req;
+  };
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "stale draft");
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    const reminder = await instance.handlers.get("agent_before_settle")(settleEvent, state.ctx);
+    assert.match(reminder?.entries[0].content ?? "", /stale draft/);
+    steer = TakeAsk(peer, "stale steer");
+    fire(instance.sockets[0], steer.record);
+    assert.equal(instance.users.length, 1);
+    await instance.handlers.get("before_agent_start")({}, other.ctx);
+    other.history.push(reminder.entries[0]);
+    deliver(other, instance.users[0].content);
+    await instance.handlers.get("message_end")({}, other.ctx);
+    await instance.handlers.get("agent_settled")({}, other.ctx);
+    await instance.handlers.get("agent_end")({}, other.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(!sent.some((row) => row.correlation_ids.includes(ask.correlation_id) ||
+      row.correlation_ids.includes(steer.correlation_id)), "neither session reports the old draft or steer");
+  } finally {
+    http.request = request;
+    for (const old of [ask, steer]) if (old) execFileSync(executable, ["peer", "ack", old.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, other.ctx);
+  }
+});
+
+await test("manual compaction appends restored asks and only the missing primer without a turn", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let ask;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "compact whole original");
+    instance.messages.length = 0;
+    await instance.handlers.get("session_compact")({ reason: "manual", willRetry: false }, state.ctx);
+    assert.equal(instance.messages.length, 2, "primer and restore");
+    assert.equal(instance.messages[0].message.customType, "amesh");
+    const restore = instance.messages[1].message;
+    assert.match(restore.content, /Pending asks:/);
+    assert.match(restore.content, /compact whole original/);
+    assert.ok(instance.messages.every(({ options }) => !options?.triggerTurn), "manual compact must not start a turn");
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "append call alone is not evidence");
+    for (const { message } of instance.messages) state.history.push({ type: "custom_message", ...message });
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(PendingFor(peer, ask.correlation_id).shown, true, "the restored entry landed");
+    instance.messages.length = 0;
+    await instance.handlers.get("session_compact")({ reason: "overflow", willRetry: true }, state.ctx);
+    assert.equal(instance.messages.length, 1, "a kept primer does not get sent again");
+    assert.match(instance.messages[0].message.content, /context restored/);
+    assert.deepEqual(instance.messages[0].options, { deliverAs: "steer" }, "overflow retries the existing turn, without starting another");
+  } finally {
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
 
 await test("an Esc-cleared steer is reinjected and enters the session exactly once", async () => {
   const state = VerifySession();
