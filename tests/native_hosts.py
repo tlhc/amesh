@@ -757,7 +757,7 @@ def claude_session():
     stop_hub(env)
 
 
-class LifecycleScript(Script):
+class ClaudeLifecycleScript(Script):
     """replies that report a large context, and the context-length error that makes the host
     auto-compact inside a turn: the threshold the environment variables arm fires between turns
     (measured: the boundary lands before the next turn's first model call, never inside a tool
@@ -818,7 +818,7 @@ def claude_lifecycle_session():
     id, and the hub then retires an ask still open under the replaced name instead of handing
     it back: measured behavior, asserted as such"""
     home, env = profile_env("claude-life")
-    script = LifecycleScript()
+    script = ClaudeLifecycleScript()
     script.ack_from = 3
     env.update({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50"})
     host = start_claude("claude-life", home, env, script, "l2-life")
