@@ -1590,9 +1590,10 @@ export default function AmeshHooks(pi) {
       selfId = result.peer_id || selfId;
       EnqueueInbox(result);
       Connect(result.peer_id);
-      /* the primer is a custom message; compaction may have kept or dropped it */
-      const entries = ctx.sessionManager?.getEntries?.() ?? [];
-      const previous = entries.findLast(
+      /* the primer is a custom message; buildContextEntries reflects what compaction kept,
+      while getEntries would find the old primer from before */
+      const current = ctx.sessionManager?.buildContextEntries?.() ?? [];
+      const previous = current.findLast(
         (entry) => entry?.type === "custom_message" && entry.customType === "amesh",
       );
       const primerHeld = typeof previous?.content === "string" && previous.content.includes("amesh:");
@@ -1600,26 +1601,27 @@ export default function AmeshHooks(pi) {
         const boundary = /\n(?:Pending asks|Inbox):/;
         const line = String(result.context || "").split(boundary)[0];
         if (line.trim()) {
-          pi.sendMessage({ customType: "amesh", content: line, display: true });
+          pi.sendMessage({ customType: "amesh", content: line, display: true }, { triggerTurn: true });
         }
       }
-      /* the asks the hook named whole come back as a custom message; the hub is told they are
-      shown only after the entry is in the session */
+      /* the asks the hook named whole come back inside result.context's Pending asks section,
+      the same format the model sees in any other host; the hub is told they are shown only
+      after the entry is in the session */
       const whole = Array.isArray(result.whole) ? result.whole : [];
-      const openAsks = Array.isArray(result.pending) ? result.pending : [];
-      if (whole.length && openAsks.length) {
-        const toRestore = openAsks.filter((ask) => whole.includes(ask.correlation_id));
-        if (toRestore.length) {
-          const text = toRestore.map((ask) =>
-            `ask ${ask.correlation_id} from ${ask.from_peer}: ${ask.text}`).join("\n\n");
-          const restoreContent = `Open asks restored after compaction:\n${text}`;
-          pi.sendMessage({ customType: "amesh-restore", content: restoreContent, display: true });
-          wholePending.push({
-            customType: "amesh-restore",
-            match: "Open asks restored after compaction",
-            cids: toRestore.map((ask) => ask.correlation_id),
-          });
-        }
+      const restore = String(result.context || "").split(/\n(?:Inbox):/)[0];
+      const pendingAt = restore.indexOf("\nPending asks:");
+      if (whole.length && pendingAt >= 0) {
+        const restoreContent = restore.substring(pendingAt + 1);
+        pi.sendMessage({
+          customType: "amesh-restore",
+          content: restoreContent,
+          display: true,
+        }, { triggerTurn: true });
+        wholePending.push({
+          customType: "amesh-restore",
+          match: "Pending asks:",
+          cids: whole,
+        });
       }
     } catch (error) {
       console.error(`[amesh] ${error.message}`);
@@ -1731,6 +1733,16 @@ export default function AmeshHooks(pi) {
       return;
     }
     reminded = true;
+    /* the whole cids the hook named are in this custom message: the hub is told they are
+    shown once the entry lands in the session, not when this handler returns */
+    const whole = Array.isArray(result.whole) ? result.whole : [];
+    if (whole.length) {
+      wholePending.push({
+        customType: "amesh-reminder",
+        match: "Pending asks:",
+        cids: whole,
+      });
+    }
     return {
       entries: [
         ...(event.entries ?? []),
