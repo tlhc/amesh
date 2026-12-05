@@ -7,16 +7,16 @@ gives setup a home of its own with --home and the hub the same home, and checks 
 relies on:
 - setup twice and uninstall once leave 1, 1 and 0 entries naming amesh in each host's hooks
   and MCP config, in the form the host takes: Claude Code the program and its words apart,
-  Codex one line for the platform's shell (cmd.exe on Windows, sh elsewhere);
+  Codex one line for its session shell (PowerShell on Windows, sh elsewhere);
 - entries that are not amesh's stay as they were, among them hooks whose program is amesh.cmd
   with amesh's very words;
 - each installed session hook runs the way its host runs it, Claude Code starting the program
-  with its words and Codex handing the line to %COMSPEC% /C ($SHELL -lc elsewhere): it exits 0
+  with its words and Codex handing the line to PowerShell ($SHELL -lc elsewhere): it exits 0
   and the hub lists its peer;
 - setup --from moves every entry to another copy of amesh in the same form, and the trust it
   keeps for each Codex hook is the trust a fresh setup from that copy writes;
-- on Windows a program path cmd.exe would expand is refused before setup writes anything, and
-  only where a hook line has to name it;
+- on Windows, paths that need quoting (including characters cmd.exe would expand) are accepted
+  by the PowerShell hook; a bare line also runs in cmd.exe;
 - a real Codex (hooks/list over its app-server) trusts amesh's hooks after setup, and keeps a
   hook the user approved and turned off approved and off when setup or uninstall moves it,
   while a hook never approved stays so;
@@ -31,6 +31,8 @@ import ctypes
 import json
 import os
 import queue
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -166,9 +168,51 @@ def claude_hook(program, subcommand, peer):
     return hook
 
 
-def codex_hook(program, subcommand, peer):
-    line = f"{shell_word(program)} hook {subcommand} --backend=codex --peer-id={shell_word(peer)}"
-    return {"type": "command", "command": line, "timeout": 10}
+def codex_program(line):
+    """read the program of a Codex hook (including legacy quoted cmd lines for ownership tests)"""
+    if windows:
+        quoted = re.match(r"^& '((?:[^'‘’]|''|‘‘|’’)*)'(?: |$)", line)
+        if quoted:
+            return quoted[1].replace("''", "'").replace("‘‘", "‘").replace("’’", "’")
+        if line.startswith('"'):
+            return line[1:].split('"', 1)[0] if '"' in line[1:] else None
+        return line.split(" ", 1)[0] or None
+    try:
+        return next(iter(shlex.split(line)), None)
+    except ValueError:
+        return None
+
+
+def codex_names(handler, program):
+    named = codex_program(handler.get("command", ""))
+    return bool(named) and same_file(named, program)
+
+
+def codex_hook_shape(handler, program, subcommand, peer):
+    if not windows:
+        line = f"{shell_word(program)} hook {subcommand} --backend=codex --peer-id={shell_word(peer)}"
+        return handler == {"type": "command", "command": line, "timeout": 10}
+    line = handler.get("command", "")
+    suffix = f" hook {subcommand} --backend=codex --peer-id={peer}"
+    if not line.endswith(suffix) or not codex_names(handler, program):
+        return False
+    word = line[:-len(suffix)]
+    bare = all(c.isalnum() or c in "\\/:._-~" for c in word)
+    literal = bool(re.fullmatch(r"& '((?:[^'‘’]|''|‘‘|’’)*)'", word))
+    return (bare or literal) and handler == {"type": "command", "command": line, "timeout": 10}
+
+
+def run_codex_hook(line, payload):
+    if windows:
+        return run(["powershell.exe", "-NoProfile", "-Command", line], payload)
+    return run([os.environ.get("SHELL", "/bin/sh"), "-lc", line], payload)
+
+
+def codex_hook_ran(code, out):
+    try:
+        return code == 0 and json.loads(out).get("hookSpecificOutput", {}).get("hookEventName") == "SessionStart"
+    except (ValueError, AttributeError):
+        return False
 
 
 def handlers(settings, event):
@@ -179,7 +223,7 @@ def naming(program):
     """handlers and MCP entries per host and event whose command names this program, in any form"""
     claude, codex = read_json(files["claude"]), read_json(files["codex"])
     counts = {f"claude {e}": sum(program in h.get("command", "") for h in handlers(claude, e)) for e in CLAUDE_EVENTS}
-    counts |= {f"codex {e}": sum(program in h.get("command", "") for h in handlers(codex, e)) for e in CODEX_EVENTS}
+    counts |= {f"codex {e}": sum(codex_names(h, program) for h in handlers(codex, e)) for e in CODEX_EVENTS}
     counts["claude mcp"] = int(read_json(files["claude mcp"]).get("mcpServers", {}).get("amesh", {}).get("command") == program)
     counts["codex mcp"] = int(read_toml(files["codex config"]).get("mcp_servers", {}).get("amesh", {}).get("command") == program)
     return counts
@@ -203,20 +247,19 @@ def matcher_mismatch(settings, event, handler, expected):
 def shapes(program):
     """whether each host's amesh hook has exactly the form that host takes, matcher included"""
     claude, codex = read_json(files["claude"]), read_json(files["codex"])
-    wrong = [f"claude {e}" for e, sub in CLAUDE_EVENTS.items()
-             if claude_hook(program, sub, "win-claude") not in handlers(claude, e)]
-    wrong += [f"codex {e}" for e, sub in CODEX_EVENTS.items()
-              if codex_hook(program, sub, "win-codex") not in handlers(codex, e)]
+    wrong = []
     # an event's hook only runs when the host's own condition holds, so the group's matcher is
-    # part of the form: a missing one widens when the hook fires, a wrong one can keep it from
-    # firing at all (Codex re-binds a session on resume through it)
-    for host, settings, events, hook, peer in (
-        ("claude", claude, CLAUDE_EVENTS, claude_hook, "win-claude"),
-        ("codex", codex, CODEX_EVENTS, codex_hook, "win-codex"),
+    # part of its shape
+    for host, settings, events, peer in (
+        ("claude", claude, CLAUDE_EVENTS, "win-claude"),
+        ("codex", codex, CODEX_EVENTS, "win-codex"),
     ):
         for event, sub in events.items():
-            handler = hook(program, sub, peer)
-            if handler not in handlers(settings, event):
+            handler = next((h for h in handlers(settings, event)
+                            if (claude_hook(program, sub, peer) == h if host == "claude"
+                                else codex_hook_shape(h, program, sub, peer))), None)
+            if handler is None:
+                wrong.append(f"{host} {event}")
                 continue
             expected = MATCHERS.get((host, event))
             got = matcher_mismatch(settings, event, handler, expected)
@@ -484,14 +527,15 @@ try:
     code, _, err = run([claude_session.get("command", exe), *claude_session.get("args", [])], payload("win-claude-session"))
     check("Claude Code's session hook runs as its program and words", code == 0 and "args" in claude_session,
           f"exit {code}, handler {claude_session}, {err[-300:]}")
-    codex_session = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if exe in h.get("command", "")), {})
+    codex_session = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if codex_names(h, exe)), {})
     line = codex_session.get("command", "")
-    if windows:
+    code, out, err = run_codex_hook(line, payload("win-codex-thread"))
+    check("Codex's session hook line runs in its session shell", codex_hook_ran(code, out),
+          f"exit {code}, line {line!r}, stdout {out[:200]!r}, {err[-300:]}")
+    if windows and not line.startswith("& "):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
-        code, _, err = run(f'"{comspec}" /C "{line}"', payload("win-codex-thread"))
-    else:
-        code, _, err = run([os.environ.get("SHELL", "/bin/sh"), "-lc", line], payload("win-codex-thread"))
-    check("Codex's session hook line runs in the platform's shell", code == 0, f"exit {code}, line {line!r}, {err[-300:]}")
+        code, out, err = run(f'"{comspec}" /C "{line}"', payload("win-codex-thread"))
+        check("a bare Windows Codex hook also runs in cmd.exe", codex_hook_ran(code, out), f"exit {code}, {err[-300:]}")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not {"win-claude", "win-codex"} <= snapshot_peers().keys():
         time.sleep(0.2)
@@ -499,6 +543,7 @@ try:
     check("the hub lists both sessions' peers",
           peers.get("win-claude") == "claude-code" and peers.get("win-codex") == "codex", json.dumps(peers))
 
+    old_short = windows and not line.startswith("& ") and bool(codex_program(line)) and codex_program(line) != exe
     moved = install("第二份 amesh")
     copies.append(moved)
     for host in ("claude-code", "codex"):
@@ -513,14 +558,17 @@ try:
     code, _, err = run([moved_claude.get("command", moved), *moved_claude.get("args", [])], payload("win-claude-moved"))
     check("the moved Claude hook runs from a path with a space", code == 0,
           f"exit {code}, handler {moved_claude}, {err[-300:]}")
-    moved_codex = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if moved in h.get("command", "")), {})
+    moved_codex = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if codex_names(h, moved)), {})
     moved_line = moved_codex.get("command", "")
-    if windows:
-        code, _, err = run(f'"{os.environ.get("COMSPEC", "cmd.exe")}" /C "{moved_line}"', payload("win-codex-moved"))
-    else:
-        code, _, err = run([os.environ.get("SHELL", "/bin/sh"), "-lc", moved_line], payload("win-codex-moved"))
-    check("the moved Codex hook line runs from a path with a space", code == 0,
+    code, out, err = run_codex_hook(moved_line, payload("win-codex-moved"))
+    check("the moved Codex hook line runs from a path with a space", codex_hook_ran(code, out),
           f"exit {code}, line {moved_line!r}, {err[-300:]}")
+    if old_short:
+        check("setup --from follows the old Codex short spelling while its executable exists",
+              os.path.isfile(exe) and all(naming(exe)[f"codex {event}"] == 0 and naming(moved)[f"codex {event}"] == 1
+                                           for event in CODEX_EVENTS), f"old {line!r}, new {moved_line!r}")
+    elif windows:
+        print("     this volume had no usable short spelling for the old executable")
 
     fresh = os.path.join(root, "fresh")
     os.makedirs(fresh)
@@ -537,17 +585,34 @@ try:
     foreign_kept("through uninstall")
 
     if windows:
-        for directory in ("100%", "wow!"):
+        for index, directory in enumerate(("100%", "wow!", "it's & tools")):
             program = install(directory)
-            bare = os.path.join(root, f"home-{len(failures)}-{directory.strip('%!')}")
-            os.makedirs(bare)
-            code, _, err = run([program, "setup", "--home", bare])
-            written = [os.path.join(d, f) for d, _, fs in os.walk(bare) for f in fs]
-            check(f"setup refuses a program under {directory} and writes nothing",
-                  code not in (0, None) and not written, f"exit {code}, wrote {written}, {err[-300:]}")
-            code, _, err = run([program, "setup", "claude-code", "--home", bare])
-            claude = handlers(read_json(paths(bare)["claude"]), "SessionStart")
-            check(f"Claude Code alone takes a program under {directory}, no shell reading it",
+            copies.append(program)
+            base = os.path.join(root, f"special-home-{index}")
+            os.makedirs(base)
+            peer = f"special-codex-{index}"
+            code, _, err = run([program, "setup", "codex", "--home", base, "--peer-id", peer])
+            hooks = handlers(read_json(paths(base)["codex"]), "SessionStart")
+            handler = next((h for h in hooks if codex_names(h, program)), {})
+            check(f"setup Codex takes a program under {directory}", code == 0 and
+                  codex_hook_shape(handler, program, "session", peer), f"exit {code}, hook {handler}, {err[-300:]}")
+            line = handler.get("command", "")
+            if line.startswith("& "):
+                check(f"setup warns that the hook under {directory} needs PowerShell",
+                      "require PowerShell" in err, err[-300:])
+            code, out, err = run_codex_hook(line, payload(f"special-session-{index}"))
+            check(f"the Codex hook under {directory} runs in PowerShell", codex_hook_ran(code, out),
+                  f"exit {code}, line {line!r}, {err[-300:]}")
+            if not line.startswith("& "):
+                # The volume may supply short names for every path used here. Exercise the
+                # literal fallback in the actual shell as well, without changing its policy.
+                literal = "& '" + program.replace("'", "''") + f"' hook session --backend=codex --peer-id={peer}"
+                code, out, err = run_codex_hook(literal, payload(f"special-session-{index}"))
+                check(f"the PowerShell literal under {directory} also runs", codex_hook_ran(code, out),
+                      f"exit {code}, line {literal!r}, {err[-300:]}")
+            code, _, err = run([program, "setup", "claude-code", "--home", base])
+            claude = handlers(read_json(paths(base)["claude"]), "SessionStart")
+            check(f"Claude Code takes a program under {directory}, no shell reading it",
                   code == 0 and any(h.get("command") == program for h in claude), f"exit {code}, {err[-300:]}")
     approved = {"type": "command", "command": "approved-and-turned-off", "timeout": 5}
     unapproved = {"type": "command", "command": "never-approved", "timeout": 5}
@@ -571,7 +636,7 @@ try:
         code, _, err = run(argv)
         after = codex_hooks(codex_home)
         states = {h.get("command"): (h.get("trustStatus"), h.get("enabled")) for h in after or []}
-        mine = [h for h in after or [] if exe in h.get("command", "")]
+        mine = [h for h in after or [] if codex_names(h, exe)]
         check(f"a real Codex lists the hooks around {action}", after is not None and code == 0
               and before.get(approved["command"]) == ("trusted", False), f"exit {code} {err[-200:]} before {before}")
         check(f"after {action} Codex keeps the user's approved hook approved and off",

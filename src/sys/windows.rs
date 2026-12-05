@@ -20,8 +20,9 @@ use windows_sys::Win32::Foundation::{
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, WriteFile, FILE_APPEND_DATA, FILE_FLAG_OVERLAPPED,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA, SECURITY_IDENTIFICATION, SYNCHRONIZE,
+    FileIdInfo, GetFileInformationByHandleEx, GetShortPathNameW, WriteFile, FILE_APPEND_DATA,
+    FILE_FLAG_OVERLAPPED, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
+    SECURITY_IDENTIFICATION, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -319,11 +320,34 @@ pub(crate) async fn local_endpoint_alive(path: &Path) -> bool {
 /* Claude Code takes nothing on its inbox pipe here before a valid auth line */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = true;
 
-/* One word of the line a host hands cmd.exe to run a hook (Codex runs %COMSPEC% /C with it),
-double-quoted. Inside the quotes cmd still expands %NAME%, and !NAME! once delayed expansion
-is on, and a quote ends the word, so a text with any of the three has no safe form here */
+/* some volumes no longer make short names; the caller checks whether the returned
+spelling can actually be used without quoting */
+pub(crate) fn short_path(path: &str) -> Option<String> {
+    let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut short = vec![0u16; size as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), size) };
+    if written == 0 || written >= size {
+        return None;
+    }
+    String::from_utf16(&short[..written as usize]).ok()
+}
+
+/* the shell's command spelling and its arguments are distinct: peer ids are already
+safe bare words */
 pub(crate) fn shell_word(text: &str) -> Option<String> {
-    (!text.contains(['"', '%', '!'])).then(|| format!("\"{text}\""))
+    super::windows_program_word(text, short_path)
+}
+
+pub(crate) fn shell_arg_word(text: &str) -> Option<String> {
+    super::windows_bare_word(text).then(|| text.into())
+}
+
+pub(crate) fn codex_program(line: &str) -> Option<(String, &str)> {
+    super::powershell_program(line)
 }
 
 /* Windows matches file names without regard to case */

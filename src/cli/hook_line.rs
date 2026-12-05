@@ -19,22 +19,25 @@ fn amesh_words(subcommand: &str, backend: Backend, peer_id: Option<&str>) -> Vec
     words
 }
 
-/* one word of a hook line, or why the platform's shell cannot be handed it */
-fn shell_word(text: &str) -> Result<String> {
+/* the executable word of a hook line */
+fn program_word(text: &str) -> Result<String> {
     crate::sys::shell_word(text).ok_or_else(|| {
         format!("{text}: the shell that runs hook lines here would read part of this as something else; install amesh at a path without it").into()
     })
 }
 
 /* the program and its words as one line for the platform's shell */
-fn line(program: &str, words: &[String]) -> Result<String> {
-    let mut line = shell_word(program)?;
+pub(super) fn line(program: &str, words: &[String]) -> Result<String> {
+    let mut line = program_word(program)?;
     for word in words {
         line.push(' ');
         match word.strip_prefix("--peer-id=") {
             Some(id) => {
                 line.push_str("--peer-id=");
-                line.push_str(&shell_word(id)?);
+                if !crate::hub::valid_peer_id(id) {
+                    return Err("invalid hook peer id".into());
+                }
+                line.push_str(&crate::sys::shell_arg_word(id).ok_or("invalid hook peer id")?);
             }
             None => line.push_str(word),
         }
@@ -59,7 +62,11 @@ pub(super) fn handler(
 
 /* an error, before setup writes anything, when a hook line could not name this program */
 pub(super) fn line_names(executable: &str) -> Result<()> {
-    shell_word(executable).map(drop)
+    let word = program_word(executable)?;
+    if word.starts_with("& ") {
+        eprintln!("amesh: Codex hooks for this path require PowerShell; they will not run with cmd.exe as Codex's shell");
+    }
+    Ok(())
 }
 
 /* The word at the start of a line, bare or quoted as amesh quotes one for a POSIX shell, a
@@ -110,7 +117,11 @@ fn parts(handler: &Value, backend: Backend) -> Option<(String, Vec<String>)> {
             .collect::<Option<_>>()?;
         return Some((command.to_owned(), words));
     }
-    let (program, rest) = first_word(command)?;
+    let (program, rest) = if backend == Backend::Codex {
+        crate::sys::codex_program(command).or_else(|| first_word(command))?
+    } else {
+        first_word(command)?
+    };
     let words = rest
         .strip_prefix(' ')?
         .split(' ')
