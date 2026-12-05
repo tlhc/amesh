@@ -4724,7 +4724,7 @@ fn tell_activity_again(session: Option<&str>) {
     }));
 }
 
-const OPEN_ASK_REMINDER: &str = "These are still-open asks shown earlier, not new assignments. If the full original request is missing from context or uncertain (for example after compaction), first use amesh_wait with its correlation_id and timeout_seconds 0. Follow the complete request and the user's current authorization; do not redo work based on fragments or memory.";
+const OPEN_ASK_REMINDER: &str = "Rows that name only a correlation_id and from_peer are still-open asks shown earlier, not new assignments. If the full original request is missing from context or uncertain (for example after compaction), first use amesh_wait with its correlation_id and timeout_seconds 0. Follow the complete request and the user's current authorization; do not redo work based on fragments or memory.";
 
 fn hook(raw: &[String]) -> Result<()> {
     if raw.first().map(String::as_str) == Some("hold") {
@@ -4961,7 +4961,22 @@ fn hook(raw: &[String]) -> Result<()> {
         .or_else(|| pending["asks"].as_array())
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
-    /* an ask's own input, a leased record, or a record on its way through the Claude inbox
+    let shown_ids: HashSet<&str> = asks
+        .iter()
+        .filter(|ask| ask["shown"] == true)
+        .filter_map(|ask| ask["correlation_id"].as_str())
+        .collect();
+    /* a leased copy of an ask already shown belongs in the reminder, while the original
+    batch still settles through the same transport. */
+    let visible_inbox: Vec<&Value> = inbox
+        .into_iter()
+        .flatten()
+        .filter(|record| {
+            !(record["type"] == "ask"
+                && record["correlation_id"].as_str().is_some_and(|cid| shown_ids.contains(cid)))
+        })
+        .collect();
+    /* an ask's own input, an unseen leased record, or a record on its way through the Claude inbox
     already carries its text. Pi also names records its extension is bringing into the
     session. The list names asks already shown, with one shared instruction for reading
     them back; a compact or clear restores their text as old work, not a new assignment. */
@@ -4976,11 +4991,9 @@ fn hook(raw: &[String]) -> Result<()> {
     let carried = |ask: &Value| {
         let cid = ask["correlation_id"].as_str().unwrap_or("");
         pi_carried.is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(cid)))
-            || inbox.is_some_and(|records| {
-                records
-                    .iter()
-                    .any(|record| record["type"] == "ask" && record["correlation_id"] == cid)
-            })
+            || visible_inbox
+                .iter()
+                .any(|record| record["type"] == "ask" && record["correlation_id"] == cid)
             || (!prompt.is_empty()
                 && prompt.contains(&crate::bridge::format_inbound(
                     ask["from_peer"].as_str().unwrap_or(""),
@@ -5036,13 +5049,11 @@ fn hook(raw: &[String]) -> Result<()> {
         context.push('\n');
         context.push_str(OPEN_ASK_REMINDER);
     }
-    if backend != Backend::Pi {
-        if let Some(inbox) = inbox.filter(|records| !records.is_empty()) {
-            context.push_str(&format!(
-                "\nInbox:\n{}",
-                serde_json::to_string_pretty(inbox)?
-            ));
-        }
+    if backend != Backend::Pi && !visible_inbox.is_empty() {
+        context.push_str(&format!(
+            "\nInbox:\n{}",
+            serde_json::to_string_pretty(&visible_inbox)?
+        ));
     }
     if backend == Backend::Pi {
         println!(
@@ -5050,18 +5061,18 @@ fn hook(raw: &[String]) -> Result<()> {
             json!({"peer_id": peer_id, "context": context, "pending": listed, "inbox": inbox.cloned().unwrap_or_else(Vec::new), "lease": pending["lease"], "whole": whole})
         );
     } else if event == "Stop" {
-        if !listed.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || !visible_inbox.is_empty() {
             println!("{}", json!({"decision": "block", "reason": context}));
         } else {
             report_activity(session, "idle", backend, "stop", false);
         }
     } else if event == "Notification" {
-        if !listed.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || !visible_inbox.is_empty() {
             println!("{}", json!({"systemMessage": context}));
         }
     } else if event == "SessionStart"
         || !listed.is_empty()
-        || inbox.map(|v| !v.is_empty()).unwrap_or(false)
+        || !visible_inbox.is_empty()
     {
         println!(
             "{}",
@@ -5081,9 +5092,7 @@ fn hook(raw: &[String]) -> Result<()> {
     {
         let printed = |id: &str| {
             listed.iter().any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
-                || inbox.is_some_and(|records| {
-                    records.iter().any(|record| record["type"] == "ask" && record["correlation_id"] == id)
-                })
+                || visible_inbox.iter().any(|record| record["type"] == "ask" && record["correlation_id"] == id)
         };
         let shown: Vec<&str> = asks
             .iter()
