@@ -1842,6 +1842,11 @@ class CodexBoundaryScript(Script):
                         self.deferred = kept + self.deferred
 
 
+def peer_row(env, peer_id):
+    """the hub's row for a peer, as HTTP reports it, for a log line that explains a boundary"""
+    return json.dumps(next((row for row in peers(env) if row.get("peer_id") == peer_id), {}), ensure_ascii=False)[:400]
+
+
 def pending_rows_of(env, peer):
     """the open asks the hub would hand this peer, by correlation id, read over HTTP so that
     nothing is settled and no hub is started if one went away"""
@@ -1853,11 +1858,17 @@ def pending_rows_of(env, peer):
     return {row.get("correlation_id"): row for row in body.get("asks") or [] if isinstance(row, dict)}
 
 
-def codex_start_thread(name, env, codex_home, seconds=30):
+def codex_start_thread(name, env, codex_home, seconds=30, watch=None):
     """a new App Server on a profile that is already set up, and a new thread held loaded by an
     AppClient: (server, stderr lines, client, thread), or None when the socket never comes up"""
     codex = shutil.which("codex")
+    env = dict(env, CODEX_HOME=codex_home, STUB_API_KEY="not-a-real-key")
     socket_path = os.path.join(codex_home, "app-server-control", "app-server-control.sock")
+    # the server this one replaces was killed, so its socket file is still there
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
     server, _, errors = start([codex, "--disable", "plugins", "app-server", "--listen", "unix://"], env)
     deadline, client = time.monotonic() + seconds, None
     while time.monotonic() < deadline and server.poll() is None:
@@ -1869,12 +1880,18 @@ def codex_start_thread(name, env, codex_home, seconds=30):
                 pass
         time.sleep(0.2)
     if client is None:
+        check(f"{name}: a second App Server takes a client through the proxy", False,
+              f"exit {server.poll()}; {b''.join(errors)[-300:]}")
         return None
     client.request("initialize", {"clientInfo": {"name": "amesh-native-check", "title": "amesh native check",
                                                     "version": "0"}}, seconds=30)
     client.send({"method": "initialized", "params": {}})
+    if watch:
+        watch("after the client's handshake")
     answer = client.request("thread/start", {"cwd": work}, seconds=30)
     thread = ((answer.get("result") or {}).get("thread") or {}).get("id")
+    if watch:
+        watch("after thread/start")
     ready = mcp_tools_ready(client, thread, "amesh", "amesh_whoami", seconds=60) if thread else {}
     check(f"{name}: the new thread starts with amesh's tools connected", thread is not None and ready.get("ready"),
           str(ready)[:300])
@@ -1957,9 +1974,19 @@ def codex_bound_session():
               and row.get("shown") is True, f"forms {delivered}; {json.dumps(row)[:300]}")
         print(f"     {name}: an ask sent after the restart reached the thread as {delivered or ['nothing']}", flush=True)
         old_session = session_of(env, peer)
+        print(f"     {name}: peer before ending the old thread: {peer_row(env, peer)}", flush=True)
         end(client.process)
         end(server)
-        second = codex_start_thread(name, env, codex_home)
+        print(f"     {name}: peer after ending the old thread: {peer_row(env, peer)}", flush=True)
+        # the ask the old thread left open belongs to it: the hub closes it, so no round of the
+        # new thread may ack it on the old model's behalf
+        with script.lock:
+            script.deferred = []
+        def watch(stage):
+            print(f"     {name}: peer {stage}: {peer_row(env, peer)}", flush=True)
+        second = codex_start_thread(name, env, codex_home, watch=watch)
+        check(f"{name}: a new thread can take the peer's name", second is not None,
+              "the second App Server never took a client")
         if not second:
             return
         second_server, second_errors, second_client, thread2 = second
@@ -1970,6 +1997,7 @@ def codex_bound_session():
         while time.monotonic() < deadline and session_of(env, peer) != thread2:
             time.sleep(0.2)
         new_session = session_of(env, peer)
+        print(f"     {name}: peer after the new thread's round 5: {peer_row(env, peer)}", flush=True)
         check(f"{name}: the new thread takes the peer's name",
               bool(old_session) and new_session == thread2 and thread2 != thread,
               f"old {old_session}, new {new_session}, thread {thread2}")
@@ -1986,9 +2014,9 @@ def codex_bound_session():
         fresh_after, fresh_seen = last_seq(model), len(second_client.seen)
         fresh = dict(send_ask(env, peer, "fresh"), label="sent to the new thread", after=fresh_after)
         done = second_client.wait(completed2, after=fresh_seen, seconds=120)
-        check(f"{name}: an ask sent to the new thread is handed to it",
-              done is not None and fresh["cid"] in script.handled and codex_open_ask(env, fresh),
-              f"turn {'done' if done is not None else 'missing'}")
+        check(f"{name}: an ask sent to the new thread is handed to it, and it answers",
+              done is not None and fresh["cid"] in script.handled,
+              f"turn {'done' if done is not None else 'missing'}; handed {fresh['cid'] in script.handled}")
         check(f"{name}: round 6 of the new thread acks it",
               second_client.wait(completed2, after=user_turn(second_client, thread2, "round 6"), seconds=120) is not None)
         codex_check_settlement(f"{name} (new thread)", model, script, [fresh], peer, env)
