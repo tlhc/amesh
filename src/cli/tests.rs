@@ -1,12 +1,11 @@
 use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
-use crate::sys::run_with_timeout;
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
-#[test]
-fn inject_claude_inbox_writes_user_frame() {
+#[tokio::test]
+async fn inject_claude_inbox_writes_user_frame() {
     use std::os::unix::net::UnixListener;
     let path = PathBuf::from(format!(
         "/tmp/amesh-in-{}.sock",
@@ -26,7 +25,9 @@ fn inject_claude_inbox_writes_user_frame() {
             line
         }
     });
-    inject_claude_inbox(path.to_str().unwrap(), None, "hello-inbox").unwrap();
+    inject_claude_inbox(path.to_str().unwrap(), None, "hello-inbox")
+        .await
+        .unwrap();
     let line = reader.join().unwrap();
     let frame: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(frame["type"], "user");
@@ -381,16 +382,6 @@ fn drop_inbox_stamp_keeps_a_successor_file() {
     drop_inbox_stamp_path(&path, 1);
     assert!(path.exists(), "legacy stamp without pid must stay");
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn inject_claude_inbox_connect_times_out() {
-    let err = run_with_timeout(Duration::from_millis(50), || {
-        thread::sleep(Duration::from_secs(2));
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]

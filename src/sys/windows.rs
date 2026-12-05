@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
 use std::task::{Context, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use windows_sys::Win32::Foundation::{
     SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
@@ -148,26 +148,6 @@ pub(crate) async fn connect_local(_: &Path) -> io::Result<LocalStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the Codex app-server socket is not supported on Windows yet",
-    ))
-}
-
-/* the Claude Code inbox pipe is not reached from here yet, so this type has no value */
-pub(crate) enum LocalConn {}
-
-impl io::Write for LocalConn {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        match *self {}
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match *self {}
-    }
-}
-
-pub(crate) fn connect_local_blocking(_: &str, _: Duration) -> io::Result<LocalConn> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the Claude Code inbox pipe is not supported on Windows yet",
     ))
 }
 

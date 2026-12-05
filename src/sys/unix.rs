@@ -4,12 +4,10 @@ use std::future::Future;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
-use std::time::Duration;
 
 /* the user's home directory, as the environment names it */
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -36,43 +34,11 @@ pub(crate) fn starter_token() -> String {
     std::process::id().to_string()
 }
 
-/* a stream to a socket file, for a caller on the runtime */
+/* a stream to the socket file a local host listens on */
 pub(crate) type LocalStream = tokio::net::UnixStream;
-
-/* the same, for a caller that blocks */
-pub(crate) type LocalConn = UnixStream;
 
 pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
-}
-
-/* UnixStream has no connect_timeout on rustc 1.98, so the connect runs in a thread bounded
-by recv_timeout. Reads and writes get the same limit */
-pub(crate) fn connect_local_blocking(path: &str, limit: Duration) -> io::Result<LocalConn> {
-    let path = path.to_owned();
-    let conn = run_with_timeout(limit, move || UnixStream::connect(path))?;
-    conn.set_read_timeout(Some(limit))?;
-    conn.set_write_timeout(Some(limit))?;
-    Ok(conn)
-}
-
-pub(crate) fn run_with_timeout<T: Send + 'static>(
-    timeout: Duration,
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(io::Error::other("timeout worker dropped"))
-        }
-    }
 }
 
 /* a child's standard descriptors are set up in the child, so it holds this process's own
