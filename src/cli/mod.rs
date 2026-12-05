@@ -4961,6 +4961,8 @@ fn hook(raw: &[String]) -> Result<()> {
         .or_else(|| pending["asks"].as_array())
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
+    /* /asks/pending returns only open asks, and retire_ask_copies clears shown on close,
+    so this set cannot filter an owed copy of a closed ask. */
     let shown_ids: HashSet<&str> = asks
         .iter()
         .filter(|ask| ask["shown"] == true)
