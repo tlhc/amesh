@@ -14,12 +14,15 @@ use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    SYSTEMTIME, WAIT_OBJECT_0,
+    SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_APPEND_DATA, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
     FILE_WRITE_DATA, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -81,6 +84,19 @@ pub(crate) fn starter_token() -> String {
     match started_at(unsafe { GetCurrentProcess() }) {
         Some(started) => format!("{pid}:{started}"),
         None => pid.to_string(),
+    }
+}
+
+/* A child started here receives every inheritable handle this process holds, whatever its
+standard handles are set to, and the standard handles a host passes down arrive inheritable:
+a hub started by `amesh mcp` would hold the host's pipes open after mcp exits. A child meant
+to share a standard handle still gets one, as std hands it its own inheritable copy */
+pub(crate) fn keep_std_handles_private() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(which) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
     }
 }
 

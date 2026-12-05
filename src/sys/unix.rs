@@ -75,6 +75,10 @@ pub(crate) fn run_with_timeout<T: Send + 'static>(
     }
 }
 
+/* a child's standard descriptors are set up in the child, so it holds this process's own
+only when it is handed them */
+pub(crate) fn keep_std_handles_private() {}
+
 /* Starts the command so that it outlives this process and leaves its session. Some is the
 child, to watch and to reap; None would mean the start went through another process and no
 handle on the new one came back, which Unix never needs. Either way an error is a start that
