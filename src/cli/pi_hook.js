@@ -1,8 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import {
   closeSync,
-  fstatSync,
-  ftruncateSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -10,6 +8,7 @@ import {
   readSync,
   renameSync,
   statSync,
+  truncateSync,
   writeSync,
 } from "node:fs";
 import http from "node:http";
@@ -61,7 +60,7 @@ function StateFile() {
       file = `${file.slice(0, -5)}.db`;
     }
   } else {
-    file = join(process.env.HOME || homedir(), ".amesh", "state.db");
+    file = join(homedir(), ".amesh", "state.db");
   }
   return file;
 }
@@ -138,7 +137,7 @@ const logLimit = 8 * 1024 * 1024;
 
 function LogDir() {
   const agent =
-    process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || homedir(), ".pi", "agent");
+    process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   return join(agent, "amesh-inbox");
 }
 
@@ -252,15 +251,20 @@ async function Ensure() {
   let log;
   try {
     mkdirSync(dir, { recursive: true });
-    log = openSync(join(dir, "serve.log"), "a");
-    if (fstatSync(log).size > 1_000_000) {
-      ftruncateSync(log, 0);
+    const logFile = join(dir, "serve.log");
+    /* cut by path: Windows shortens a file only through a handle that may write anywhere in it,
+    which a handle opened for appending may not */
+    if ((statSync(logFile, { throwIfNoEntry: false })?.size ?? 0) > 1_000_000) {
+      truncateSync(logFile, 0);
     }
+    log = openSync(logFile, "a");
     const child = spawn(executable, ["serve"], {
       detached: true,
       stdio: ["ignore", log, log],
       cwd: dir,
-      env: { ...process.env, AMESH_STATE: file },
+      /* on Windows the hub would stay in Pi's process tree and end with it; amesh starts itself
+      anew outside the tree when it finds this, the handshake its own detached start uses */
+      env: { ...process.env, AMESH_STATE: file, AMESH_RELAUNCH_DETACHED: "1" },
     });
     child.on("error", () => {});
     child.unref();
