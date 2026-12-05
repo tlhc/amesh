@@ -1713,8 +1713,26 @@ fn configured_profile(args: &Args, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/* Codex's directory while CODEX_HOME is unset, spelled as Codex spells it in its trust keys:
+the account's home as Codex finds it, links and all, with .codex after it; --home in its
+place */
+fn codex_default_profile(args: &Args, root: &Path) -> PathBuf {
+    match crate::sys::account_home_dir().filter(|_| !args.flags.contains_key("home")) {
+        Some(home) => home.join(".codex"),
+        None => crate::sys::unprefixed(root.join(".codex")),
+    }
+}
+
+/* CODEX_HOME made canonical, as Codex requires it and spells it, or as given while it does not
+exist yet */
+fn codex_configured_profile(args: &Args) -> Option<PathBuf> {
+    configured_profile(args, "CODEX_HOME")
+        .map(|dir| crate::sys::canonical(&dir).map_or(dir, crate::sys::unprefixed))
+}
+
+/* Codex's directory as Codex names it in its trust keys (0.172.0 utils/home-dir) */
 fn codex_profile(args: &Args, root: &Path) -> PathBuf {
-    configured_profile(args, "CODEX_HOME").unwrap_or_else(|| root.join(".codex"))
+    codex_configured_profile(args).unwrap_or_else(|| codex_default_profile(args, root))
 }
 
 fn claude_profile(args: &Args, root: &Path) -> (PathBuf, PathBuf) {
@@ -1806,13 +1824,18 @@ fn doctor(args: &Args) -> Result<Value> {
                         .is_ok_and(|source| source.starts_with(AMESH_OPENCODE_HOOK_MARK));
             }
             serde_json::from_str::<Value>(&text).is_ok_and(|config| {
-                ["SessionStart", "UserPromptSubmit", "Stop"]
+                AMESH_HOOK_EVENTS
                     .iter()
-                    .all(|event| {
+                    .filter(|(event, _)| {
+                        matches!(*event, "SessionStart" | "UserPromptSubmit" | "Stop")
+                    })
+                    .all(|&(event, subcommand)| {
                         config["hooks"][event].as_array().is_some_and(|groups| {
                             groups.iter().any(|group| {
                                 group["hooks"].as_array().is_some_and(|handlers| {
-                                    handlers.iter().any(hook_line::is_amesh)
+                                    handlers.iter().any(|handler| {
+                                        hook_line::is_amesh(handler, subcommand, backend)
+                                    })
                                 })
                             })
                         })
@@ -2287,13 +2310,18 @@ fn read_optional(path: &Path) -> Result<String> {
     }
 }
 
-/* a symlinked config, as in a dotfiles checkout, is written through to its target, even a
-target that does not exist yet; a file that exists keeps its mode, a new one is private */
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = crate::sys::canonical(path).unwrap_or_else(|_| match fs::read_link(path) {
+/* the file a write to this path lands in: a symlinked config, as in a dotfiles checkout, is
+written through to its target, even a target that does not exist yet */
+fn written_path(path: &Path) -> PathBuf {
+    crate::sys::canonical(path).unwrap_or_else(|_| match fs::read_link(path) {
         Ok(link) => path.parent().unwrap_or(Path::new("")).join(link),
         Err(_) => path.to_path_buf(),
-    });
+    })
+}
+
+/* a file that exists keeps its mode, a new one is private */
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = written_path(path);
     let write = || -> io::Result<()> {
         let parent = path
             .parent()
@@ -2319,6 +2347,41 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         result
     };
     write().map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+/* Writes the files in turn, every content worked out before the first write. When a write
+fails, each file written before it goes back to what it held, unless something else has
+changed it since, and the error names any file left changed */
+fn write_together(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let mut held = Vec::new();
+    for (path, _) in files {
+        held.push(match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        });
+    }
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        let Err(error) = write_atomic(path, bytes) else {
+            continue;
+        };
+        let mut left = Vec::new();
+        for ((path, bytes), held) in files[..index].iter().zip(&held) {
+            let restored = fs::read(path).is_ok_and(|now| now == *bytes)
+                && match held {
+                    Some(held) => write_atomic(path, held).is_ok(),
+                    None => fs::remove_file(written_path(path)).is_ok(),
+                };
+            if !restored {
+                left.push(path.display().to_string());
+            }
+        }
+        if left.is_empty() {
+            return Err(error);
+        }
+        return Err(format!("{error}; left changed: {}", left.join(", ")).into());
+    }
+    Ok(())
 }
 
 fn is_amesh_temporary_file(name: &str) -> bool {
@@ -2470,6 +2533,9 @@ fn setup(args: &Args) -> Result<()> {
             "OpenCode does not support --peer-id; select another runtime explicitly".into(),
         );
     }
+    if runtimes.contains(&Backend::Codex) {
+        hook_line::line_names(&std::env::current_exe()?.to_string_lossy())?;
+    }
     if let Some(from) = args.flags.get("from") {
         if args.flags.contains_key("peer-id") {
             return Err("setup --from preserves existing peer IDs".into());
@@ -2511,11 +2577,10 @@ fn setup(args: &Args) -> Result<()> {
                 println!("installed opencode plugin at {}", paths[1].display());
             }
             Backend::Codex => {
-                let mut profile = codex_profile(args, &root);
-                if configured_profile(args, "CODEX_HOME").is_some() {
-                    fs::create_dir_all(&profile)?;
-                    profile = crate::sys::canonical(&profile)?;
+                if let Some(dir) = configured_profile(args, "CODEX_HOME") {
+                    fs::create_dir_all(dir)?;
                 }
+                let profile = codex_profile(args, &root);
                 install_hooks(&profile.join("hooks.json"), backend, &executable, peer_id)?;
                 println!("installed {backend} hooks under {}", profile.display());
             }
@@ -2672,18 +2737,11 @@ fn install_hooks(
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or("hook event must be an array")?;
-        for group in groups.iter_mut() {
-            let handlers = group
-                .get_mut("hooks")
-                .and_then(Value::as_array_mut)
-                .ok_or("hook group must contain a hooks array")?;
-            handlers.retain(|handler| !hook_line::is_amesh(handler));
+        let label = codex_label(event).filter(|_| backend == Backend::Codex);
+        let (moves, taken) = take_out_amesh(groups, subcommand, backend);
+        if let Some(label) = label {
+            move_codex_trust(&mut config, path, label, &moves, &taken);
         }
-        groups.retain(|group| {
-            group["hooks"]
-                .as_array()
-                .is_some_and(|handlers| !handlers.is_empty())
-        });
         let matcher = if event == "Notification" {
             Some("permission_prompt|idle_prompt")
         } else if event == "PostToolUse" {
@@ -2693,7 +2751,7 @@ fn install_hooks(
         } else {
             None
         };
-        let mut handler = hook_line::handler(executable, subcommand, backend, peer_id);
+        let mut handler = hook_line::handler(executable, subcommand, backend, peer_id)?;
         handler["timeout"] = json!(10);
         let mut group = json!({"hooks": [handler]});
         if let Some(matcher) = matcher {
@@ -2704,28 +2762,22 @@ fn install_hooks(
         if event == "PostToolUse" {
             group["hooks"][0]["async"] = json!(true);
         }
-        if backend == Backend::Codex {
-            let label = match event {
-                "SessionStart" => "session_start",
-                "Stop" => "stop",
-                _ => "user_prompt_submit",
-            };
-            let mut identity = group.clone();
-            identity["event_name"] = json!(label);
-            identity["hooks"][0]["async"] = json!(false);
-            let hash = format!(
-                "sha256:{:x}",
-                Sha256::digest(serde_json::to_vec(&identity)?)
+        if let Some(label) = label {
+            let mut record = toml_edit::Table::new();
+            record.insert(
+                "trusted_hash",
+                value(codex_trust_hash(&group, &group["hooks"][0], label)?),
             );
             let key = format!("{}:{label}:{}:0", path.display(), groups.len());
             set_toml(
                 &mut config,
-                &["hooks", "state", &key, "trusted_hash"],
-                value(hash),
+                &["hooks", "state", &key],
+                toml_edit::Item::Table(record),
             )?;
         }
         groups.push(group);
     }
+    let mut files = Vec::new();
     if backend == Backend::Codex {
         set_toml(&mut config, &["features", "hooks"], value(true))?;
         set_toml(
@@ -2758,15 +2810,126 @@ fn install_hooks(
                 value(id),
             )?;
         }
-        write_atomic(&config_path, config.to_string().as_bytes())?;
+        files.push((config_path, config.to_string().into_bytes()));
     }
-    write_atomic(path, &serde_json::to_vec_pretty(&settings)?)
+    files.push((path.to_path_buf(), serde_json::to_vec_pretty(&settings)?));
+    write_together(&files)
 }
 
-fn command_basename_amesh(command: &str) -> bool {
-    Path::new(command.trim_matches(|c| c == '\'' || c == '"'))
+/* where a handler sits among an event's groups: its group's index, then its own */
+type Spot = (usize, usize);
+
+/* Takes amesh's hooks for this event out of its groups, and a group with them when they were
+all it held, so nothing else moves further than it must. Returns where each handler left
+moved, as its spot before and after, and the spots of the handlers taken out: Codex keys a
+hook's trust by its spot */
+fn take_out_amesh(
+    groups: &mut Vec<Value>,
+    subcommand: &str,
+    backend: Backend,
+) -> (Vec<(Spot, Spot)>, Vec<Spot>) {
+    let mut moves = Vec::new();
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for (group_index, mut group) in std::mem::take(groups).into_iter().enumerate() {
+        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            let held = handlers.len();
+            let mut left = Vec::new();
+            for (index, handler) in std::mem::take(handlers).into_iter().enumerate() {
+                if hook_line::is_amesh(&handler, subcommand, backend) {
+                    taken.push((group_index, index));
+                } else {
+                    moves.push(((group_index, index), (kept.len(), left.len())));
+                    left.push(handler);
+                }
+            }
+            let emptied = held > 0 && left.is_empty();
+            *handlers = left;
+            if emptied {
+                continue;
+            }
+        }
+        kept.push(group);
+    }
+    *groups = kept;
+    (moves, taken)
+}
+
+/* the name Codex gives a hook event in its trust keys, for the events it takes */
+fn codex_label(event: &str) -> Option<&'static str> {
+    match event {
+        "SessionStart" => Some("session_start"),
+        "UserPromptSubmit" => Some("user_prompt_submit"),
+        "Stop" => Some("stop"),
+        _ => None,
+    }
+}
+
+/* Moves Codex's trust records for one hooks file and event from the spots its handlers left
+to the spots they hold now, and drops the records of the handlers taken out. A record moves
+whole and as it was, so no hook gains a trust it did not have */
+fn move_codex_trust(
+    config: &mut DocumentMut,
+    path: &Path,
+    label: &str,
+    moves: &[(Spot, Spot)],
+    taken: &[Spot],
+) {
+    let Some(state) = config
+        .get_mut("hooks")
+        .and_then(|hooks| hooks.get_mut("state"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    let key = |(group, handler): Spot| format!("{}:{label}:{group}:{handler}", path.display());
+    let moves: Vec<_> = moves.iter().filter(|(from, to)| from != to).collect();
+    let records: Vec<_> = moves
+        .iter()
+        .map(|(from, _)| state.remove(&key(*from)))
+        .collect();
+    for &spot in taken {
+        state.remove(&key(spot));
+    }
+    for ((_, to), record) in moves.iter().zip(records) {
+        state.remove(&key(*to));
+        if let Some(record) = record {
+            state.insert(&key(*to), record);
+        }
+    }
+}
+
+/* The hash Codex trusts a hook by: the handler alone in its group beside the event's label,
+async spelled out, as Codex's discovery normalizes a hook before hashing it */
+fn codex_trust_hash(group: &Value, handler: &Value, label: &str) -> Result<String> {
+    let mut identity = group.clone();
+    identity["event_name"] = json!(label);
+    identity["hooks"] = json!([handler]);
+    if handler.get("async").is_none() {
+        identity["hooks"][0]["async"] = json!(false);
+    }
+    Ok(format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&identity)?)
+    ))
+}
+
+/* whether a program path names amesh: the file amesh, or amesh with this platform's
+executable suffix, compared the way this platform compares file names */
+fn is_amesh_program(path: &str) -> bool {
+    let named = |name: &str, wanted: &str| {
+        if crate::sys::FILE_NAMES_IGNORE_CASE {
+            name.eq_ignore_ascii_case(wanted)
+        } else {
+            name == wanted
+        }
+    };
+    Path::new(path)
         .file_name()
-        .is_some_and(|name| name == "amesh")
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            named(name, "amesh") || named(name, &format!("amesh{}", std::env::consts::EXE_SUFFIX))
+        })
 }
 
 fn json_args_are_mcp(args: &[Value]) -> bool {
@@ -2774,9 +2937,7 @@ fn json_args_are_mcp(args: &[Value]) -> bool {
 }
 
 fn json_amesh_mcp_owned(entry: &Value) -> bool {
-    entry["command"]
-        .as_str()
-        .is_some_and(command_basename_amesh)
+    entry["command"].as_str().is_some_and(is_amesh_program)
         && entry["args"]
             .as_array()
             .is_some_and(|args| json_args_are_mcp(args))
@@ -2791,38 +2952,31 @@ fn toml_amesh_mcp_owned(item: &toml_edit::Item) -> bool {
         .get("args")
         .and_then(|value| value.as_array())
         .is_some_and(|args| args.iter().next().and_then(|value| value.as_str()) == Some("mcp"));
-    command_basename_amesh(command) && has_mcp
+    is_amesh_program(command) && has_mcp
 }
 
-fn strip_amesh_hooks(settings: &mut Value) -> Result<bool> {
+/* takes amesh's hooks out of a hooks file, and with Codex's config and the file's path moves
+the trust records of the hooks that move; true when any hook was amesh's */
+fn strip_amesh_hooks(
+    settings: &mut Value,
+    backend: Backend,
+    mut trust: Option<(&mut DocumentMut, &Path)>,
+) -> bool {
     let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return Ok(false);
+        return false;
     };
     let mut changed = false;
-    for &(event, _) in AMESH_HOOK_EVENTS {
+    for &(event, subcommand) in AMESH_HOOK_EVENTS {
         let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
             continue;
         };
-        let mut drop = vec![false; groups.len()];
-        for (index, group) in groups.iter_mut().enumerate() {
-            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            let before = handlers.len();
-            handlers.retain(|handler| !hook_line::is_amesh(handler));
-            if handlers.len() != before {
-                changed = true;
-                drop[index] = handlers.is_empty();
-            }
+        let (moves, taken) = take_out_amesh(groups, subcommand, backend);
+        if let (Some((config, path)), Some(label)) = (trust.as_mut(), codex_label(event)) {
+            move_codex_trust(config, path, label, &moves, &taken);
         }
-        let mut index = 0;
-        groups.retain(|_| {
-            let keep = !drop[index];
-            index += 1;
-            keep
-        });
+        changed |= !taken.is_empty();
     }
-    Ok(changed)
+    changed
 }
 
 fn uninstall(args: &Args) -> Result<Value> {
@@ -2882,7 +3036,7 @@ fn uninstall(args: &Args) -> Result<Value> {
             Ok(text) => {
                 let mut settings: Value = serde_json::from_str(&text)
                     .map_err(|error| format!("{}: {error}", hooks_path.display()))?;
-                if strip_amesh_hooks(&mut settings)? {
+                if strip_amesh_hooks(&mut settings, Backend::ClaudeCode, None) {
                     would_remove.push(json!({
                         "path": hooks_path.display().to_string(),
                         "kind": "hooks"
@@ -2928,11 +3082,20 @@ fn uninstall(args: &Args) -> Result<Value> {
     if runtimes.contains(&Backend::Codex) {
         let profile = codex_profile(args, &root);
         let hooks_path = profile.join("hooks.json");
+        let config_path = profile.join("config.toml");
+        let mut document: DocumentMut = read_optional(&config_path)?
+            .parse()
+            .map_err(|error| format!("{}: {error}", config_path.display()))?;
+        let config_before = document.to_string();
         match fs::read_to_string(&hooks_path) {
             Ok(text) => {
                 let mut settings: Value = serde_json::from_str(&text)
                     .map_err(|error| format!("{}: {error}", hooks_path.display()))?;
-                if strip_amesh_hooks(&mut settings)? {
+                if strip_amesh_hooks(
+                    &mut settings,
+                    Backend::Codex,
+                    Some((&mut document, &hooks_path)),
+                ) {
                     would_remove.push(json!({
                         "path": hooks_path.display().to_string(),
                         "kind": "hooks"
@@ -2943,45 +3106,35 @@ fn uninstall(args: &Args) -> Result<Value> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", hooks_path.display()).into()),
         }
-        let config_path = profile.join("config.toml");
-        match fs::read_to_string(&config_path) {
-            Ok(text) => {
-                let mut document: DocumentMut = text
-                    .parse()
-                    .map_err(|error| format!("{}: {error}", config_path.display()))?;
-                let owned = document
-                    .get("mcp_servers")
-                    .and_then(|servers| servers.get("amesh"))
-                    .map(toml_amesh_mcp_owned);
-                match owned {
-                    Some(true) => {
-                        document
-                            .get_mut("mcp_servers")
-                            .and_then(|item| item.as_table_like_mut())
-                            .ok_or(".codex/config.toml mcp_servers must be a table")?
-                            .remove("amesh");
-                        would_remove.push(json!({
-                            "path": config_path.display().to_string(),
-                            "kind": "mcp"
-                        }));
-                        writes.push((config_path, document.to_string().into_bytes()));
-                    }
-                    Some(false) => skipped.push(json!({
-                        "path": config_path.display().to_string(),
-                        "reason": "ownership mismatch"
-                    })),
-                    None => {}
-                }
+        let owned = document
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("amesh"))
+            .map(toml_amesh_mcp_owned);
+        match owned {
+            Some(true) => {
+                document
+                    .get_mut("mcp_servers")
+                    .and_then(|item| item.as_table_like_mut())
+                    .ok_or(".codex/config.toml mcp_servers must be a table")?
+                    .remove("amesh");
+                would_remove.push(json!({
+                    "path": config_path.display().to_string(),
+                    "kind": "mcp"
+                }));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", config_path.display()).into()),
+            Some(false) => skipped.push(json!({
+                "path": config_path.display().to_string(),
+                "reason": "ownership mismatch"
+            })),
+            None => {}
+        }
+        if document.to_string() != config_before {
+            writes.push((config_path, document.to_string().into_bytes()));
         }
     }
 
     if apply {
-        for (path, bytes) in &writes {
-            write_atomic(path, bytes)?;
-        }
+        write_together(&writes)?;
         for path in &deletes {
             fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         }

@@ -102,8 +102,9 @@ pub fn app_server_socket() -> PathBuf {
         .join("app-server-control.sock")
 }
 
+/* the account's home as Codex finds it for its own directory */
 fn dirs_home() -> PathBuf {
-    crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    crate::sys::account_home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn parse_flag(args: &[String], name: &str) -> Option<String> {

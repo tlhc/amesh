@@ -65,7 +65,7 @@ amesh peer ask amesh-pi "status of the tests" --from-peer operator
 | codex | hooks in `~/.codex/hooks.json`, MCP in `~/.codex/config.toml` |
 | opencode | `~/.config/opencode/plugins/amesh/{server,tui}.js` |
 
-For custom profiles, `setup`, `doctor`, and `uninstall` use `CODEX_HOME` or `CLAUDE_CONFIG_DIR` for the runtime's hooks and MCP configuration. An explicit `--home` uses the default layout under that directory.
+For custom profiles, `setup`, `doctor`, and `uninstall` use `CODEX_HOME` or `CLAUDE_CONFIG_DIR` for the runtime's hooks and MCP configuration. An explicit `--home` uses the default layout under that directory, resolved to its real path; Codex names its own default directory by the home path as it is written, so leave out `--home` when your home directory is reached through a symlink.
 
 A taken name gets `-2`, `-3`; pi, Claude Code, and Codex can pin one with `--peer-id ID` or `AMESH_PEER_ID`. OpenCode assigns an identity per root session. `amesh mcp`, `amesh hook`, and the pi extension start `amesh serve` when the hub is down and `AMESH_BIND` is loopback, `0.0.0.0` or `::`; it logs to `serve.log` next to the state file. `amesh uninstall [runtime] --apply true` removes the hooks and MCP entries.
 

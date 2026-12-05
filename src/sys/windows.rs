@@ -314,6 +314,74 @@ pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
 /* Claude Code takes nothing on its inbox pipe here before a valid auth line */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = true;
 
+/* One word of the line a host hands cmd.exe to run a hook (Codex runs %COMSPEC% /C with it),
+double-quoted. Inside the quotes cmd still expands %NAME%, and !NAME! once delayed expansion
+is on, and a quote ends the word, so a text with any of the three has no safe form here */
+pub(crate) fn shell_word(text: &str) -> Option<String> {
+    (!text.contains(['"', '%', '!'])).then(|| format!("\"{text}\""))
+}
+
+/* Windows matches file names without regard to case */
+pub(crate) const FILE_NAMES_IGNORE_CASE: bool = true;
+
+/* The account's profile directory as Windows keeps it, the Profile known folder, whatever
+USERPROFILE says: where Codex, through the dirs crate, finds its own directory */
+pub(crate) fn account_home_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let mut path = std::ptr::null_mut();
+    let found = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Profile,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut path,
+        )
+    } == 0;
+    let home = (found && !path.is_null()).then(|| {
+        let length = (0..)
+            .take_while(|&at| unsafe { *path.add(at) } != 0)
+            .count();
+        PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(path, length)
+        }))
+    });
+    /* the buffer is the caller's to free whether the call succeeded or not */
+    unsafe { CoTaskMemFree(path.cast()) };
+    home
+}
+
+/* A canonical path as other programs spell it, without the device prefix canonicalize puts on
+it here: \\?\UNC\server\share and \\.\UNC\server\share become \\server\share, and \\?\ or \\.\
+goes from a path on a drive; any other device path stays as it is. The rule Codex names its
+files by (0.172.0, utils/absolute-path normalize_windows_device_path) */
+pub(crate) fn unprefixed(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let on_drive = |rest: &str| {
+        let bytes = rest.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+    };
+    if let Some(share) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\.\UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\\.\"))
+    {
+        Some(rest) if on_drive(rest) => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /* a running program's file cannot be replaced here, so a new build takes a stop and a start */
 pub(crate) const REPLACES_PROCESS: bool = false;
 

@@ -124,3 +124,25 @@ fn open_capped_append_truncates_over_cap() {
     assert_eq!(fs::read(&path).unwrap(), b"keep");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/* a canonical path loses the device prefix the way Codex drops it: from a share and from a path
+on a drive, and from nothing else */
+#[cfg(windows)]
+#[test]
+fn a_canonical_path_loses_its_device_prefix_as_codex_spells_it() {
+    for (canonical, plain) in [
+        (r"\\?\C:\Users\me\.codex", r"C:\Users\me\.codex"),
+        (r"\\.\D:/work", r"D:/work"),
+        (r"\\?\UNC\server\share\.codex", r"\\server\share\.codex"),
+        (r"\\.\UNC\server\share", r"\\server\share"),
+        (r"\\?\Volume{0d8f}\x", r"\\?\Volume{0d8f}\x"),
+        (r"\\?\C:", r"\\?\C:"),
+        (r"C:\Users\me", r"C:\Users\me"),
+    ] {
+        assert_eq!(
+            super::unprefixed(PathBuf::from(canonical)),
+            PathBuf::from(plain),
+            "{canonical}"
+        );
+    }
+}

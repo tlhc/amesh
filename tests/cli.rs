@@ -173,6 +173,364 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     );
 }
 
+/* setup --from moves a hook Claude Code takes as program and words by its program alone:
+the words, the timeout and every other field stay, and another program's hook stays whole */
+#[test]
+fn setup_from_moves_an_exec_form_hook_by_its_program_alone() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let settings_path = root.join(".claude/settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let handler = |program: &str, args: &[&str]| json!({"type": "command", "command": program, "args": args, "timeout": 10});
+    let prompt = [
+        "hook",
+        "prompt",
+        "--backend=claude-code",
+        "--peer-id=pinned-id",
+    ];
+    let mut tool = handler("/old dir/amesh", &["hook", "tool", "--backend=claude-code"]);
+    tool["async"] = json!(true);
+    let settings = json!({"hooks": {
+        "UserPromptSubmit": [{"hooks": [
+            handler("/old dir/amesh", &prompt),
+            handler("/other/amesh", &prompt),
+        ]}],
+        "PostToolUse": [{"matcher": "*", "hooks": [tool.clone()]}],
+    }});
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    let new = new.to_str().unwrap();
+    assert_eq!(
+        after["hooks"]["UserPromptSubmit"][0]["hooks"],
+        json!([handler(new, &prompt), handler("/other/amesh", &prompt)])
+    );
+    tool["command"] = json!(new);
+    assert_eq!(
+        after["hooks"]["PostToolUse"],
+        json!([{"matcher": "*", "hooks": [tool]}])
+    );
+}
+
+/* Codex trusts each hook by a hash of that handler alone in its group, so setup --from keeps
+the trust of an amesh hook that shares its group with another program's, and leaves that
+program's trust as it was */
+#[test]
+fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let other = json!({"type": "command", "command": "/usr/bin/true", "timeout": 5});
+    let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook prompt --backend=codex"), "timeout": 10});
+    let trust = |handler: &Value| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity = json!({"event_name": "user_prompt_submit", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [other.clone(), amesh("/old dir/amesh")]}]}});
+    fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
+    let key = |index: usize| format!("{}:user_prompt_submit:0:{index}", hooks_path.display());
+    fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
+            key(0),
+            key(1),
+            trust(&amesh("/old dir/amesh"))
+        ),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let moved = amesh(new.to_str().unwrap());
+    assert_eq!(
+        after["hooks"]["UserPromptSubmit"][0]["hooks"],
+        json!([other, moved])
+    );
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let trusted = |index: usize| {
+        config["hooks"]["state"][&key(index)]["trusted_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(trusted(0), "sha256:other");
+    assert_eq!(trusted(1), trust(&moved));
+}
+
+/* Codex keys a hook's trust by where the hook sits, so when setup and uninstall move another
+program's hooks, the records move with them unchanged; amesh's records go with amesh's hooks,
+and no hook gains a record it did not have */
+#[test]
+fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = sandbox.run(args, None);
+        assert!(output.status.success(), "{output:?}");
+    };
+    let codex = fs::canonicalize(&sandbox.root).unwrap().join(".codex");
+    let hooks_path = codex.join("hooks.json");
+    let config_path = codex.join("config.toml");
+    let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
+    let state = || -> Value {
+        let config: toml_edit::DocumentMut =
+            fs::read_to_string(&config_path).unwrap().parse().unwrap();
+        let state = config["hooks"]["state"].as_table_like().unwrap();
+        Value::Object(
+            state
+                .iter()
+                .map(|(key, record)| (key.to_owned(), json!(record.to_string().trim())))
+                .collect(),
+        )
+    };
+    /* a record an earlier amesh's uninstall left where setup puts its prompt hook, of a hook
+    the user had turned off */
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(
+        &config_path,
+        format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:stale\"\nenabled = false\n",
+            key("user_prompt_submit", 0)
+        ),
+    )
+    .unwrap();
+    run(&["setup", "codex", "--home", root]);
+    let written = state()[&key("user_prompt_submit", 0)].clone();
+    assert!(
+        written
+            .as_str()
+            .unwrap()
+            .starts_with("trusted_hash = \"sha256:")
+            && !written.as_str().unwrap().contains("stale")
+            && !written.as_str().unwrap().contains("enabled"),
+        "setup writes amesh's record whole: {written}"
+    );
+    let mut hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let groups = hooks["hooks"]["UserPromptSubmit"].as_array_mut().unwrap();
+    groups.insert(0, json!({"matcher": "user-placeholder", "hooks": []}));
+    groups.push(json!({"hooks": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}));
+    groups.push(json!({"hooks": [{"type": "command", "command": "/usr/bin/false", "timeout": 5}]}));
+    fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
+    let setup_trust = fs::read_to_string(&config_path).unwrap();
+    /* setup wrote amesh's prompt hook at group 0, now group 1 behind the placeholder; the
+    test moves amesh's record with it, as Codex would have asked the user to approve again */
+    let amesh_record = setup_trust.replace(
+        &format!("\"{}\"", key("user_prompt_submit", 0)),
+        &format!("\"{}\"", key("user_prompt_submit", 1)),
+    );
+    assert_ne!(
+        amesh_record, setup_trust,
+        "setup keyed amesh's record at group 0"
+    );
+    fs::write(
+        &config_path,
+        format!(
+            "{amesh_record}\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\nenabled = false\n",
+            key("user_prompt_submit", 2)
+        ),
+    )
+    .unwrap();
+    let theirs = state()[&key("user_prompt_submit", 2)].clone();
+    let amesh = state()[&key("user_prompt_submit", 1)].clone();
+    run(&["setup", "codex", "--home", root]);
+    let after = state();
+    assert_eq!(
+        after[&key("user_prompt_submit", 1)],
+        theirs,
+        "the trusted hook moved from group 2 to group 1: {after}"
+    );
+    assert!(
+        after.get(key("user_prompt_submit", 2)).is_none(),
+        "the unapproved hook moved to group 2 without a record: {after}"
+    );
+    assert_eq!(
+        after[&key("user_prompt_submit", 3)],
+        amesh,
+        "amesh's hook is back, last: {after}"
+    );
+    run(&["uninstall", "codex", "--home", root, "--apply", "true"]);
+    let after = state();
+    assert_eq!(after[&key("user_prompt_submit", 1)], theirs, "{after}");
+    for gone in [
+        key("user_prompt_submit", 2),
+        key("user_prompt_submit", 3),
+        key("session_start", 0),
+        key("stop", 0),
+    ] {
+        assert!(after.get(&gone).is_none(), "{gone} stays: {after}");
+    }
+    let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    assert_eq!(
+        hooks["hooks"]["UserPromptSubmit"][0],
+        json!({"matcher": "user-placeholder", "hooks": []}),
+        "an empty group of the user's keeps its place"
+    );
+}
+
+/* the trust records of a Codex hooks file, by key: the record's text, or Null */
+fn codex_state(config: &Path) -> Value {
+    let config: toml_edit::DocumentMut = fs::read_to_string(config)
+        .unwrap_or_default()
+        .parse()
+        .unwrap();
+    let Some(state) = config
+        .get("hooks")
+        .and_then(|hooks| hooks.get("state"))
+        .and_then(|state| state.as_table_like())
+    else {
+        return json!({});
+    };
+    Value::Object(
+        state
+            .iter()
+            .map(|(key, record)| (key.to_owned(), json!(record.to_string().trim())))
+            .collect(),
+    )
+}
+
+/* Codex names a configured CODEX_HOME by its canonical path, so setup and uninstall key the
+records there both, even when CODEX_HOME is a link: uninstall finds amesh's records to drop
+and moves another program's along with its hook */
+#[cfg(unix)]
+#[test]
+fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.root.join("codex-real");
+    fs::create_dir(&real).unwrap();
+    let link = sandbox.root.join("codex-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let run = |args: &[&str]| {
+        let output = sandbox
+            .command()
+            .env("CODEX_HOME", &link)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run(&["setup", "codex"]);
+    let hooks_path = fs::canonicalize(&real).unwrap().join("hooks.json");
+    let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
+    let mut hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    hooks["hooks"]["UserPromptSubmit"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"hooks": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}));
+    fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
+    let config = real.join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\n",
+        key("user_prompt_submit", 1)
+    ));
+    fs::write(&config, text).unwrap();
+    assert!(
+        codex_state(&config)
+            .get(key("user_prompt_submit", 0))
+            .is_some(),
+        "setup keyed amesh's record by the canonical path: {}",
+        codex_state(&config)
+    );
+    run(&["uninstall", "codex", "--apply", "true"]);
+    let after = codex_state(&config);
+    assert_eq!(
+        after,
+        json!({key("user_prompt_submit", 0): "trusted_hash = \"sha256:theirs\""}),
+        "amesh's records gone, the other hook's moved with it"
+    );
+}
+
+/* With CODEX_HOME unset Codex keeps the home directory as it stands, so when HOME is a link the
+keys name the link */
+#[cfg(unix)]
+#[test]
+fn codex_trust_keys_keep_a_linked_home_as_it_stands() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.root.join("home-real");
+    fs::create_dir(&real).unwrap();
+    let home = sandbox.root.join("home-link");
+    std::os::unix::fs::symlink(&real, &home).unwrap();
+    let output = sandbox
+        .command()
+        .env_remove("CODEX_HOME")
+        .env("HOME", &home)
+        .args(["setup", "codex"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let state = codex_state(&real.join(".codex/config.toml"));
+    let keys: Vec<&String> = state.as_object().unwrap().keys().collect();
+    let expected = format!("{}:", home.join(".codex/hooks.json").display());
+    assert!(
+        keys.len() == 3 && keys.iter().all(|key| key.starts_with(&expected)),
+        "{keys:?} should all start with {expected}"
+    );
+}
+
+/* Setup works out the hooks file and Codex's config before writing either; when the second
+write fails, the first goes back to what it held, so a later setup starts from the records as
+they were */
+#[cfg(unix)]
+#[test]
+fn a_failed_hooks_write_puts_codex_config_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    let codex = sandbox.root.join(".codex");
+    let locked = sandbox.root.join("locked");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("hooks.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(locked.join("hooks.json"), codex.join("hooks.json")).unwrap();
+    let config = codex.join("config.toml");
+    let before = "[hooks.state.\"elsewhere:stop:0:0\"]\ntrusted_hash = \"sha256:theirs\"\n";
+    fs::write(&config, before).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = sandbox.run(&["setup", "codex", "--home", root], None);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !output.status.success(),
+        "the hooks file could not be written: {output:?}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    assert_eq!(fs::read_to_string(locked.join("hooks.json")).unwrap(), "{}");
+}
+
 #[path = "cli/mcp_identity.rs"]
 mod mcp_identity_tests;
 
@@ -2594,7 +2952,10 @@ fn uninstall_strips_owned_amesh_and_skips_foreign() {
     let toml = fs::read_to_string(sandbox.root.join(".codex/config.toml")).unwrap();
     assert!(!toml.contains("[mcp_servers.amesh]"));
     assert!(toml.contains("hooks = true"));
-    assert!(toml.contains("trusted_hash"));
+    assert!(
+        !toml.contains("trusted_hash"),
+        "amesh's trust records go with its hooks: {toml}"
+    );
     let again = sandbox.json(&["uninstall", "--home", root, "--apply", "true"], None);
     assert_eq!(again["would_remove"], json!([]));
     let empty = Sandbox::new();
@@ -4161,12 +4522,23 @@ fn installed_hooks_execute_against_the_daemon() {
     for path in [".claude/settings.json", ".codex/hooks.json"] {
         let config: Value =
             serde_json::from_slice(&fs::read(sandbox.root.join(path)).unwrap()).unwrap();
-        let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        let mut shell = Command::new("sh");
-        let mut child = isolate_session_env(&mut shell, &sandbox.root)
-            .args(["-c", command])
+        let handler = &config["hooks"]["SessionStart"][0]["hooks"][0];
+        let command = handler["command"].as_str().unwrap();
+        /* each host's way: Claude Code starts the program with its words, Codex hands its line
+        to a shell */
+        let mut host = match handler["args"].as_array() {
+            Some(args) => {
+                let mut program = Command::new(command);
+                program.args(args.iter().map(|arg| arg.as_str().unwrap()));
+                program
+            }
+            None => {
+                let mut shell = Command::new("sh");
+                shell.args(["-c", command]);
+                shell
+            }
+        };
+        let mut child = isolate_session_env(&mut host, &sandbox.root)
             .env("AMESH_BIND", &sandbox.bind)
             .env("AMESH_TOKEN", "cli-test-token")
             .env("AMESH_STATE", sandbox.root.join("state.json"))
@@ -9858,10 +10230,10 @@ fn setup_installs_activity_hooks_for_claude_only() {
     let tool = &claude["hooks"]["PostToolUse"][0];
     assert_eq!(tool["matcher"], "*");
     assert_eq!(tool["hooks"][0]["async"], true, "Claude never waits for it");
-    assert!(tool["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .ends_with("hook tool --backend=claude-code"));
+    assert_eq!(
+        tool["hooks"][0]["args"],
+        json!(["hook", "tool", "--backend=claude-code"])
+    );
     let codex: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".codex/hooks.json")).unwrap()).unwrap();
     assert!(

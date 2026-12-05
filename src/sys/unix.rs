@@ -62,6 +62,25 @@ pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
 /* Claude Code's inbox socket here takes an auth line without insisting on one */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
 
+/* One word of the line a host hands the shell here to run a hook, sh or the user's login
+shell, quoted so that it reads back as the same text; a POSIX shell can quote any text */
+pub(crate) fn shell_word(text: &str) -> Option<String> {
+    Some(format!("'{}'", text.replace('\'', "'\"'\"'")))
+}
+
+/* a file name here is its bytes: a case-sensitive volume holds AMESH beside amesh */
+pub(crate) const FILE_NAMES_IGNORE_CASE: bool = false;
+
+/* the account's home as hosts using the dirs crate (Codex) find it: $HOME first */
+pub(crate) fn account_home_dir() -> Option<PathBuf> {
+    home_dir()
+}
+
+/* a canonical path here carries no device prefix to drop */
+pub(crate) fn unprefixed(path: PathBuf) -> PathBuf {
+    path
+}
+
 /* a child's standard descriptors are set up in the child, so it holds this process's own
 only when it is handed them */
 pub(crate) fn keep_std_handles_private() {}
