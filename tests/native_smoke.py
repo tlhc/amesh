@@ -5,7 +5,8 @@ usage: python tests/native_smoke.py <path to amesh or amesh.exe>
 The run copies the binary into a directory of its own and gives it a home of its own
 (USERPROFILE on Windows, HOME elsewhere), a port of its own and a working directory with a
 non-ASCII name. It then checks what a first agent on a fresh machine relies on: a hub started
-by a short-lived client outlives it, and the client's output still ends when the client does;
+by a short-lived client outlives it, also when the host ends the client's whole process tree,
+and the client's output still ends when the client does;
 the hub cuts its log once it is over the cap and keeps its state under that home; MCP, a
 status, a peer and an attachment go through. Commands write to files, so a child that holds
 an output open cannot keep this script waiting. Exit status 0 when every check holds.
@@ -13,6 +14,7 @@ an output open cannot keep this script waiting. Exit status 0 when every check h
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -69,6 +71,15 @@ def amesh(*args, timeout=60):
     return code, stdout, stderr
 
 
+def wait_for(predicate, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def health():
     try:
         with urllib.request.urlopen(f"http://{bind}/health", timeout=2) as answer:
@@ -105,6 +116,21 @@ def same_file(a, b):
     """one file under two spellings: the runner's TEMP is an 8.3 short name and macOS's
     /var is a link, while a process reports the long, resolved path"""
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def stop_hub():
+    """stops the process on this run's port when it runs this run's copy of the binary, and
+    reports one that does not; true once nothing answers there"""
+    pid = listening_pid()
+    program = program_of(pid) if pid else None
+    if pid and program and same_file(program, exe):
+        if windows:
+            subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
+        else:
+            subprocess.run(["kill", pid], capture_output=True)
+    elif pid:
+        check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
+    return wait_for(lambda: health() is None, 5)
 
 
 def file_system(path):
@@ -146,6 +172,7 @@ try:
         reader.start()
         mcp.stdin.write("".join(json.dumps(r) + "\n" for r in requests).encode())
         mcp.stdin.close()
+        closed = time.monotonic()
         try:
             code = mcp.wait(timeout=60)
         except subprocess.TimeoutExpired:
@@ -201,20 +228,53 @@ try:
     except (ValueError, KeyError, OSError) as error:
         same, stored = False, str(error)
     check("an attachment arrives byte for byte", code == 0 and same, f"{stored} {err[-300:]}")
-finally:
-    pid = listening_pid()
-    program = program_of(pid) if pid else None
-    if pid and program and same_file(program, exe):
+
+    # how long an idle mcp takes to exit once its input closes, with the hub already up
+    idle_out = os.path.join(root, "idle-out.txt")
+    with open(idle_out, "wb") as out, open(os.path.join(root, "idle-err.txt"), "wb") as err:
+        idle = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=out, stderr=err, env=env, cwd=work)
+        idle.stdin.write((json.dumps(requests[0]) + "\n").encode())
+        idle.stdin.flush()
+
+        def answered():
+            with open(idle_out, "rb") as f:
+                return b'"id":1' in f.read()
+
+        replied = wait_for(answered, 30)
+        idle.stdin.close()
+        closed = time.monotonic()
+        try:
+            idle.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            idle.kill()
+        exit_ms = (time.monotonic() - closed) * 1000
+    print(f"     an idle mcp exited {exit_ms:.0f} ms after its input closed (answered first: {replied}); "
+          f"Claude Code ends the tree of one still running at 300 ms")
+
+    # Claude Code ends the whole process tree of an MCP server still running 300 ms after its
+    # input closed, and before v2.1.296 at once; a hub that mcp started must not go with it
+    check("the hub stops for the next check", stop_hub(), "this run's hub still answers")
+    with open(os.path.join(root, "tree-err.txt"), "wb") as err:
+        tree = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err,
+                                env=env, cwd=work, start_new_session=not windows)
+        tree.stdin.write("".join(json.dumps(r) + "\n" for r in requests).encode())
+        tree.stdin.flush()
+        check("a fresh mcp starts the hub again", wait_for(lambda: bool((health() or {}).get("ok")), 30),
+              "no hub answered within 30 s")
         if windows:
-            subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True)
+            subprocess.run(["taskkill", "/PID", str(tree.pid), "/T", "/F"], capture_output=True)
         else:
-            subprocess.run(["kill", pid], capture_output=True)
-    elif pid:
-        check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
-    for _ in range(50):
-        if health() is None:
-            break
-        time.sleep(0.1)
+            os.killpg(tree.pid, signal.SIGKILL)
+        tree.wait(timeout=10)
+        try:
+            tree.stdin.close()
+        except OSError:
+            pass
+    time.sleep(1)
+    check("a hub started by mcp outlives the host ending mcp's process tree",
+          bool((health() or {}).get("ok")), "the hub went with mcp's tree")
+finally:
+    stop_hub()
     shutil.rmtree(root, ignore_errors=True)
 
 print(f"{len(failures)} failed" if failures else "all checks passed")
