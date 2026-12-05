@@ -934,6 +934,15 @@ class AppClient:
             # every server message, hooks' own events among them, kept beside the model's record
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(message, ensure_ascii=False) + "\n")
+        if message.get("method") == "hook/completed":
+            # one line a hook run, so a CI log says what each hook did without its artifacts
+            run = (message.get("params") or {}).get("run") or {}
+            entries = run.get("entries") or []
+            said = [entry.get("kind") for entry in entries]
+            trouble = [str(entry.get("text"))[:200] for entry in entries if entry.get("kind") not in ("context", "feedback")]
+            print(f"     hook {run.get('eventName')} {run.get('status')} {run.get('durationMs')}ms {said}"
+                  + (f" {run.get('statusMessage')}" if run.get("statusMessage") else "") + (f" {trouble}" if trouble else ""),
+                  flush=True)
         if "method" in message and "id" in message:
             self.send({"id": message["id"], "error": {"code": -32601, "message": "this client approves nothing"}})
         return message
