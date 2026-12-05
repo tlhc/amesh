@@ -1346,8 +1346,157 @@ def opencode_session():
     stop_hub(env)
 
 
+class HoldingScript(Script):
+    """a model that keeps every ask it puts off open until round release_at, and can be told that
+    the next turn request may hand an open ask whole once more (allow_once_more)"""
+
+    def __init__(self, release_at, **kwargs):
+        super().__init__(**kwargs)
+        self.release_at = release_at
+
+    def allow_once_more(self, cids):
+        with self.lock:
+            self.restorable = set(cids) & self.handled
+            self.rebuilt = True
+
+    def __call__(self, path, body):
+        rounds = [int(n) for n in re.findall(r"\bround (\d+)\b", "\n".join(strings(latest_input(path, body))))]
+        with self.lock:
+            kept = None
+            if rounds and max(rounds) < self.release_at:
+                kept, self.deferred = self.deferred, []
+        try:
+            return super().__call__(path, body)
+        finally:
+            if kept is not None:
+                with self.lock:
+                    self.deferred = kept + self.deferred
+
+
+def restart_hub(env):
+    """stops the profile's hub and starts it again the way amesh starts one on demand: what the
+    hub keeps in memory is gone, what it keeps on disk stays. Returns the listening pids before
+    and after"""
+    before = set(listing for listing in listening_pids(env["AMESH_BIND"]) if same_file(program_of(listing), exe))
+    stop_hub(env)
+    start([exe, "serve"], env)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not snapshot(env).get("peers"):
+        time.sleep(0.2)
+    after = set(listing for listing in listening_pids(env["AMESH_BIND"]) if same_file(program_of(listing), exe))
+    return before, after
+
+
+def claude_round(process, events, number, seconds=90):
+    """one user round over stream-json: where it began, where its result is, and whether the
+    scripted closing text names it"""
+    sent_at = events.drain()
+    send_user(process, f"round {number}")
+    end_at = events.wait(lambda event: event.get("type") == "result", after=sent_at, seconds=seconds)
+    closed = end_at is not None and any(event.get("type") == "assistant" and closes(number, json.dumps(event))
+                                        for event in events.seen[sent_at:end_at + 1])
+    return sent_at, end_at, closed
+
+
 def boundaries_session():
-    """WP4: a hub restarted while an ask it showed is open, and a peer's name taken by a new session"""
+    """WP4: two boundaries of handing an ask whole once, on Claude Code. A hub restarted while an
+    ask it showed is open forgets that it showed it, so the next turn is handed the ask whole once
+    more, the at-least-once the design accepts, and the reminders after that name it alone again.
+    An ask belongs to the session it was handed to: when a new session takes the peer's name, the
+    hub closes the old session's open ask as failed, so its asker hears back instead of waiting,
+    and the new session is never handed it; a new ask to the new session goes as any other"""
+    home, env = profile_env("boundaries")
+    script = HoldingScript(release_at=5)
+    host = start_claude("boundaries", home, env, script, "l2-bound")
+    if not host:
+        return
+    model, process, events, errors = host
+    result = lambda event: event.get("type") == "result"
+    unfinished = []
+    _, end_at, closed = claude_round(process, events, 1)
+    if not closed:
+        unfinished.append(1)
+    check("boundaries: the sender registers in the session's circle", register_sender(env).get("ok") is True)
+    # an ask the model keeps open across the restart
+    after = last_seq(model)
+    kept = dict(send_ask(env, "l2-bound", "defer"), label="kept open across a hub restart", after=after)
+    started_at = events.wait(lambda event: event.get("type") == "assistant" and kept["cid"] in json.dumps(event),
+                             after=end_at or 0, seconds=60)
+    ended_at = events.wait(result, after=started_at, seconds=60) if started_at is not None else None
+    look = amesh_json(env, "peer", "wait", kept["cid"], "--timeout-seconds", "0")
+    check("boundaries: an ask the model puts off ends its turn open", ended_at is not None and look.get("open") is True,
+          json.dumps(look)[:300])
+    if not claude_round(process, events, 2)[2]:
+        unfinished.append(2)
+    before_restart = last_seq(model)
+    check_named("boundaries: before the restart,", model, kept, after, before_restart)
+    old, new = restart_hub(env)
+    check("boundaries: the hub restarts as another process", bool(old) and bool(new) and not (old & new),
+          f"before {old}, after {new}")
+    script.allow_once_more([kept["cid"]])
+    if not claude_round(process, events, 3)[2]:
+        unfinished.append(3)
+    entry = first_turn_request(model, before_restart)
+    latest = "\n".join(strings(latest_input(entry["path"], entry["body"]))) if entry else ""
+    rows = [row for row in pending_rows(latest) if row.get("correlation_id") == kept["cid"] and "text" in row]
+    check("boundaries: the first turn request after the restart hands the open ask whole once more",
+          len(rows) == 1 and str(rows[0].get("text", "")).strip() == kept["nonce"] and script.restored == [kept["cid"]],
+          f"rows {json.dumps(rows)[:300]}; restored {script.restored}")
+    re_shown = entry["seq"] if entry else before_restart
+    if not claude_round(process, events, 4)[2]:
+        unfinished.append(4)
+    check_named("boundaries: after the restart showed it again,", model, kept, re_shown, last_seq(model))
+    if not claude_round(process, events, 5)[2]:
+        unfinished.append(5)
+    await_ack(env, kept)
+    # a second ask, still open when the session ends and a new one takes the peer's name
+    moved = dict(send_ask(env, "l2-bound", "defer"), label="open when a new session takes the name", after=last_seq(model))
+    started_at = events.wait(lambda event: event.get("type") == "assistant" and moved["cid"] in json.dumps(event),
+                             after=len(events.seen) - 1 if events.seen else 0, seconds=60)
+    events.wait(result, after=started_at, seconds=60) if started_at is not None else None
+    old_session = session_of(env, "l2-bound")
+    check("boundaries: rounds before the new session end with the scripted reply", not unfinished,
+          f"rounds {unfinished}; stderr {b''.join(errors)[-300:]}")
+    sessions_before = {event.get("session_id") for event in events.seen if result(event)}
+    quit_claude(process)
+    check("boundaries: the first session ends", process.poll() is not None)
+    second = HoldingScript(release_at=2)
+    host = start_claude("boundaries", home, env, second, "l2-bound")
+    if not host:
+        return
+    model2, process2, events2, errors2 = host
+    _, _, closed1 = claude_round(process2, events2, 1)
+    fresh = dict(send_ask(env, "l2-bound", "fresh"), label="sent to the new session")
+    await_ack(env, fresh)
+    # the turn the ask started ends after its ack; the next round goes once its result is in
+    acked = events2.wait(lambda event: event.get("type") == "assistant" and "amesh_ack" in json.dumps(event)
+                         and fresh["cid"] in json.dumps(event), seconds=30)
+    if acked is not None:
+        events2.wait(lambda event: event.get("type") == "result", after=acked, seconds=60)
+    _, _, closed2 = claude_round(process2, events2, 2)
+    await_ack(env, moved, seconds=5)
+    new_session = session_of(env, "l2-bound")
+    check("boundaries: the new session takes the peer's name",
+          bool(old_session) and bool(new_session) and new_session != old_session
+          and new_session in {event.get("session_id") for event in events2.seen if result(event)},
+          f"old {old_session}, new {new_session}")
+    result_row = moved.get("result") or {}
+    check("boundaries: the old session's open ask closes as failed when a new session takes the name",
+          result_row.get("open") is False and result_row.get("failed") is True and result_row.get("closed_by") == "hub"
+          and "session was replaced" in str(result_row.get("reply")), json.dumps(result_row)[:300])
+    shown_to_new = sum(moved["nonce"] in "\n".join(strings(entry["body"])) for entry in model2.requests()
+                       if isinstance(entry["body"], dict))
+    check("boundaries: the new session is never handed the old session's ask", shown_to_new == 0,
+          f"{shown_to_new} requests carry it")
+    check("boundaries: the new session's rounds end with the scripted reply", closed1 and closed2,
+          f"stderr {b''.join(errors2)[-300:]}")
+    check("boundaries: the first session's turns stayed in one session", len(sessions_before) == 1, str(sessions_before))
+    check_asks("boundaries (first session)", model, script, [kept], "l2-bound", env, 5)
+    check_asks("boundaries (new session)", model2, second, [fresh], "l2-bound", env, 2)
+    quit_claude(process2)
+    model.stop()
+    model2.stop()
+    stop_hub(env)
 
 
 try:
