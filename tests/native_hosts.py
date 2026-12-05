@@ -28,7 +28,8 @@ Rules a scenario follows, each of them something a review has had to catch:
   pass because it looks like one.
 - A script subclass that overrides `Script.shown` must not take `self.lock`: the call already runs
   under it. Serialize a whole call with a lock of its own (`HoldingScript.call_lock`).
-- Name a scenario's own classes after its host (`CodexAutoCompactScript`, `LifecycleScript`), so
+- Name a scenario's own classes after its host (`CodexAutoCompactScript`, `ClaudeLifecycleScript`,
+  `PiLifecycleScript`), so
   two scenarios that grow side by side keep their names.
 - Wait for a host to be ready on the host's own report (`mcpServerStatus/list`, `hooks/list`, a
   socket it created), never on a sleep.
@@ -1950,7 +1951,7 @@ def pi_session():
     stop_hub(env)
 
 
-class LifecycleScript(Script):
+class PiLifecycleScript(Script):
     """A script that answers one round's first turn request with the error a host reads as a
     context overflow, so the host summarizes and retries that prompt. The failing request never
     reaches the base script, so its round has not started yet and the retry's ack steps come
@@ -2023,7 +2024,7 @@ def pi_lifecycle_session():
     if not pi:
         return
     home, env = profile_env("pi-life")
-    script = LifecycleScript(holds={4})
+    script = PiLifecycleScript(holds={4})
     model = FakeModel(script, os.path.join(root, "pi-life-model.jsonl")).start()
     agent = os.path.join(home, ".pi", "agent")
     os.makedirs(agent)
