@@ -51,11 +51,11 @@ How a host is reminded of an ask it has not answered yet. The host-side renderin
   - Claude Code's `/clear` starts a new session, so the ask is closed as replaced and this restore branch never runs for it; nothing is claimed here about a Codex `clear`, which has not been measured.
   - Pi restores on `session_compact`. A compaction inside a running chain steers the restored context into it (`deliverAs: "steer"`); the primer and the restored asks are sent as one native message when the primer is missing, because pi's queue drains one steer at a time and a separate primer would reach the model alone.
 - An ask belongs to a session. When a peer registers again under the same name with another session (a new Claude session, Claude `/clear`, pi `new_session`), the hub closes the asks the old session still owed, failed and `closed_by: "hub"`, and the asker's copy reads `[failed] amesh: recipient's session was replaced under the same name` (the `replaced` branch in `src/hub/mod.rs`, `close_open_asks`). A new session is therefore not shown the old one's asks.
+- A hook line runs in the host's own shell. On Windows that is Codex's session shell, usually PowerShell, invoked as `-NoProfile -Command` (Codex `core/src/session/mod.rs` `build_hooks_config`, `core/src/shell.rs` `derive_exec_args`). amesh writes the program part in one of three forms (`windows_program_word` in `src/sys/mod.rs`, the short path from `GetShortPathNameW` in `src/sys/windows.rs`): a bare path when it holds only Unicode alphanumerics and `\ / : . _ - ~` and does not begin with `~`; else the 8.3 short path when that is safe in the same way; else PowerShell's `& '<path>'`, with each of the five characters PowerShell reads as a single quote (`'`, U+2018, U+2019, U+201A, U+201B) doubled. The first two run under both PowerShell and cmd.exe; the third needs PowerShell, and setup says so once. While the old executable is still on disk, `setup codex --from` recognises a hook written with its short path; once it is gone, a plain `setup` rebuilds the hook by name.
 - Accepted costs and edges:
   - `shown` lives in hub memory, so a hub restart forgets it and the next reminder gives the text once more.
   - A host that kept an ask's own message through a compaction shows the original and the restored copy side by side.
   - On Pi, a steer the user had already queued can make the restored context arrive one sampling after the compaction retry.
-  <!-- TODO(job-ffedb8a8): name how a Codex hook line is written for Windows, where the session shell (PowerShell) runs it. -->
 
 ## Jobs
 
