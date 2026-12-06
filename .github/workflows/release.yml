@@ -22,106 +22,30 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: python3 scripts/release/publish.py --plan "$BEFORE" "$GITHUB_SHA"
 
-  build:
+  targets:
     needs: plan
     if: needs.plan.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-22.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu }
-          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, target: aarch64-unknown-linux-gnu }
-          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin }
-          - { runner: macos-15, os: macos, arch: arm64, target: aarch64-apple-darwin }
+          - { runner: ubuntu-22.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, opencode_arch: x64, extension: tar.gz }
+          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, target: aarch64-unknown-linux-gnu, opencode_arch: arm64, extension: tar.gz }
+          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin, opencode_arch: x64, extension: zip }
+          - { runner: macos-15, os: macos, arch: arm64, target: aarch64-apple-darwin, opencode_arch: arm64, extension: zip }
           - { runner: windows-2022, os: windows, arch: x86_64, target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.runner }}
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '15.0'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: ${{ matrix.os == 'windows' && 'llvm-tools' || '' }}
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      # the integration tests under tests/ build on Unix only
-      - run: cargo test --locked ${{ matrix.os == 'windows' && '--bin amesh --test windows_connect_probe' || '' }}
-      - run: cargo build --locked --release
-      - if: matrix.os != 'windows'
-        run: python3 tests/install_release.py
-        env:
-          AMESH_TEST_RELEASE_BIN: target/release/amesh
-          AMESH_TEST_HISTORICAL_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-      - name: Verify runtime requirements
-        if: matrix.os != 'windows'
-        env:
-          TARGET_OS: ${{ matrix.os }}
-        run: |
-          if [ "$TARGET_OS" = linux ]; then
-            glibc=$(objdump -T target/release/amesh | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | cut -d_ -f2 | sort -V | tail -1)
-            test -n "$glibc"
-            test "$(printf '%s\n' "$glibc" 2.35 | sort -V | tail -1)" = 2.35
-          else
-            test "$(vtool -show-build target/release/amesh | awk '$1 == "minos" {print $2}')" = "$MACOSX_DEPLOYMENT_TARGET"
-          fi
-      - name: Verify the Windows binary needs no Visual C++ runtime
-        if: matrix.os == 'windows'
-        shell: bash
-        run: |
-          objdump=$(find "$(rustc --print sysroot)" -name llvm-objdump.exe | head -1)
-          test -n "$objdump"
-          "$objdump" -p target/release/amesh.exe | grep -i "DLL Name" | tee "$RUNNER_TEMP/dlls"
-          if grep -iE "vcruntime|msvcp|api-ms-win-crt" "$RUNNER_TEMP/dlls"; then exit 1; fi
-      - name: Package
-        shell: bash
-        env:
-          TARGET_OS: ${{ matrix.os }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          TARGET_TRIPLE: ${{ matrix.target }}
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-        run: |
-          cargo install --locked --version 0.9.3 --features cli cargo-about
-          cargo about generate --locked --fail --target "$TARGET_TRIPLE" -c scripts/release/about.toml scripts/release/notices.hbs > "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
-          test -s "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
-          binary=target/release/amesh
-          if [ "$TARGET_OS" = windows ]; then binary=$binary.exe; fi
-          sh scripts/release/package.sh "$RELEASE_TAG" "$TARGET_OS" "$TARGET_ARCH" "$binary" "$RUNNER_TEMP/THIRD-PARTY-NOTICES" dist
-      - name: Smoke-run the packaged Windows binary
-        if: matrix.os == 'windows'
-        shell: bash
-        timeout-minutes: 10
-        env:
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-        run: |
-          python -m zipfile -e "dist/amesh-$RELEASE_TAG-windows-x86_64.zip" "$RUNNER_TEMP/unpacked"
-          python tests/native_smoke.py "$RUNNER_TEMP/unpacked/amesh-$RELEASE_TAG-windows-x86_64/amesh.exe"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-          if-no-files-found: error
-          overwrite: true
-
-  windows-acceptance:
-    needs: [plan, build]
-    if: needs.plan.outputs.tag != ''
-    uses: ./.github/workflows/windows.yml
+    uses: ./.github/workflows/release-target.yml
     with:
-      archive: windows-x86_64
-
-  unix-acceptance:
-    needs: [plan, build]
-    if: needs.plan.outputs.tag != ''
-    uses: ./.github/workflows/unix-native.yml
-    with:
+      runner: ${{ matrix.runner }}
+      os: ${{ matrix.os }}
+      arch: ${{ matrix.arch }}
+      target: ${{ matrix.target }}
+      opencode_arch: ${{ matrix.opencode_arch || '' }}
+      extension: ${{ matrix.extension || '' }}
       release_tag: ${{ needs.plan.outputs.tag }}
 
   publish:
-    needs: [plan, build, windows-acceptance, unix-acceptance]
+    needs: [plan, targets]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

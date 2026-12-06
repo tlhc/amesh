@@ -1,0 +1,157 @@
+name: release target
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      os:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      opencode_arch:
+        type: string
+        default: ''
+      extension:
+        type: string
+        default: ''
+      release_tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
+
+jobs:
+  rust:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # the integration tests under tests/ build on Unix only
+      - run: cargo test --locked ${{ inputs.os == 'windows' && '--bin amesh --test windows_connect_probe' || '' }}
+
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ inputs.os == 'windows' && 'llvm-tools' || '' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: cargo build --locked --release
+      - name: Verify runtime requirements
+        if: inputs.os != 'windows'
+        env:
+          TARGET_OS: ${{ inputs.os }}
+        run: |
+          if [ "$TARGET_OS" = linux ]; then
+            glibc=$(objdump -T target/release/amesh | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | cut -d_ -f2 | sort -V | tail -1)
+            test -n "$glibc"
+            test "$(printf '%s\n' "$glibc" 2.35 | sort -V | tail -1)" = 2.35
+          else
+            test "$(vtool -show-build target/release/amesh | awk '$1 == "minos" {print $2}')" = "$MACOSX_DEPLOYMENT_TARGET"
+          fi
+      - name: Verify the Windows binary needs no Visual C++ runtime
+        if: inputs.os == 'windows'
+        shell: bash
+        run: |
+          objdump=$(find "$(rustc --print sysroot)" -name llvm-objdump.exe | head -1)
+          test -n "$objdump"
+          "$objdump" -p target/release/amesh.exe | grep -i "DLL Name" | tee "$RUNNER_TEMP/dlls"
+          if grep -iE "vcruntime|msvcp|api-ms-win-crt" "$RUNNER_TEMP/dlls"; then exit 1; fi
+      - name: Package
+        shell: bash
+        env:
+          TARGET_OS: ${{ inputs.os }}
+          TARGET_ARCH: ${{ inputs.arch }}
+          TARGET_TRIPLE: ${{ inputs.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          cargo install --locked --version 0.9.3 --features cli cargo-about
+          cargo about generate --locked --fail --target "$TARGET_TRIPLE" -c scripts/release/about.toml scripts/release/notices.hbs > "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
+          test -s "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
+          binary=target/release/amesh
+          if [ "$TARGET_OS" = windows ]; then binary=$binary.exe; fi
+          sh scripts/release/package.sh "$RELEASE_TAG" "$TARGET_OS" "$TARGET_ARCH" "$binary" "$RUNNER_TEMP/THIRD-PARTY-NOTICES" dist
+      - name: Smoke-run the packaged Windows binary
+        if: inputs.os == 'windows'
+        shell: bash
+        timeout-minutes: 10
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python -m zipfile -e "dist/amesh-$RELEASE_TAG-windows-x86_64.zip" "$RUNNER_TEMP/unpacked"
+          python tests/native_smoke.py "$RUNNER_TEMP/unpacked/amesh-$RELEASE_TAG-windows-x86_64/amesh.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.os }}-${{ inputs.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  install:
+    needs: build
+    if: inputs.os != 'windows'
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.os }}-${{ inputs.arch }}
+          path: archive
+      - name: Unpack the release binary
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_OS: ${{ inputs.os }}
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          name="amesh-$RELEASE_TAG-$TARGET_OS-$TARGET_ARCH"
+          mkdir -p release unpacked
+          tar -xzf "archive/$name.tar.gz" -C unpacked
+          install -m 755 "unpacked/$name/amesh" release/amesh
+          test "$(release/amesh --version)" = "amesh ${RELEASE_TAG#v}"
+      - run: python3 tests/install_release.py
+        env:
+          AMESH_TEST_RELEASE_BIN: release/amesh
+          AMESH_TEST_HISTORICAL_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+
+  windows-acceptance:
+    needs: build
+    if: inputs.os == 'windows'
+    uses: ./.github/workflows/windows.yml
+    with:
+      archive: ${{ inputs.os }}-${{ inputs.arch }}
+
+  unix-acceptance:
+    needs: build
+    if: inputs.os != 'windows'
+    uses: ./.github/workflows/unix-native-target.yml
+    with:
+      runner: ${{ inputs.runner }}
+      os: ${{ inputs.os }}
+      arch: ${{ inputs.arch }}
+      opencode_arch: ${{ inputs.opencode_arch }}
+      extension: ${{ inputs.extension }}
+      release_tag: ${{ inputs.release_tag }}

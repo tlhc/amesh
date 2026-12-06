@@ -10,6 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        lane: [lint, test]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -19,8 +20,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: cargo fmt --check
-      - run: python3 tests/release.py
-      - run: python3 tests/native_oracles.py
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - if: matrix.lane == 'lint'
+        run: cargo fmt --check
+      - if: matrix.lane == 'lint'
+        run: python3 tests/release.py
+      - if: matrix.lane == 'lint'
+        run: python3 tests/native_oracles.py
+      - if: matrix.lane == 'lint'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: matrix.lane == 'test'
+        run: cargo test --locked

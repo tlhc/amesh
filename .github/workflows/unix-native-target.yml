@@ -1,0 +1,165 @@
+name: unix native target
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      os:
+        required: true
+        type: string
+      arch:
+        required: true
+        type: string
+      opencode_arch:
+        required: true
+        type: string
+      extension:
+        required: true
+        type: string
+      release_tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !inputs.release_tag && inputs.os == 'linux' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build amesh
+        run: cargo build --locked --bin amesh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-debug-${{ inputs.os }}-${{ inputs.arch }}
+          path: target/debug/amesh
+          if-no-files-found: error
+          overwrite: true
+
+  acceptance:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && (inputs.release_tag || inputs.os == 'macos'))) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS has an account-wide runner cap; using one lane avoids queuing two copies.
+        lane: ${{ fromJSON(inputs.os == 'macos' && '["all"]' || '["hosts","lifecycle"]') }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 40
+    env:
+      AMESH_EXE: ${{ inputs.release_tag && 'release/amesh' || 'target/debug/amesh' }}
+      AMESH_NATIVE_ROOT: /tmp/a${{ github.run_id }}
+      AMESH_SCENARIOS: ${{ matrix.lane == 'hosts' && 'claude codex codex-live pi opencode s3 claude-life codex-compact pi-life boundaries pi-bound codex-bound recovery pi-session' || matrix.lane == 'lifecycle' && 'hub-lifetime hub-lifetime2' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.release_tag && inputs.os == 'macos' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build amesh
+        if: ${{ !inputs.release_tag && inputs.os == 'macos' }}
+        run: cargo build --locked --bin amesh
+      - name: Download the CI binary
+        if: ${{ !inputs.release_tag && inputs.os == 'linux' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: native-debug-${{ inputs.os }}-${{ inputs.arch }}
+          path: target/debug
+      - name: Make the CI binary executable
+        if: ${{ !inputs.release_tag && inputs.os == 'linux' }}
+        run: chmod +x "$AMESH_EXE"
+      - name: Download the release archive
+        if: ${{ inputs.release_tag }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.os }}-${{ inputs.arch }}
+          path: archive
+      - name: Unpack the release binary
+        if: ${{ inputs.release_tag }}
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_OS: ${{ inputs.os }}
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          name="amesh-$RELEASE_TAG-$TARGET_OS-$TARGET_ARCH"
+          mkdir -p unpacked release
+          tar -xzf "archive/$name.tar.gz" -C unpacked
+          install -m 755 "unpacked/$name/amesh" "$AMESH_EXE"
+          test "$("$AMESH_EXE" --version)" = "amesh ${RELEASE_TAG#v}"
+      - name: Smoke test
+        if: matrix.lane != 'hosts'
+        run: python3 tests/native_smoke.py "$AMESH_EXE"
+      - name: Check hooks with Claude Code 2.1.138
+        if: matrix.lane != 'hosts'
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.138
+          test "$(claude --version)" = "2.1.138 (Claude Code)"
+          python3 tests/native_claude_hook.py "$AMESH_EXE" "$(command -v claude)" 2.1.138
+      - name: Install pinned hosts
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.332 @openai/codex@0.174.0 @earendil-works/pi-coding-agent@1.8.0
+          claude_version=$(claude --version)
+          codex_version=$(codex --version)
+          pi_version=$(pi --version)
+          printf '%s\n' "$claude_version" "$codex_version" "$pi_version"
+          test "$claude_version" = "2.1.332 (Claude Code)"
+          test "$codex_version" = "codex-cli 0.174.0"
+          test "$pi_version" = "1.8.0"
+      - name: Check hooks with Claude Code 2.1.332
+        if: matrix.lane != 'hosts'
+        run: python3 tests/native_claude_hook.py "$AMESH_EXE" "$(command -v claude)" 2.1.332
+      - name: Install OpenCode 2.4.4
+        env:
+          TARGET_OS: ${{ inputs.os }}
+          TARGET_ARCH: ${{ inputs.opencode_arch }}
+          EXTENSION: ${{ inputs.extension }}
+        run: |
+          os="$TARGET_OS"
+          if [ "$os" = macos ]; then os=darwin; fi
+          archive="opencode-$os-$TARGET_ARCH.$EXTENSION"
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.4.4/$archive" -o "$RUNNER_TEMP/$archive"
+          mkdir -p "$RUNNER_TEMP/opencode"
+          if [ "$EXTENSION" = zip ]; then
+            unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/opencode"
+          else
+            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/opencode"
+          fi
+          chmod +x "$RUNNER_TEMP/opencode/opencode"
+          echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
+          version=$("$RUNNER_TEMP/opencode/opencode" --version)
+          printf '%s\n' "$version"
+          test "$version" = "opencode v2.4.4"
+      - name: Setup and uninstall acceptance
+        if: matrix.lane != 'hosts'
+        run: python3 tests/native_setup.py "$AMESH_EXE"
+      - name: Codex App Server transport acceptance
+        if: matrix.lane != 'hosts'
+        run: python3 tests/native_codex_socket.py "$AMESH_EXE"
+      - name: Agent hosts against a scripted model
+        id: hosts
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          read -r -a scenarios <<< "$AMESH_SCENARIOS"
+          python3 tests/native_hosts.py "$AMESH_EXE" "${scenarios[@]}"
+      - name: Keep the host run that failed
+        if: ${{ failure() && steps.hosts.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-unix-${{ inputs.os }}-${{ inputs.arch }}-${{ matrix.lane }}
+          path: |
+            ${{ env.AMESH_NATIVE_ROOT }}
+            !${{ env.AMESH_NATIVE_ROOT }}/**/*.sock
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

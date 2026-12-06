@@ -15,23 +15,79 @@ on:
 
 jobs:
   build:
+    if: ${{ !inputs.archive }}
     runs-on: windows-latest
     timeout-minutes: 40
-    env:
-      AMESH_EXE: ${{ inputs.archive && 'release\amesh.exe' || 'target\debug\amesh.exe' }}
-      AMESH_ARCHIVE: ${{ inputs.archive }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustc -vV
+      - name: Build for x86_64-pc-windows-msvc
+        run: cargo build --locked --bins
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-debug-windows-x86_64
+          path: target/debug/amesh.exe
+          if-no-files-found: error
+          overwrite: true
+
+  rust:
+    if: ${{ !inputs.archive }}
+    runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - run: rustc -vV
-      - name: Build for x86_64-pc-windows-msvc
-        if: ${{ !inputs.archive }}
-        run: cargo build --locked --bins
       - name: Clippy on Windows
-        if: ${{ !inputs.archive }}
         run: cargo clippy --locked --bins -- -D warnings
+      - name: Closed loopback connection diagnostic
+        if: ${{ !cancelled() }}
+        run: |
+          node -p "process.version + ' libuv ' + process.versions.uv"
+          cargo test --locked --test windows_connect_probe -- --nocapture
+      - name: Unit tests on Windows
+        # 1317 unit tests minus those that ride Unix-domain socket fixtures
+        # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
+        # two greeting tests whose unwritable first frame Windows cannot produce;
+        # three more keep their cross-platform body with only their POSIX
+        # permission/symlink sub-assertions gated. The 64 integration-test
+        # compile blockers in tests/ stay a known Unix boundary.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: cargo test --locked --bin amesh
+
+  acceptance:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.archive && needs.build.result == 'skipped')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { lane: installer-5, shell: powershell.exe }
+          - { lane: installer-7, shell: pwsh }
+          - { lane: hosts, scenarios: 'claude codex codex-live pi opencode s3 claude-life codex-compact pi-life boundaries pi-bound codex-bound recovery pi-session' }
+          - { lane: lifecycle, scenarios: 'hub-lifetime hub-lifetime2' }
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      AMESH_EXE: ${{ inputs.archive && 'release\amesh.exe' || 'target\debug\amesh.exe' }}
+      AMESH_ARCHIVE: ${{ inputs.archive }}
+      AMESH_INSTALL_SHELL: ${{ matrix.shell }}
+      AMESH_SCENARIOS: ${{ matrix.scenarios }}
+    steps:
+      - uses: actions/checkout@v7
+      # The installer acceptance compiles version fixtures using rustc.
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustc -vV
+      - name: Download the CI binary
+        if: ${{ !inputs.archive }}
+        uses: actions/download-artifact@v8
+        with:
+          name: native-debug-windows-x86_64
+          path: target/debug
       - name: Download the release archive
         if: ${{ inputs.archive }}
         uses: actions/download-artifact@v8
@@ -48,33 +104,38 @@ jobs:
           Copy-Item (Get-ChildItem unpacked -Recurse -Filter amesh.exe | Select-Object -First 1).FullName $env:AMESH_EXE
           & $env:AMESH_EXE --version
       - name: Smoke run of amesh.exe
+        if: matrix.lane == 'lifecycle'
         timeout-minutes: 5
         run: python tests/native_smoke.py $env:AMESH_EXE
       - name: Install and upgrade acceptance
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shell }}
         timeout-minutes: 20
         shell: pwsh
         run: |
           if ($env:AMESH_ARCHIVE) {
             $zip = Get-ChildItem archive -Filter *.zip | Select-Object -First 1
-            python tests/install_windows.py $env:AMESH_EXE --archive $zip.FullName
+            python tests/install_windows.py $env:AMESH_EXE --archive $zip.FullName --shell $env:AMESH_INSTALL_SHELL
           } else {
-            python tests/install_windows.py $env:AMESH_EXE
+            python tests/install_windows.py $env:AMESH_EXE --shell $env:AMESH_INSTALL_SHELL
           }
       - name: Claude Code inbox acceptance
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}
         timeout-minutes: 10
         run: python tests/native_claude_inbox.py $env:AMESH_EXE
       - name: Install Codex CLI 0.174.0
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.scenarios }}
         timeout-minutes: 5
-        run: npm install -g @openai/codex@0.174.0
+        run: |
+          npm install -g @openai/codex@0.174.0
+          $version = (codex --version | Out-String).Trim()
+          Write-Output $version
+          if ($version -cne 'codex-cli 0.174.0') { throw "Unexpected Codex version: $version" }
       - name: Codex App Server transport acceptance
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}
         timeout-minutes: 10
         run: python tests/native_codex_socket.py $env:AMESH_EXE
       - name: Install OpenCode 2.4.4
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.scenarios }}
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -83,28 +144,35 @@ jobs:
           Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "opencode")
           $bin = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "opencode") -Recurse -Filter opencode.exe | Select-Object -First 1).DirectoryName
           Add-Content $env:GITHUB_PATH $bin
-          & (Join-Path $bin "opencode.exe") --version
+          $version = (& (Join-Path $bin "opencode.exe") --version | Out-String).Trim()
+          Write-Output $version
+          if ($version -cne 'opencode v2.4.4') { throw "Unexpected OpenCode version: $version" }
       - name: Setup and uninstall acceptance
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}
         timeout-minutes: 5
         run: python tests/native_setup.py $env:AMESH_EXE
       - name: Install Claude Code 2.1.332 and Pi 1.8.0
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.scenarios }}
         timeout-minutes: 5
         run: |
           npm install -g @anthropic-ai/claude-code@2.1.332 @earendil-works/pi-coding-agent@1.8.0
-          claude --version
-          pi --version
+          $claudeVersion = (claude --version | Out-String).Trim()
+          $piVersion = (pi --version | Out-String).Trim()
+          Write-Output $claudeVersion
+          Write-Output $piVersion
+          if ($claudeVersion -cne '2.1.332 (Claude Code)') { throw "Unexpected Claude Code version: $claudeVersion" }
+          if ($piVersion -cne '1.8.0') { throw "Unexpected Pi version: $piVersion" }
       - name: Agent hosts against a scripted model
         id: hosts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.scenarios }}
         timeout-minutes: 20
         shell: pwsh
         # the run stays where it always was, under TEMP: a Codex socket path there is what the
         # AF_UNIX limit was sized for, and a failed run is kept for the upload below
         run: |
           "temp=$env:TEMP" >> $env:GITHUB_OUTPUT
-          python tests/native_hosts.py $env:AMESH_EXE
+          $scenarios = $env:AMESH_SCENARIOS -split ' '
+          python tests/native_hosts.py $env:AMESH_EXE @scenarios
       - name: Leave Codex sockets out of the kept run
         if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         shell: pwsh
@@ -116,24 +184,9 @@ jobs:
         if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: native-hosts-run
+          name: native-hosts-run-${{ matrix.lane }}
           path: ${{ steps.hosts.outputs.temp }}\amxh-*
           # each profile's .amesh holds the hub's serve.log and state
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
-      - name: Closed loopback connection diagnostic
-        if: ${{ !cancelled() && !inputs.archive }}
-        run: |
-          node -p "process.version + ' libuv ' + process.versions.uv"
-          cargo test --locked --test windows_connect_probe -- --nocapture
-      - name: Unit tests on Windows
-        # 1317 unit tests minus those that ride Unix-domain socket fixtures
-        # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
-        # two greeting tests whose unwritable first frame Windows cannot produce;
-        # three more keep their cross-platform body with only their POSIX
-        # permission/symlink sub-assertions gated. The 64 integration-test
-        # compile blockers in tests/ stay a known Unix boundary.
-        if: ${{ !cancelled() && !inputs.archive }}
-        timeout-minutes: 15
-        run: cargo test --locked --bin amesh
