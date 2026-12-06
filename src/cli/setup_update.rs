@@ -66,17 +66,17 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
                 }
             }
             Backend::Codex => {
-                let configured = configured_profile(args, "CODEX_HOME")
-                    .map(|path| crate::sys::canonical(&path).unwrap_or(path));
-                for codex in config_dirs(root.join(".codex"), configured)
-                    .into_iter()
-                    .rev()
+                for codex in config_dirs(
+                    codex_default_profile(args, &root),
+                    codex_configured_profile(args),
+                )
+                .into_iter()
+                .rev()
                 {
                     update_hooks(
                         &codex.join("hooks.json"),
                         Some(&codex.join("config.toml")),
                         backend,
-                        from,
                         executable,
                         &owned,
                     )?;
@@ -92,7 +92,6 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
                         &claude.join("settings.json"),
                         None,
                         backend,
-                        from,
                         executable,
                         &owned,
                     )?;
@@ -139,7 +138,6 @@ fn update_hooks(
     path: &Path,
     codex_config: Option<&Path>,
     backend: Backend,
-    from: &str,
     executable: &str,
     owned: &impl Fn(&str) -> bool,
 ) -> Result<()> {
@@ -153,12 +151,14 @@ fn update_hooks(
         .get_mut("mcp_servers")
         .and_then(|servers| servers.get_mut("amesh"))
     {
-        if toml_amesh_mcp_owned(server)
-            && server["command"].as_str().is_some_and(owned)
-            && server["command"].as_str() != Some(executable)
-        {
-            server["command"] = value(executable);
-            config_changed = true;
+        if toml_amesh_mcp_owned(server) && server["command"].as_str().is_some_and(owned) {
+            if server["command"].as_str() != Some(executable) {
+                server["command"] = value(executable);
+                config_changed = true;
+            }
+            /* an upgrade in place runs setup --from too, so an entry an earlier amesh wrote
+            learns the name here */
+            config_changed |= forward_codex_home(server);
         }
     }
     let source = read_optional(path)?;
@@ -170,12 +170,10 @@ fn update_hooks(
     };
     if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
         for &(event, subcommand) in AMESH_HOOK_EVENTS {
-            let label = match event {
-                "SessionStart" => "session_start",
-                "UserPromptSubmit" => "user_prompt_submit",
-                "Stop" => "stop",
-                _ if backend == Backend::Codex => continue,
-                _ => "",
+            let label = match codex_label(event) {
+                Some(label) => label,
+                None if backend == Backend::Codex => continue,
+                None => "",
             };
             let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
                 continue;
@@ -187,7 +185,7 @@ fn update_hooks(
                 };
                 for (handler_index, handler) in handlers.iter_mut().enumerate() {
                     let Some(replacement) =
-                        hook_line::moved(handler, subcommand, backend, from, owned, executable)
+                        hook_line::moved(handler, subcommand, backend, owned, executable)?
                     else {
                         continue;
                     };
@@ -200,19 +198,11 @@ fn update_hooks(
                             .and_then(|state| state.get_mut(&key))
                             .and_then(|entry| entry.get_mut("trusted_hash"));
                         if let Some(trust) = trust {
-                            let mut identity = before.clone();
-                            identity["event_name"] = json!(label);
-                            identity["hooks"][handler_index]["async"] =
-                                handler.get("async").cloned().unwrap_or(json!(false));
-                            let hash = |identity: &Value| -> Result<String> {
-                                Ok(format!(
-                                    "sha256:{:x}",
-                                    Sha256::digest(serde_json::to_vec(identity)?)
-                                ))
-                            };
-                            let was_trusted = trust.as_str() == Some(&hash(&identity)?);
-                            identity["hooks"][handler_index]["command"] = json!(&replacement);
-                            let new_hash = hash(&identity)?;
+                            let was_trusted =
+                                trust.as_str() == Some(&codex_trust_hash(&before, handler, label)?);
+                            let mut moved = handler.clone();
+                            moved["command"] = json!(&replacement);
+                            let new_hash = codex_trust_hash(&before, &moved, label)?;
                             if was_trusted {
                                 *trust = value(&new_hash);
                                 config_changed = true;
@@ -227,11 +217,15 @@ fn update_hooks(
             }
         }
     }
+    let mut files = Vec::new();
     if config_changed {
-        write_atomic(codex_config.unwrap(), config.to_string().as_bytes())?;
+        files.push((
+            codex_config.unwrap().to_path_buf(),
+            config.to_string().into_bytes(),
+        ));
     }
     if hooks_changed {
-        write_atomic(path, &serde_json::to_vec_pretty(&settings)?)?;
+        files.push((path.to_path_buf(), serde_json::to_vec_pretty(&settings)?));
     }
-    Ok(())
+    write_together(&files)
 }

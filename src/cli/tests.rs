@@ -1472,74 +1472,290 @@ fn pi_inbox_sweep_removes_expired_rows_and_orphans_but_keeps_unknown_files() {
     let _ = fs::remove_dir_all(dir.parent().unwrap());
 }
 
-/* the form a host runs today, pinned word for word: the program quoted for a POSIX shell with
-a quote inside it escaped, and the peer id quoted too */
+/* the one UserPromptSubmit handler a hooks file holds after setup, once a second setup has
+taken out the first one's */
+fn only_prompt_handler(path: &Path) -> Value {
+    let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "one group, the earlier amesh hook taken out: {settings}"
+    );
+    settings["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone()
+}
+
+/* Claude Code takes amesh's hook as the program and its words, which no shell reads on any
+platform; a line an earlier amesh wrote is taken out for it */
 #[test]
-fn an_installed_hook_line_quotes_its_program_for_a_posix_shell() {
-    let dir = std::env::temp_dir().join(format!("amesh-hook-line-{}", uuid::Uuid::new_v4()));
+fn a_claude_code_hook_is_the_program_and_its_words() {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-exec-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
-    let program = "/opt/my tools/it's/amesh";
-    let first = |path: &Path| -> Value {
-        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(
-            settings["hooks"]["UserPromptSubmit"]
-                .as_array()
-                .map(Vec::len),
-            Some(1),
-            "one group, the earlier amesh line taken out: {settings}"
-        );
-        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone()
-    };
+    let program = "/opt/my tools/it's $HOME/amesh";
+    let earlier = "'/opt/old/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'";
+    fs::write(
+        &path,
+        json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": earlier}]}]}})
+            .to_string(),
+    )
+    .unwrap();
     install_hooks(&path, Backend::ClaudeCode, program, Some("pinned-id")).unwrap();
     assert_eq!(
-        first(&path),
+        only_prompt_handler(&path),
         json!({
             "type": "command",
-            "command": "'/opt/my tools/it'\"'\"'s/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'",
+            "command": program,
+            "args": ["hook", "prompt", "--backend=claude-code", "--peer-id=pinned-id"],
             "timeout": 10,
         })
     );
     install_hooks(&path, Backend::ClaudeCode, program, None).unwrap();
     assert_eq!(
-        first(&path)["command"],
-        "'/opt/my tools/it'\"'\"'s/amesh' hook prompt --backend=claude-code"
+        only_prompt_handler(&path)["args"],
+        json!(["hook", "prompt", "--backend=claude-code"])
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
-/* which handlers count as amesh's: a program named amesh, quoted either way or bare, before
-the last " hook " */
+/* Codex takes one line and hands it to the platform's shell: sh on Unix, where the program
+and the peer id are quoted for a POSIX shell, and cmd.exe on Windows, where they are
+double-quoted. Pinned word for word, since Codex trusts a hook by a hash of this line */
 #[test]
-fn amesh_hook_lines_are_told_from_others_quoted_or_bare() {
-    let commands = [
-        "'/opt/my tools/amesh' hook prompt --backend=claude-code",
-        "\"/opt/x/amesh\" hook stop --backend=claude-code",
-        "/usr/local/bin/amesh hook prompt --backend=claude-code",
-        "amesh hook prompt",
-        "'/tmp/project hook spaced/amesh' hook prompt --backend=claude-code",
-        "/opt/my tools/amesh hook prompt",
-        "'/opt/other' hook prompt",
-        "echo hook done",
-    ];
-    let handlers: Vec<Value> = commands
-        .iter()
-        .map(|command| json!({"type": "command", "command": command}))
-        .collect();
-    let mut settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": handlers}]}});
-    assert!(strip_amesh_hooks(&mut settings).unwrap());
-    let kept: Vec<&str> = settings["hooks"]["UserPromptSubmit"][0]["hooks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|handler| handler["command"].as_str().unwrap())
-        .collect();
+fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-line-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hooks.json");
+    #[cfg(unix)]
+    let (program, line) = (
+        "/opt/my tools/it's/amesh",
+        "'/opt/my tools/it'\"'\"'s/amesh' hook prompt --backend=codex --peer-id='pinned-id'",
+    );
+    #[cfg(windows)]
+    let (program, line) = (
+        r"C:\opt\my tools\工作\amesh.exe",
+        r#""C:\opt\my tools\工作\amesh.exe" hook prompt --backend=codex --peer-id="pinned-id""#,
+    );
+    install_hooks(&path, Backend::Codex, program, Some("pinned-id")).unwrap();
     assert_eq!(
-        kept,
-        [
-            "/opt/my tools/amesh hook prompt",
-            "'/opt/other' hook prompt",
-            "echo hook done"
-        ]
+        only_prompt_handler(&path),
+        json!({"type": "command", "command": line, "timeout": 10})
+    );
+    install_hooks(&path, Backend::Codex, program, None).unwrap();
+    assert_eq!(
+        only_prompt_handler(&path)["command"],
+        line.strip_suffix(if cfg!(windows) {
+            r#" --peer-id="pinned-id""#
+        } else {
+            " --peer-id='pinned-id'"
+        })
+        .unwrap()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME only when the entry
+names it; the server's drainer finds the App Server socket under it. Named, not written as a path,
+it follows whichever Codex reads the entry, and a name the user listed stays */
+#[test]
+fn a_codex_mcp_entry_forwards_codex_home_by_name() {
+    let dir = std::env::temp_dir().join(format!("amesh-codex-home-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "[mcp_servers.amesh]\nenv_vars = [\"HTTPS_PROXY\"]\n").unwrap();
+    let names = || {
+        let config = fs::read_to_string(&path)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let server = &config["mcp_servers"]["amesh"];
+        assert!(server["env"].get("CODEX_HOME").is_none(), "{config}");
+        server["env_vars"].as_array().map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+    };
+    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
+    assert_eq!(
+        names(),
+        Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()])
+    );
+    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
+    assert_eq!(
+        names(),
+        Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()])
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* cmd.exe expands %NAME%, and !NAME! with delayed expansion on, even inside double quotes, so
+a Codex hook whose program path holds either character is refused before anything is
+written */
+#[cfg(windows)]
+#[test]
+fn a_codex_hook_refuses_a_program_path_cmd_would_expand() {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-cmd-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hooks.json");
+    for program in [r"C:\100%\amesh.exe", r"C:\wow!\amesh.exe"] {
+        assert!(
+            install_hooks(&path, Backend::Codex, program, None).is_err(),
+            "{program}"
+        );
+        assert!(
+            !path.exists() && !dir.join("config.toml").exists(),
+            "{program}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* Codex finds its directory under the profile Windows keeps for the account, whatever
+USERPROFILE says, and amesh takes the same for both of Codex's paths, the hooks it installs and
+the App Server socket it reaches, while amesh's own home keeps following USERPROFILE. A child
+test process gets a USERPROFILE of its own, so no other test sees it */
+#[cfg(windows)]
+#[test]
+fn codex_paths_take_the_profile_windows_keeps() {
+    if let Some(profile) = std::env::var_os("AMESH_TEST_PROFILE").map(PathBuf::from) {
+        assert_eq!(crate::sys::home_dir(), Some(profile.clone()));
+        let account = crate::sys::account_home_dir().expect("a profile Windows keeps");
+        assert_ne!(
+            account, profile,
+            "the profile is Windows' own, not USERPROFILE's"
+        );
+        let args = Args::parse(&[], &[]).unwrap();
+        assert_eq!(
+            codex_default_profile(&args, Path::new(r"C:\elsewhere")),
+            account.join(".codex")
+        );
+        assert_eq!(
+            crate::bridge::app_server_socket(),
+            account.join(r".codex\app-server-control\app-server-control.sock")
+        );
+        println!("profile case checked");
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("amesh-profile-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&profile).unwrap();
+    let filter = format!(
+        "{}::codex_paths_take_the_profile_windows_keeps",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &filter, "--nocapture"])
+        .env("AMESH_TEST_PROFILE", &profile)
+        .env("USERPROFILE", &profile)
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&profile);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("profile case checked"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/* amesh's program is the file named amesh, or amesh with the platform's executable suffix,
+compared the way the platform compares file names */
+#[test]
+fn the_amesh_program_is_told_by_its_file_name() {
+    for path in ["amesh", "/opt/x/amesh"] {
+        assert!(is_amesh_program(path), "{path}");
+    }
+    for path in [
+        "/opt/x/amesh.cmd",
+        "/opt/x/amesh.py",
+        "/opt/x/amesh-dev",
+        "/opt/amesh/other",
+        "",
+    ] {
+        assert!(!is_amesh_program(path), "{path}");
+    }
+    #[cfg(unix)]
+    for path in ["/opt/x/AMESH", "/opt/x/amesh.exe"] {
+        assert!(!is_amesh_program(path), "{path}");
+    }
+    #[cfg(windows)]
+    for path in [r"C:\x\amesh.exe", r"C:\x\AMESH.EXE", r"C:\x\Amesh"] {
+        assert!(is_amesh_program(path), "{path}");
+    }
+}
+
+/* which handlers count as amesh's hook for an event and host: a program named amesh, in a
+form amesh writes for that host, bare or quoted, with exactly the words amesh writes for
+that event and host */
+#[test]
+fn amesh_hooks_are_told_from_others_by_program_and_words() {
+    let line = |command: &str| json!({"type": "command", "command": command});
+    let exec =
+        |program: &str, args: &[&str]| json!({"type": "command", "command": program, "args": args});
+    let amesh = [
+        line("'/opt/my tools/amesh' hook prompt --backend=claude-code"),
+        line("'/tmp/a hook/it'\"'\"'s/amesh' hook prompt --backend=claude-code --peer-id='p-1'"),
+        line("\"/opt/x/amesh\" hook prompt --backend=claude-code --peer-id=\"p-1\""),
+        line("/usr/local/bin/amesh hook prompt --backend=claude-code"),
+        line("/usr/local/bin/amesh hook prompt --backend=claude-code --peer-id='p-1'"),
+        line("'/opt/x/amesh' hook prompt --backend=claude-code --peer-id=p-1"),
+        exec("/opt/x/amesh", &["hook", "prompt", "--backend=claude-code"]),
+        exec(
+            "/opt/x y/amesh",
+            &["hook", "prompt", "--backend=claude-code", "--peer-id=p-1"],
+        ),
+    ];
+    let others = [
+        line("amesh hook prompt"),
+        line("'/opt/x/amesh' hook prompt"),
+        line("/opt/my tools/amesh hook prompt --backend=claude-code"),
+        line("'/opt/x/amesh' hook stop --backend=claude-code"),
+        line("'/opt/x/amesh' hook prompt --backend=codex"),
+        line("'/opt/x/amesh' hook prompt --backend=claude-code && echo done"),
+        json!({
+            "type": "command",
+            "command": "'/opt/x/amesh' hook prompt --backend=claude-code",
+            "commandWindows": "C:\\other.exe",
+        }),
+        line("'/opt/x/amesh.cmd' hook prompt --backend=claude-code"),
+        line("'/opt/x/amesh.py' hook prompt --backend=claude-code"),
+        exec("/opt/x/other", &["hook", "prompt", "--backend=claude-code"]),
+        exec(
+            "/opt/x/amesh",
+            &["hook", "prompt", "--backend=claude-code", "--verbose"],
+        ),
+        exec(
+            "/opt/x/amesh",
+            &["hook", "prompt", "--backend=claude-code", "--peer-id=a b"],
+        ),
+        line("echo hook done"),
+    ];
+    let handlers: Vec<&Value> = amesh.iter().chain(&others).collect();
+    let mut settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": handlers}]}});
+    assert!(strip_amesh_hooks(&mut settings, Backend::ClaudeCode, None));
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"],
+        json!(others)
+    );
+    /* Codex runs a Windows command in place of the line where one is named, and takes no
+    words apart */
+    let others = [
+        json!({
+            "type": "command",
+            "command": "'/opt/x/amesh' hook prompt --backend=codex",
+            "commandWindows": "C:\\other.exe",
+        }),
+        exec("/opt/x/amesh", &["hook", "prompt", "--backend=codex"]),
+    ];
+    let amesh = line("'/opt/x/amesh' hook prompt --backend=codex");
+    let handlers: Vec<&Value> = std::iter::once(&amesh).chain(&others).collect();
+    let mut settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": handlers}]}});
+    assert!(strip_amesh_hooks(&mut settings, Backend::Codex, None));
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"],
+        json!(others)
     );
 }

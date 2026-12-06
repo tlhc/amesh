@@ -1,11 +1,45 @@
 /* How an amesh hook looks in a host's hooks file: written, recognised, and moved to another
-amesh. Every host runs a handler's command through a POSIX shell today, so the line is the
-program quoted for that shell, " hook ", and the words for amesh. No other file knows this */
+amesh. A hook is the amesh program and the words after it. Claude Code takes the two apart
+and starts the program itself; Codex takes one line for the platform's shell, so the program
+and the peer id are quoted for that shell. No other file knows this */
 use super::*;
 
-/* one word of a command line, for the shell that runs the hook */
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
+/* the words after the program in amesh's hook for one event and host */
+fn amesh_words(subcommand: &str, backend: Backend, peer_id: Option<&str>) -> Vec<String> {
+    let mut words = vec![
+        "hook".to_owned(),
+        subcommand.to_owned(),
+        format!("--backend={backend}"),
+    ];
+    words.extend(
+        peer_id
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("--peer-id={id}")),
+    );
+    words
+}
+
+/* one word of a hook line, or why the platform's shell cannot be handed it */
+fn shell_word(text: &str) -> Result<String> {
+    crate::sys::shell_word(text).ok_or_else(|| {
+        format!("{text}: the shell that runs hook lines here would read part of this as something else; install amesh at a path without it").into()
+    })
+}
+
+/* the program and its words as one line for the platform's shell */
+fn line(program: &str, words: &[String]) -> Result<String> {
+    let mut line = shell_word(program)?;
+    for word in words {
+        line.push(' ');
+        match word.strip_prefix("--peer-id=") {
+            Some(id) => {
+                line.push_str("--peer-id=");
+                line.push_str(&shell_word(id)?);
+            }
+            None => line.push_str(word),
+        }
+    }
+    Ok(line)
 }
 
 /* the handler that runs amesh's hook for one event */
@@ -14,67 +48,119 @@ pub(super) fn handler(
     subcommand: &str,
     backend: Backend,
     peer_id: Option<&str>,
-) -> Value {
-    let mut command = format!(
-        "{} hook {subcommand} --backend={backend}",
-        shell_quote(executable)
-    );
-    if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
-        command.push_str(&format!(" --peer-id={}", shell_quote(id)));
-    }
-    json!({"type": "command", "command": command})
+) -> Result<Value> {
+    let words = amesh_words(subcommand, backend, peer_id);
+    Ok(if backend == Backend::ClaudeCode {
+        json!({"type": "command", "command": executable, "args": words})
+    } else {
+        json!({"type": "command", "command": line(executable, &words)?})
+    })
 }
 
-/* the command a handler runs from now on, when it is amesh's hook for this event as the
-amesh at `from` wrote it, and `executable` is another program */
+/* an error, before setup writes anything, when a hook line could not name this program */
+pub(super) fn line_names(executable: &str) -> Result<()> {
+    shell_word(executable).map(drop)
+}
+
+/* The word at the start of a line, bare or quoted as amesh quotes one for a POSIX shell, a
+quote inside written '"'"', or for cmd.exe; and the rest of the line */
+fn first_word(line: &str) -> Option<(String, &str)> {
+    if let Some(rest) = line.strip_prefix('"') {
+        let (word, rest) = rest.split_once('"')?;
+        return Some((word.to_owned(), rest));
+    }
+    let Some(mut rest) = line.strip_prefix('\'') else {
+        let (word, rest) = line.split_at(line.find(' ').unwrap_or(line.len()));
+        return Some((word.to_owned(), rest));
+    };
+    let mut word = String::new();
+    loop {
+        let (part, after) = rest.split_once('\'')?;
+        word.push_str(part);
+        match after.strip_prefix("\"'\"'") {
+            Some(next) => {
+                word.push('\'');
+                rest = next;
+            }
+            None => return Some((word, after)),
+        }
+    }
+}
+
+/* A handler's program and the words after it, in a form amesh writes for this host: Claude
+Code's program and words apart, or one line whose program and peer id are bare or quoted. A
+handler that also names a command for Windows alone runs something else there, and Codex
+takes no words apart, so neither reads as a program and words */
+fn parts(handler: &Value, backend: Backend) -> Option<(String, Vec<String>)> {
+    if handler["type"] != "command"
+        || handler.get("commandWindows").is_some()
+        || handler.get("command_windows").is_some()
+    {
+        return None;
+    }
+    let command = handler["command"].as_str()?;
+    if let Some(args) = handler.get("args") {
+        if backend != Backend::ClaudeCode {
+            return None;
+        }
+        let words = args
+            .as_array()?
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?;
+        return Some((command.to_owned(), words));
+    }
+    let (program, rest) = first_word(command)?;
+    let words = rest
+        .strip_prefix(' ')?
+        .split(' ')
+        .map(|word| match word.strip_prefix("--peer-id=") {
+            Some(id) => first_word(id)
+                .filter(|(_, rest)| rest.is_empty())
+                .map(|(id, _)| format!("--peer-id={id}")),
+            None => Some(word.to_owned()),
+        })
+        .collect::<Option<_>>()?;
+    Some((program, words))
+}
+
+/* whether the words are the ones amesh writes for this event and host, peer id or none */
+fn fits(words: &[String], subcommand: &str, backend: Backend) -> bool {
+    let peer_id = words
+        .get(3)
+        .and_then(|word| word.strip_prefix("--peer-id="));
+    peer_id.is_none_or(crate::hub::valid_peer_id)
+        && words == amesh_words(subcommand, backend, peer_id).as_slice()
+}
+
+/* whether a handler is amesh's hook for this event and host, as some amesh wrote it */
+pub(super) fn is_amesh(handler: &Value, subcommand: &str, backend: Backend) -> bool {
+    parts(handler, backend).is_some_and(|(program, words)| {
+        is_amesh_program(&program) && fits(&words, subcommand, backend)
+    })
+}
+
+/* The command a handler runs from now on, when it is amesh's hook for this event as the amesh
+that `owned` names wrote it, and `executable` is another program: the same form and words with
+the program changed. A line is written anew for the platform's shell, which on Unix gives back
+the line every amesh has written, word for word */
 pub(super) fn moved(
     handler: &Value,
     subcommand: &str,
     backend: Backend,
-    from: &str,
     owned: impl Fn(&str) -> bool,
     executable: &str,
-) -> Option<String> {
-    let command = handler["command"].as_str()?;
-    let (binary, tail) = command.split_once(" hook ")?;
-    let matches_binary =
-        binary == shell_quote(from) || owned(binary.trim_matches(|c| c == '\'' || c == '"'));
-    let prefix = format!("{subcommand} --backend={backend}");
-    if handler["type"] != "command"
-        || !matches_binary
-        || !(tail == prefix
-            || tail
-                .strip_prefix(&prefix)
-                .is_some_and(|rest| rest.starts_with(" --peer-id=")))
-    {
-        return None;
+) -> Result<Option<String>> {
+    let Some((program, words)) = parts(handler, backend) else {
+        return Ok(None);
+    };
+    if !owned(&program) || !fits(&words, subcommand, backend) {
+        return Ok(None);
     }
-    let replacement = format!("{} hook {tail}", shell_quote(executable));
-    (replacement != command).then_some(replacement)
-}
-
-/* whether a handler runs a program named amesh, quoted or bare, with " hook " after it */
-pub(super) fn is_amesh(handler: &Value) -> bool {
-    let command = handler["command"].as_str().unwrap_or("");
-    let Some((binary, _)) = command.rsplit_once(" hook ") else {
-        return false;
-    };
-    let path = if let Some(quoted) = binary
-        .strip_prefix('\'')
-        .and_then(|text| text.strip_suffix('\''))
-    {
-        quoted
-    } else if let Some(quoted) = binary
-        .strip_prefix('"')
-        .and_then(|text| text.strip_suffix('"'))
-    {
-        quoted
-    } else if !binary.chars().any(char::is_whitespace) {
-        binary
+    let replacement = if handler.get("args").is_some() {
+        executable.to_owned()
     } else {
-        return false;
+        line(executable, &words)?
     };
-    Path::new(path)
-        .file_name()
-        .is_some_and(|name| name == "amesh")
+    Ok((handler["command"] != replacement.as_str()).then_some(replacement))
 }
