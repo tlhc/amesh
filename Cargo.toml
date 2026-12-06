@@ -1,6 +1,6 @@
 [package]
 name = "amesh"
-version = "0.1.11"
+version = "0.1.12-rc.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Local agent mesh for pi, Codex, Claude Code, and OpenCode."
