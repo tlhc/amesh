@@ -16,6 +16,57 @@ spec.loader.exec_module(release)
 
 
 class ReleaseTests(unittest.TestCase):
+    def check_jobs(self, pages):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "40772040230", "GITHUB_RUN_ATTEMPT": "2",
+                                     "GITHUB_JOB": "publish"}), \
+             patch.object(release, "run", return_value=json.dumps(pages)) as gh:
+            release.check_jobs()
+        gh.assert_called_once_with("gh", "api", "--paginate", "--slurp",
+                                   "repos/{owner}/{repo}/actions/runs/40772040230/attempts/2/jobs?per_page=100")
+
+    def test_cancelled_matrix_leg_blocks_publication(self):
+        jobs = [{"name": "Build and test 26 on macos-26", "status": "completed", "conclusion": "cancelled"},
+                {"name": "CI OK", "status": "completed", "conclusion": "success"},
+                {"name": "publish", "status": "in_progress", "conclusion": None}]
+        with self.assertRaisesRegex(ValueError, "Build and test 26 on macos-26.*cancelled.*completed"):
+            self.check_jobs([{"jobs": jobs}])
+
+    def test_success_and_skipped_jobs_allow_publication(self):
+        self.check_jobs([{"jobs": [{"name": "build", "status": "completed", "conclusion": "success"},
+                                  {"name": "other platform", "status": "completed", "conclusion": "skipped"},
+                                  {"name": "publish", "status": "in_progress", "conclusion": None}]}])
+
+    def test_the_current_publish_job_is_excluded(self):
+        self.check_jobs([{"jobs": [{"name": "build", "status": "completed", "conclusion": "success"},
+                                  {"name": "publish", "status": "in_progress", "conclusion": None}]}])
+
+    def test_completed_failed_job_with_the_current_name_is_not_excluded(self):
+        jobs = [{"name": "publish", "status": "completed", "conclusion": "failure"},
+                {"name": "publish", "status": "in_progress", "conclusion": None}]
+        with self.assertRaisesRegex(ValueError, r"publish: failure \(completed\)"):
+            self.check_jobs([{"jobs": jobs}])
+
+    def test_job_check_requires_exactly_one_current_job(self):
+        current = {"name": "publish", "status": "in_progress", "conclusion": None}
+        for label, jobs in (
+                ("empty", []),
+                ("renamed", [{"name": "Release publisher", "status": "in_progress", "conclusion": None}]),
+                ("completed", [{"name": "publish", "status": "completed", "conclusion": "success"}]),
+                ("ambiguous", [current, current])):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "Expected exactly one in-progress job"):
+                self.check_jobs([{"jobs": jobs}])
+
+    def test_job_check_reads_every_page_and_lists_every_bad_job(self):
+        pages = [{"jobs": [{"name": "build", "status": "completed", "conclusion": "success"},
+                           {"name": "failed test", "status": "completed", "conclusion": "failure"}]},
+                 {"jobs": [{"name": "queued test", "status": "queued", "conclusion": None},
+                           {"name": "publish", "status": "in_progress", "conclusion": None}]}]
+        with self.assertRaises(ValueError) as raised:
+            self.check_jobs(pages)
+        self.assertIn("failed test: failure (completed)", str(raised.exception))
+        self.assertIn("queued test: None (queued)", str(raised.exception))
+        self.assertNotIn("publish: ", str(raised.exception))
+
     def plan(self, paths, bump=False, diverge=False, start="0.1.9", to="0.1.10"):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

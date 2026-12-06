@@ -50,6 +50,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     concurrency:
       group: publish-amesh
       queue: max
@@ -62,6 +63,9 @@ jobs:
           path: dist
           pattern: '{linux,macos,windows}-*'
           merge-multiple: true
+      - run: python3 scripts/release/publish.py --check-jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: python3 scripts/release/publish.py "$RELEASE_TAG" "$GITHUB_SHA" dist
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}

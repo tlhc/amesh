@@ -34,6 +34,20 @@ def releases():
     return [entry for page in pages for entry in page]
 
 
+def check_jobs():
+    run_id, attempt, current = (os.environ[name] for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp", path))
+    jobs = [job for page in pages for job in page["jobs"]]
+    running = [job for job in jobs if job["name"] == current and job["status"] == "in_progress"]
+    if len(running) != 1:
+        raise ValueError(f"Expected exactly one in-progress job named {current}, found {len(running)}")
+    bad = [f"{job['name']}: {job['conclusion']} ({job['status']})" for job in jobs
+           if job is not running[0] and job["conclusion"] not in ("success", "skipped")]
+    if bad:
+        raise ValueError("Release job results are not successful:\n" + "\n".join(bad))
+
+
 def version(tag):
     parts = TAG.fullmatch(tag)
     if not parts:
@@ -341,7 +355,9 @@ def backfill(tag):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--backfill"]:
+    if sys.argv[1:] == ["--check-jobs"]:
+        check_jobs()
+    elif sys.argv[1:2] == ["--backfill"]:
         backfill(*sys.argv[2:])
     elif sys.argv[1:2] == ["--plan"]:
         _, before, sha = sys.argv[1:]
