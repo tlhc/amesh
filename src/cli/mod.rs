@@ -2747,7 +2747,7 @@ fn install_hooks(
         } else if event == "PostToolUse" {
             Some("*")
         } else if backend == Backend::Codex && event == "SessionStart" {
-            Some("startup|resume|clear")
+            Some(CODEX_SESSION_START_MATCHER)
         } else {
             None
         };
@@ -2832,6 +2832,60 @@ fn forward_codex_home(server: &mut toml_edit::Item) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/* Codex queues a SessionStart for a compaction, and what a hook adds there is a developer
+fragment a compaction drops: the compact source is how the primer and an open ask's text come
+back afterwards */
+pub(super) const CODEX_SESSION_START_MATCHER: &str = "startup|resume|clear|compact";
+
+/* what an upgrade finds when it looks at a Codex SessionStart group: the trigger amesh writes
+now, the one it wrote before the compact source was added, another program's or another
+installation's hook sharing the group, a trigger someone else chose, or no amesh hook at all */
+pub(super) enum SessionStartTrigger {
+    Changed,
+    Covers,
+    Shared,
+    Custom,
+    Absent,
+}
+
+/* Hands a group the compact source, and only a group whose handlers all belong to the
+installation this upgrade moves: a group that another program's or another installation's hook
+shares runs on this trigger too, and its approval named that trigger. A group with no trigger
+already takes every source, so nothing changes there, and a group this installation has no hook
+in is not amesh's to move at all.
+
+Whose handler it is reads off the program's file name, so an installation whose command is a
+renamed link to amesh, or is spelled so its file name no longer reads as amesh's, stays out of
+reach: this upgrade does not move that handler and does not hand its group a new trigger. That
+lies outside amesh's file naming, and neither this function nor the move widens it */
+pub(super) fn take_compact_source(
+    group: &mut Value,
+    owned: &impl Fn(&str) -> bool,
+) -> SessionStartTrigger {
+    let Some(handlers) = group["hooks"].as_array() else {
+        return SessionStartTrigger::Absent;
+    };
+    let mine = handlers
+        .iter()
+        .filter_map(|handler| hook_line::amesh_program(handler, "session", Backend::Codex))
+        .filter(|program| owned(program))
+        .count();
+    if mine == 0 {
+        return SessionStartTrigger::Absent;
+    }
+    if mine != handlers.len() {
+        return SessionStartTrigger::Shared;
+    }
+    match group.get("matcher").and_then(Value::as_str) {
+        None | Some(CODEX_SESSION_START_MATCHER) => SessionStartTrigger::Covers,
+        Some("startup|resume|clear") => {
+            group["matcher"] = json!(CODEX_SESSION_START_MATCHER);
+            SessionStartTrigger::Changed
+        }
+        Some(_) => SessionStartTrigger::Custom,
     }
 }
 
@@ -3679,7 +3733,7 @@ async fn flush_claude_inbox(
     token: Option<&str>,
     queued: &mut VecDeque<Queued>,
     owner: Option<&str>,
-    inbox_fail: &mut u8,
+    (inbox_fail, unanswered): (&mut u8, &mut Option<Instant>),
 ) -> Vec<String> {
     let mut acked = Vec::new();
     if owner == Some("") {
@@ -3690,9 +3744,21 @@ async fn flush_claude_inbox(
             queued.push_front(record);
             return acked;
         }
+        match still_wanted(&record).await {
+            Some(true) => {}
+            Some(false) => {
+                acked.extend(record.id);
+                continue;
+            }
+            None => {
+                queued.push_front(record);
+                return acked;
+            }
+        }
         match inject_claude_inbox(socket, token, &record.text).await {
             Ok(()) => {
                 *inbox_fail = 0;
+                *unanswered = None;
                 if let Some(id) = record.id {
                     acked.push(id);
                 }
@@ -3866,6 +3932,8 @@ async fn drain_peer(
     let mut accepted = VecDeque::new();
     let mut retry = AppRetry::new(None, Instant::now());
     let mut delivery = CodexDelivery::default();
+    let mut unanswered = None;
+    let mut unreachable_since: Option<Instant> = None;
     loop {
         match hook_ws_once(
             peer_id,
@@ -3873,20 +3941,24 @@ async fn drain_peer(
             &mut queued,
             &mut depth_warned,
             &mut accepted,
-            (&mut retry, &mut delivery),
+            (&mut retry, &mut delivery, &mut unanswered),
             registration,
         )
         .await
         {
             Ok((true, _)) => break,
-            Ok((false, true)) => backoff = Duration::from_secs(1),
+            Ok((false, true)) => {
+                backoff = Duration::from_secs(1);
+                unreachable_since = None;
+            }
             Ok((false, false)) => {}
             Err(error) => {
                 if refused_handshake(error.as_ref()) {
                     eprintln!("amesh hook ws: the hub refused the connection, stopping: {error}");
                     break;
                 }
-                if target_gone(target, peer_id) {
+                let unreachable = unreachable_since.get_or_insert_with(Instant::now).elapsed();
+                if target_gone(target, peer_id, unreachable, &mut unanswered).await {
                     eprintln!("amesh hook ws: target session gone, stopping");
                     break;
                 }
@@ -3903,10 +3975,51 @@ async fn drain_peer(
 
 /* the target the drainer feeds outlives the connection: a hub that cannot be reached
 leaves nobody to report it, so the outer path checks the same liveness the frame path does */
-fn target_gone(target: &DrainTarget, peer_id: &str) -> bool {
+/* how long nobody may answer at an inbox socket before its drainer leaves: a host that is
+starting or restarting its listener comes back well within it, one killed outright leaves its
+socket file behind for good */
+const UNANSWERED_INBOX_SECS: u64 = 120;
+
+/* whether the host behind an inbox is gone, asked only with cause: after a write that did
+not land, or while the hub has been out of reach for a while. A delivery that lands, or a hub
+out for a moment, never asks, so a healthy host sees an empty connection only during a long hub
+outage, once a reconnect at most. What stays queued meanwhile stays owed: the drainer leaves
+only once nobody has answered for the whole span, which a write that lands starts again */
+async fn claude_host_gone(socket: &str, unanswered: &mut Option<Instant>) -> bool {
+    if crate::sys::local_endpoint_alive(claude_inbox_path(socket)).await {
+        *unanswered = None;
+        return false;
+    }
+    let span = Duration::from_secs(env_secs(
+        "AMESH_UNANSWERED_INBOX_SECS",
+        UNANSWERED_INBOX_SECS,
+    ));
+    let gone = unanswered.get_or_insert_with(Instant::now).elapsed() >= span;
+    if gone {
+        eprintln!("amesh hook ws: nobody has answered at the inbox socket for {span:?}, yield");
+    }
+    gone
+}
+
+/* how long the hub must stay out of reach before the drainer asks whether the host behind
+its inbox still listens: a hub restarting or busy for a moment never makes it ask */
+const UNREACHABLE_HUB_SECS: u64 = 30;
+
+async fn target_gone(
+    target: &DrainTarget,
+    peer_id: &str,
+    unreachable: Duration,
+    unanswered: &mut Option<Instant>,
+) -> bool {
     match target {
         DrainTarget::ClaudeInbox(socket) => {
+            let ask = unreachable
+                >= Duration::from_secs(env_secs(
+                    "AMESH_UNREACHABLE_HUB_SECS",
+                    UNREACHABLE_HUB_SECS,
+                ));
             !crate::sys::local_endpoint_exists(claude_inbox_path(socket))
+                || (ask && claude_host_gone(socket, unanswered).await)
         }
         DrainTarget::CodexAppServer => peer_identity(peer_id).is_ok_and(|row| {
             row["session_id"].as_str().unwrap_or("").is_empty() && codex_thread_env().is_none()
@@ -3925,6 +4038,19 @@ fn refused_handshake(error: &(dyn std::error::Error + 'static)) -> bool {
             }
             _ => false,
         })
+}
+
+/* whether a queued record still carries work when it is about to go to the host: the ask may
+have closed since the drainer took it, and a closed or unknown one is new work for nobody.
+None when the hub could not say, so the record waits for another try */
+async fn still_wanted(record: &Queued) -> Option<bool> {
+    let Some(cid) = record.ask_id.clone() else {
+        return Some(true);
+    };
+    tokio::task::spawn_blocking(move || ask_open(&cid))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn ask_open(cid: &str) -> Option<bool> {
@@ -3978,7 +4104,7 @@ async fn hook_ws_once(
     queued: &mut VecDeque<Queued>,
     depth_warned: &mut bool,
     accepted: &mut VecDeque<String>,
-    (retry, delivery): (&mut AppRetry, &mut CodexDelivery),
+    (retry, delivery, unanswered): (&mut AppRetry, &mut CodexDelivery, &mut Option<Instant>),
     registration: Option<&Value>,
 ) -> Result<(bool, bool)> {
     use futures_util::{SinkExt, StreamExt};
@@ -4135,9 +4261,12 @@ async fn hook_ws_once(
                     let token = claude_inbox_token();
                     enqueue_hook_inbound(queued, record, depth_warned);
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), (&mut inbox_fail, unanswered)).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
+                    }
+                    if inbox_fail > 0 && claude_host_gone(socket, unanswered).await {
+                        return Ok((true, greeted));
                     }
                     continue;
                 }
@@ -4178,9 +4307,12 @@ async fn hook_ws_once(
                     }
                     let token = claude_inbox_token();
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), (&mut inbox_fail, unanswered)).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
+                    }
+                    if inbox_fail > 0 && claude_host_gone(socket, unanswered).await {
+                        return Ok((true, greeted));
                     }
                 }
                 last_ping = hook_ping(unloaded_thread.as_deref(), owner.as_deref(), delivery);
@@ -4652,6 +4784,8 @@ fn tell_activity_again(session: Option<&str>) {
     }));
 }
 
+const OPEN_ASK_REMINDER: &str = "Rows that name only a correlation_id and from_peer are still-open asks shown earlier, not new assignments. If the full original request is missing from context or uncertain (for example after compaction), first use amesh_wait with its correlation_id and timeout_seconds 0. Follow the complete request and the user's current authorization; do not redo work based on fragments or memory.";
+
 fn hook(raw: &[String]) -> Result<()> {
     if raw.first().map(String::as_str) == Some("hold") {
         let path = raw.get(1).ok_or("hook hold requires a path")?;
@@ -4877,9 +5011,6 @@ fn hook(raw: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
-        let _ = spawn_peer_ws(&peer_id, backend);
-    }
     let pending = request(
         "GET",
         &format!("/asks/pending?peer_id={}", escaped(&peer_id)),
@@ -4890,6 +5021,79 @@ fn hook(raw: &[String]) -> Result<()> {
         .or_else(|| pending["asks"].as_array())
         .ok_or("invalid pending asks response")?;
     let inbox = pending["inbox"].as_array();
+    /* /asks/pending returns only open asks, and retire_ask_copies clears shown on close,
+    so this set cannot filter an owed copy of a closed ask. */
+    let shown_ids: HashSet<&str> = asks
+        .iter()
+        .filter(|ask| ask["shown"] == true)
+        .filter_map(|ask| ask["correlation_id"].as_str())
+        .collect();
+    /* a leased copy of an ask already shown belongs in the reminder, while the original
+    batch still settles through the same transport. */
+    let visible_inbox: Vec<&Value> = inbox
+        .into_iter()
+        .flatten()
+        .filter(|record| {
+            !(record["type"] == "ask"
+                && record["correlation_id"]
+                    .as_str()
+                    .is_some_and(|cid| shown_ids.contains(cid)))
+        })
+        .collect();
+    /* an ask's own input, an unseen leased record, or a record on its way through the Claude inbox
+    already carries its text. Pi also names records its extension is bringing into the
+    session. The list names asks already shown, with one shared instruction for reading
+    them back; a compact or clear restores their text as old work, not a new assignment. */
+    let prompt = if event == "UserPromptSubmit" {
+        payload["prompt"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
+    let pi_carried = payload["carried"]
+        .as_array()
+        .filter(|_| backend == Backend::Pi);
+    let carried = |ask: &Value| {
+        let cid = ask["correlation_id"].as_str().unwrap_or("");
+        pi_carried.is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(cid)))
+            || visible_inbox
+                .iter()
+                .any(|record| record["type"] == "ask" && record["correlation_id"] == cid)
+            || (!prompt.is_empty()
+                && prompt.contains(&crate::bridge::format_inbound(
+                    ask["from_peer"].as_str().unwrap_or(""),
+                    &peer_id,
+                    "ask",
+                    cid,
+                    ask["text"].as_str().unwrap_or(""),
+                )))
+    };
+    let restore =
+        event == "SessionStart" && matches!(payload["source"].as_str(), Some("compact" | "clear"));
+    let mut has_named = false;
+    let listed: Vec<Value> = asks
+        .iter()
+        .filter(|ask| !carried(ask) && ask["in_transit"] != true)
+        .map(|ask| {
+            if ask["shown"] == true && !restore {
+                has_named = true;
+                json!({
+                    "correlation_id": ask["correlation_id"],
+                    "from_peer": ask["from_peer"],
+                })
+            } else {
+                let mut row = ask.clone();
+                if ask["shown"] == true && restore {
+                    row["status"] = json!("still-open old ask: context restored after compaction or clear; not a new assignment");
+                }
+                row
+            }
+        })
+        .collect();
+    let whole: Vec<&str> = listed
+        .iter()
+        .filter(|ask| ask.get("text").is_some())
+        .filter_map(|ask| ask["correlation_id"].as_str())
+        .collect();
     let mut context = if event == "SessionStart" {
         let mut text = mesh_primer(&peer_id, backend, &circle);
         text.push_str(&circle_roster(&peer_id, &circle));
@@ -4899,39 +5103,38 @@ fn hook(raw: &[String]) -> Result<()> {
     } else {
         pending_reminder(&peer_id)
     };
-    if !asks.is_empty() {
+    if !listed.is_empty() {
         context.push_str(&format!(
             "\nPending asks:\n{}",
-            serde_json::to_string_pretty(asks)?
+            serde_json::to_string_pretty(&listed)?
         ));
     }
-    if let Some(inbox) = inbox {
-        if !inbox.is_empty() {
-            context.push_str(&format!(
-                "\nInbox:\n{}",
-                serde_json::to_string_pretty(inbox)?
-            ));
-        }
+    if has_named {
+        context.push('\n');
+        context.push_str(OPEN_ASK_REMINDER);
+    }
+    if backend != Backend::Pi && !visible_inbox.is_empty() {
+        context.push_str(&format!(
+            "\nInbox:\n{}",
+            serde_json::to_string_pretty(&visible_inbox)?
+        ));
     }
     if backend == Backend::Pi {
         println!(
             "{}",
-            json!({"peer_id": peer_id, "context": context, "pending": asks, "inbox": inbox.cloned().unwrap_or_else(Vec::new), "lease": pending["lease"]})
+            json!({"peer_id": peer_id, "context": context, "pending": listed, "inbox": inbox.cloned().unwrap_or_else(Vec::new), "lease": pending["lease"], "whole": whole})
         );
     } else if event == "Stop" {
-        if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || !visible_inbox.is_empty() {
             println!("{}", json!({"decision": "block", "reason": context}));
         } else {
             report_activity(session, "idle", backend, "stop", false);
         }
     } else if event == "Notification" {
-        if !asks.is_empty() || inbox.map(|v| !v.is_empty()).unwrap_or(false) {
+        if !listed.is_empty() || !visible_inbox.is_empty() {
             println!("{}", json!({"systemMessage": context}));
         }
-    } else if event == "SessionStart"
-        || !asks.is_empty()
-        || inbox.map(|v| !v.is_empty()).unwrap_or(false)
-    {
+    } else if event == "SessionStart" || !listed.is_empty() || !visible_inbox.is_empty() {
         println!(
             "{}",
             json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
@@ -4941,6 +5144,45 @@ fn hook(raw: &[String]) -> Result<()> {
     if backend != Backend::Pi {
         io::stdout().flush()?;
         settle_lease(&peer_id, &pending);
+    }
+    /* what the model has now been shown whole: the asks the prompt carries, and the ones this
+    output printed into its context, a session's or a prompt's context or a stop's block (a
+    notification may reach only the user) */
+    if matches!(backend, Backend::ClaudeCode | Backend::Codex)
+        && matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop")
+    {
+        let printed = |id: &str| {
+            listed
+                .iter()
+                .any(|ask| ask["correlation_id"] == id && ask.get("text").is_some())
+                || visible_inbox
+                    .iter()
+                    .any(|record| record["type"] == "ask" && record["correlation_id"] == id)
+        };
+        let shown: Vec<&str> = asks
+            .iter()
+            .filter_map(|ask| ask["correlation_id"].as_str())
+            .filter(|id| {
+                printed(id)
+                    || (!prompt.is_empty()
+                        && asks
+                            .iter()
+                            .any(|ask| ask["correlation_id"] == *id && carried(ask)))
+            })
+            .collect();
+        if !shown.is_empty() {
+            let report =
+                json!({"peer_id": peer_id, "session_id": session, "correlation_ids": shown});
+            if let Err(error) = request("POST", "/asks/shown", Some(report)) {
+                eprintln!("amesh: report the asks the model has been shown: {error}");
+            }
+        }
+    }
+    /* a drainer this hook starts begins only now: a backlog the hook just handed over and
+    settled is gone from the queue when the drainer attaches and replays it, so the host is not
+    handed it a second time. One already attached kept the hook off its records all along */
+    if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
+        let _ = spawn_peer_ws(&peer_id, backend);
     }
     Ok(())
 }

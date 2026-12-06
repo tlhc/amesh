@@ -173,8 +173,8 @@ async fn a_pending_read_drops_an_ask_closed_since_it_was_queued() {
     assert_eq!(status, StatusCode::OK, "{closed}");
     assert_eq!(
         hub.lock().await.inbox.count("w"),
-        1,
-        "the ask is still queued"
+        0,
+        "the ack takes the ask's copy out of the queue at once"
     );
     let read = read_pending(&app).await;
     assert!(
@@ -2166,5 +2166,508 @@ async fn later_rollback_keeps_an_inbox_notification_that_was_committed() {
         hub.inbox.records("worker"),
         expected,
         "the old rollback image must not discard the notification"
+    );
+}
+
+/* an ack closes the ask for good, so the copy still owed to the recipient, on an attached
+acknowledger or in a queue the hook reads, goes with it: it would be new work for the model
+again, and it would count against the queue forever where no receipt can be found */
+#[tokio::test]
+async fn an_acked_ask_leaves_the_recipients_queue() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _rx = recv_peer(&mut *inner.lock().await, "worker");
+    let (_, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "question"}),
+    )
+    .await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    let (_, notify) = json_req(
+        app.clone(),
+        "POST",
+        "/notify",
+        json!({"from_peer": "boss", "to_peer": "worker", "message": "unrelated"}),
+    )
+    .await;
+    assert_eq!(notify["ok"], true, "{notify}");
+    let owed = |hub: &Hub| {
+        hub.inbox
+            .records("worker")
+            .iter()
+            .map(|record| record.event()["type"].as_str().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owed(&*inner.lock().await), ["ask", "notify"]);
+    let (status, body) = json_req(
+        app.clone(),
+        "POST",
+        "/ack",
+        json!({"correlation_id": cid, "message": "answer", "from_peer": "worker"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hub = inner.lock().await;
+    assert_eq!(
+        owed(&hub),
+        ["notify"],
+        "the closed ask's copy goes, the rest stays"
+    );
+    assert!(
+        hub.inbox
+            .records("boss")
+            .iter()
+            .any(|record| record.event()["type"] == "ack"
+                && record.event()["correlation_id"] == cid.as_str()),
+        "the ack still travels to the asker"
+    );
+}
+
+/* Claude Code holds what its inbox takes during a turn and starts a turn with it after the
+turn ends, so an ask on its way there, on the drainer's socket or written into the inbox, is
+in transit until a UserPromptSubmit carries it; a hook leaves it out of its list meanwhile.
+Other runtimes take what arrives into the running turn, so nothing of theirs is held */
+#[tokio::test]
+async fn an_ask_on_its_way_through_a_claude_inbox_is_in_transit_until_a_prompt_carries_it() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _claude = recv_peer(&mut *inner.lock().await, "worker");
+    let _codex = recv_peer(&mut *inner.lock().await, "other");
+    {
+        let mut hub = inner.lock().await;
+        let worker = hub.peers.get_mut("worker").unwrap();
+        worker.backend = "claude-code".into();
+        worker.session_id = "s1".into();
+        hub.peers.get_mut("other").unwrap().backend = "codex".into();
+    }
+    let ask = |to: &'static str| {
+        let app = app.clone();
+        async move {
+            json_req(
+                app,
+                "POST",
+                "/ask",
+                json!({"from_peer": "boss", "to_peer": to, "text": "q"}),
+            )
+            .await
+            .1["correlation_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let cid = ask("worker").await;
+    let other = ask("other").await;
+    let in_transit = |peer: &'static str, cid: String, query: &'static str| {
+        let app = app.clone();
+        async move {
+            let (_, read) = json_req(
+                app,
+                "GET",
+                &format!("/asks/pending?peer_id={peer}{query}"),
+                json!({}),
+            )
+            .await;
+            read["asks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ask| ask["correlation_id"] == cid.as_str())
+                .map(|ask| ask["in_transit"] == true)
+        }
+    };
+    assert_eq!(
+        in_transit("worker", cid.clone(), "").await,
+        Some(true),
+        "on the drainer's socket"
+    );
+    assert_eq!(
+        in_transit("other", other.clone(), "").await,
+        Some(false),
+        "Codex takes it into the running turn"
+    );
+    {
+        let mut hub = inner.lock().await;
+        let id = hub.inbox.records("worker")[0].event()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        persist_received(&mut hub, "worker", &id).unwrap();
+    }
+    assert_eq!(
+        in_transit("worker", cid.clone(), "").await,
+        Some(true),
+        "written into the host's inbox, which holds it for the turn's end"
+    );
+    json_req(
+        app.clone(),
+        "POST",
+        "/asks/shown",
+        json!({"peer_id": "worker", "session_id": "s1", "correlation_ids": [cid.clone()]}),
+    )
+    .await;
+    assert_eq!(
+        in_transit("worker", cid.clone(), "").await,
+        Some(false),
+        "a prompt carried it: the host has handed it on"
+    );
+    assert_eq!(
+        in_transit("worker", cid, "").await,
+        Some(false),
+        "and it stays handed on"
+    );
+}
+
+/* Only the peer's current session may report one of its own open asks. */
+#[tokio::test]
+async fn a_prompt_report_takes_only_the_current_sessions_own_open_asks() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _claude = recv_peer(&mut *inner.lock().await, "worker");
+    let _other = recv_peer(&mut *inner.lock().await, "other");
+    let _pi = recv_peer(&mut *inner.lock().await, "pi-worker");
+    {
+        let mut hub = inner.lock().await;
+        let pi = hub.peers.get_mut("pi-worker").unwrap();
+        pi.backend = "pi".into();
+        pi.session_id = "s3".into();
+        let worker = hub.peers.get_mut("worker").unwrap();
+        worker.backend = "claude-code".into();
+        worker.session_id = "s1".into();
+        let other = hub.peers.get_mut("other").unwrap();
+        other.backend = "codex".into();
+        other.session_id = "s2".into();
+    }
+    let ask = |to: &'static str| {
+        let app = app.clone();
+        async move {
+            json_req(
+                app,
+                "POST",
+                "/ask",
+                json!({"from_peer": "boss", "to_peer": to, "text": "q"}),
+            )
+            .await
+            .1["correlation_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let open = ask("worker").await;
+    let closed = ask("worker").await;
+    let foreign = ask("other").await;
+    let pi_ask = ask("pi-worker").await;
+    json_req(
+        app.clone(),
+        "POST",
+        "/ack",
+        json!({"correlation_id": closed, "message": "done", "from_peer": "worker"}),
+    )
+    .await;
+    let report = |peer: &str, session: &str, ids: Vec<String>| {
+        let app = app.clone();
+        let body = json!({"peer_id": peer, "session_id": session, "correlation_ids": ids});
+        async move { json_req(app, "POST", "/asks/shown", body).await.1["accepted"].clone() }
+    };
+    let all = vec![
+        open.clone(),
+        closed.clone(),
+        foreign.clone(),
+        "ask-unknown".into(),
+    ];
+    assert_eq!(
+        report("worker", "old", all.clone()).await,
+        json!([]),
+        "another session"
+    );
+    assert_eq!(
+        report("other", "s2", vec![foreign.clone()]).await,
+        json!([foreign.clone()]),
+        "Codex current session"
+    );
+    assert_eq!(
+        report("pi-worker", "old", vec![pi_ask.clone()]).await,
+        json!([]),
+        "Pi old session"
+    );
+    assert_eq!(
+        report("pi-worker", "s3", vec![pi_ask.clone()]).await,
+        json!([pi_ask.clone()]),
+        "Pi current session"
+    );
+    assert_eq!(
+        report("worker", "s1", all).await,
+        json!([open.clone()]),
+        "only its own open ask"
+    );
+    for (peer, cid) in [("worker", open), ("other", foreign), ("pi-worker", pi_ask)] {
+        let (_, rows) = json_req(
+            app.clone(),
+            "GET",
+            &format!("/asks/pending?peer_id={peer}"),
+            json!({}),
+        )
+        .await;
+        let row = rows["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["correlation_id"] == cid)
+            .unwrap();
+        assert_eq!(row["shown"], true, "shown for {peer}");
+        assert_eq!(row["in_transit"], false, "shown is not in transit");
+    }
+    let hub = inner.lock().await;
+    assert_eq!(hub.shown.get("worker").map(|ids| ids.len()), Some(1));
+}
+
+/* a prompt can carry an ask before its drainer's recv reaches the hub, and an ask queued while
+the session was away goes out when its drainer attaches: either way the ask is in transit
+exactly while the host still holds it */
+#[tokio::test]
+async fn an_ask_is_in_transit_from_the_attachment_whatever_comes_first() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _claude = recv_peer(&mut *inner.lock().await, "worker");
+    {
+        let mut hub = inner.lock().await;
+        let worker = hub.peers.get_mut("worker").unwrap();
+        worker.backend = "claude-code".into();
+        worker.session_id = "s1".into();
+    }
+    let (_, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "q"}),
+    )
+    .await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    let row = |app: Router, cid: String| async move {
+        let (_, read) = json_req(app, "GET", "/asks/pending?peer_id=worker", json!({})).await;
+        read["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ask| ask["correlation_id"] == cid.as_str())
+            .cloned()
+            .unwrap()
+    };
+    {
+        /* queued long before this attachment, as a backlog from while the session was away,
+        and the drainer attaches again now */
+        let mut hub = inner.lock().await;
+        let mut records = hub.inbox.take("worker");
+        records = records
+            .into_iter()
+            .map(|record| QueuedRecord::new(record.event().clone(), now_unix() - 7200))
+            .collect();
+        hub.inbox.put("worker", records);
+        hub.live_since.remove("worker");
+        note_attach(&mut hub, "worker");
+    }
+    assert_eq!(
+        row(app.clone(), cid.clone()).await["in_transit"],
+        true,
+        "an old backlog counts from the attachment"
+    );
+    json_req(
+        app.clone(),
+        "POST",
+        "/asks/shown",
+        json!({"peer_id": "worker", "session_id": "s1", "correlation_ids": [cid.clone()]}),
+    )
+    .await;
+    {
+        let mut hub = inner.lock().await;
+        let id = hub.inbox.records("worker")[0].event()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        persist_received(&mut hub, "worker", &id).unwrap();
+        assert!(
+            !hub.held_by_claude.contains_key("worker"),
+            "a recv after the prompt holds nothing back"
+        );
+        assert!(
+            !hub.live_since.contains_key("worker"),
+            "nothing asked is owed any more"
+        );
+    }
+    let row = row(app.clone(), cid.clone()).await;
+    assert_eq!(row["in_transit"], false);
+    assert_eq!(
+        row["shown"], true,
+        "lists name it without its text from now on"
+    );
+}
+
+/* a name that moves to another session starts with nothing held, carried or timed */
+#[tokio::test]
+async fn a_name_moved_to_another_session_holds_nothing() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    json_req(
+        app.clone(),
+        "POST",
+        "/peers",
+        json!({"name": "worker", "peer_id": "worker", "backend": "claude-code", "circle": "default", "session_id": "s1"}),
+    )
+    .await;
+    {
+        let mut hub = inner.lock().await;
+        hub.held_by_claude
+            .entry("worker".into())
+            .or_default()
+            .insert("ask-x".into(), Instant::now());
+        hub.shown
+            .entry("worker".into())
+            .or_default()
+            .insert("ask-y".into());
+        hub.live_since.insert("worker".into(), now_unix());
+    }
+    json_req(
+        app.clone(),
+        "POST",
+        "/peers",
+        json!({"name": "worker", "peer_id": "worker", "backend": "claude-code", "circle": "default", "session_id": "s2"}),
+    )
+    .await;
+    let hub = inner.lock().await;
+    assert!(!hub.held_by_claude.contains_key("worker"));
+    assert!(!hub.shown.contains_key("worker"));
+    assert!(!hub.live_since.contains_key("worker"));
+}
+
+/* the time an ask spends in transit starts at an attachment that finds asks owed: an empty
+attachment starts nothing, a reconnect while asks are owed does not start it again, and it
+goes once nothing asked is owed, whether the last ask went by a recv, a close or a detach */
+#[tokio::test]
+async fn transit_time_runs_only_while_asks_are_owed() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    {
+        let mut hub = inner.lock().await;
+        let _rx = recv_peer(&mut hub, "worker");
+        hub.peers.get_mut("worker").unwrap().backend = "claude-code".into();
+        hub.peers.get_mut("worker").unwrap().session_id = "s1".into();
+        note_attach(&mut hub, "worker");
+        assert!(
+            !hub.live_since.contains_key("worker"),
+            "an empty attachment starts nothing"
+        );
+    }
+    let (_, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "q"}),
+    )
+    .await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    {
+        let mut hub = inner.lock().await;
+        note_attach(&mut hub, "worker");
+        let first = hub.live_since["worker"];
+        hub.live_since.insert("worker".into(), first - 100);
+        note_attach(&mut hub, "worker");
+        assert_eq!(
+            hub.live_since["worker"],
+            first - 100,
+            "a reconnect while owing does not start it again"
+        );
+    }
+    json_req(
+        app.clone(),
+        "POST",
+        "/ack",
+        json!({"correlation_id": cid, "message": "a", "from_peer": "worker"}),
+    )
+    .await;
+    assert!(
+        !inner.lock().await.live_since.contains_key("worker"),
+        "the last ask closed by its ack"
+    );
+}
+
+/* a reminder names an ask the session was already shown; the recipient brings its text back
+with a look that does not wait, while an asker's look is what it always was */
+#[tokio::test]
+async fn the_recipients_look_without_waiting_brings_the_asks_text_back() {
+    let (app, _inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    register(app.clone(), "worker", "pi", "default").await;
+    let (_, ask) = json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "the question"}),
+    )
+    .await;
+    let cid = ask["correlation_id"].as_str().unwrap().to_string();
+    let look = |caller: &str, timeout: u64| {
+        let app = app.clone();
+        let args = json!({"correlation_id": cid, "timeout_seconds": timeout, "from_peer": caller});
+        async move { tool_json(&mcp_tool(app, "amesh_wait", args).await.1) }
+    };
+    let mine = look("worker", 0).await;
+    assert_eq!(mine["text"], "the question", "{mine}");
+    assert_eq!(mine["open"], true, "looking does not close it");
+    assert!(
+        look("boss", 0).await.get("text").is_none(),
+        "the asker's look is unchanged"
+    );
+}
+
+/* a hook that hands the last owed ask over and settles it stops the transit clock too, as a
+recv, a close or a detach does */
+#[tokio::test]
+async fn a_hooks_settle_of_the_last_owed_ask_stops_the_transit_clock() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _rx = recv_peer(&mut *inner.lock().await, "worker");
+    inner.lock().await.peers.get_mut("worker").unwrap().backend = "claude-code".into();
+    json_req(
+        app.clone(),
+        "POST",
+        "/ask",
+        json!({"from_peer": "boss", "to_peer": "worker", "text": "q"}),
+    )
+    .await;
+    {
+        let mut hub = inner.lock().await;
+        note_attach(&mut hub, "worker");
+        assert!(
+            hub.live_since.contains_key("worker"),
+            "an attachment that finds the ask owed"
+        );
+        /* the connection goes while the ask is still owed, so the clock stays */
+        hub.sockets.remove("worker");
+        hub.recv_live.remove("worker");
+    }
+    let (_, read) = json_req(
+        app.clone(),
+        "GET",
+        "/asks/pending?peer_id=worker",
+        json!({}),
+    )
+    .await;
+    let lease = read["lease"]
+        .as_str()
+        .expect("the hook takes the owed ask")
+        .to_string();
+    json_req(
+        app.clone(),
+        "POST",
+        "/asks/pending/settle",
+        json!({"peer_id": "worker", "lease": lease}),
+    )
+    .await;
+    assert!(
+        !inner.lock().await.live_since.contains_key("worker"),
+        "nothing asked is owed any more"
     );
 }

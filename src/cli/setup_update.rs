@@ -134,7 +134,7 @@ fn setting<T: serde::de::DeserializeOwned>(source: &str, prefix: &str) -> Option
         .and_then(|raw| serde_json::from_str(raw).ok())
 }
 
-fn update_hooks(
+pub(super) fn update_hooks(
     path: &Path,
     codex_config: Option<&Path>,
     backend: Backend,
@@ -180,39 +180,80 @@ fn update_hooks(
             };
             for (group_index, group) in groups.iter_mut().enumerate() {
                 let before = group.clone();
-                let Some(handlers) = group["hooks"].as_array_mut() else {
+                /* an installed Codex SessionStart hook learns the compact source here, where a
+                fresh setup already writes it */
+                let mut trigger = SessionStartTrigger::Absent;
+                if backend == Backend::Codex && event == "SessionStart" {
+                    trigger = take_compact_source(group, owned);
+                    match trigger {
+                        SessionStartTrigger::Changed => hooks_changed = true,
+                        SessionStartTrigger::Shared => eprintln!(
+                            "amesh: {}: the {event} group also holds a hook of another program or another amesh install, so its trigger keeps the sources it had; run amesh setup {backend} to give amesh's hook a group of its own",
+                            path.display()
+                        ),
+                        SessionStartTrigger::Custom => eprintln!(
+                            "amesh: {}: the {event} trigger is not one amesh wrote, so it was left as it is; run amesh setup {backend} to write amesh's own trigger",
+                            path.display()
+                        ),
+                        _ => {}
+                    }
+                }
+                let mut touched = matches!(trigger, SessionStartTrigger::Changed);
+                let mut moved = vec![false; group["hooks"].as_array().map_or(0, Vec::len)];
+                if let Some(handlers) = group["hooks"].as_array_mut() {
+                    for (handler_index, handler) in handlers.iter_mut().enumerate() {
+                        let Some(replacement) =
+                            hook_line::moved(handler, subcommand, backend, owned, executable)?
+                        else {
+                            continue;
+                        };
+                        handler["command"] = json!(replacement);
+                        hooks_changed = true;
+                        touched = true;
+                        moved[handler_index] = true;
+                    }
+                }
+                if backend != Backend::Codex || !touched {
                     continue;
-                };
-                for (handler_index, handler) in handlers.iter_mut().enumerate() {
-                    let Some(replacement) =
-                        hook_line::moved(handler, subcommand, backend, owned, executable)?
-                    else {
+                }
+                /* a trust record follows both the program and the trigger: only one that named
+                the earlier handler in the earlier group is rewritten, so a reviewer's own
+                change is never replaced by amesh's idea of it. A handler this upgrade neither
+                moved nor handed a new trigger keeps its record as it is, which is what a group
+                shared with another installation of amesh comes down to */
+                let earlier = before["hooks"].as_array().cloned().unwrap_or_default();
+                let handlers = group["hooks"].as_array().cloned().unwrap_or_default();
+                let changed_trigger = matches!(trigger, SessionStartTrigger::Changed);
+                for (handler_index, handler) in handlers.iter().enumerate() {
+                    if !changed_trigger && !moved.get(handler_index).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if !hook_line::is_amesh(handler, subcommand, backend) {
+                        continue;
+                    }
+                    let key = format!("{}:{label}:{group_index}:{handler_index}", path.display());
+                    let trust = config
+                        .get_mut("hooks")
+                        .and_then(|hooks| hooks.get_mut("state"))
+                        .and_then(|state| state.get_mut(&key))
+                        .and_then(|entry| entry.get_mut("trusted_hash"));
+                    let Some(trust) = trust else {
                         continue;
                     };
-                    if backend == Backend::Codex {
-                        let key =
-                            format!("{}:{label}:{group_index}:{handler_index}", path.display());
-                        let trust = config
-                            .get_mut("hooks")
-                            .and_then(|hooks| hooks.get_mut("state"))
-                            .and_then(|state| state.get_mut(&key))
-                            .and_then(|entry| entry.get_mut("trusted_hash"));
-                        if let Some(trust) = trust {
-                            let was_trusted =
-                                trust.as_str() == Some(&codex_trust_hash(&before, handler, label)?);
-                            let mut moved = handler.clone();
-                            moved["command"] = json!(&replacement);
-                            let new_hash = codex_trust_hash(&before, &moved, label)?;
-                            if was_trusted {
-                                *trust = value(&new_hash);
-                                config_changed = true;
-                            } else if trust.as_str() != Some(&new_hash) {
-                                eprintln!("amesh: review and trust the updated Codex hook in {} ({event})", path.display());
-                            }
-                        }
+                    let was_trusted = earlier.get(handler_index).is_some_and(|handler| {
+                        codex_trust_hash(&before, handler, label)
+                            .is_ok_and(|hash| trust.as_str() == Some(&hash))
+                    });
+                    let new_hash = codex_trust_hash(group, handler, label)?;
+                    if was_trusted {
+                        *trust = value(&new_hash);
+                        config_changed = true;
+                    } else if trust.as_str() != Some(&new_hash) {
+                        eprintln!(
+                            "amesh: review and trust the updated Codex hook in {} ({event})",
+                            path.display()
+                        );
                     }
-                    handler["command"] = json!(replacement);
-                    hooks_changed = true;
                 }
             }
         }

@@ -1488,6 +1488,95 @@ fn only_prompt_handler(path: &Path) -> Value {
 
 /* Claude Code takes amesh's hook as the program and its words, which no shell reads on any
 platform; a line an earlier amesh wrote is taken out for it */
+/* a host killed outright leaves its socket file behind: the file proves nothing, only a
+connection a listener answers does */
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_file_nobody_listens_behind_is_not_alive() {
+    use std::os::unix::net::UnixListener;
+    let path = PathBuf::from(format!(
+        "/tmp/amesh-gone-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let listener = UnixListener::bind(&path).unwrap();
+    assert!(
+        crate::sys::local_endpoint_alive(&path).await,
+        "a listening socket is alive"
+    );
+    drop(listener);
+    assert!(path.exists(), "the dead host's socket file stays");
+    assert!(
+        !crate::sys::local_endpoint_alive(&path).await,
+        "nobody answers behind the file"
+    );
+    let _ = fs::remove_file(&path);
+    assert!(
+        !crate::sys::local_endpoint_alive(&path).await,
+        "no file, no listener"
+    );
+}
+
+/* the drainer leaves an inbox only once nobody has answered there for the whole span: a write
+that lands starts the span again, in the write's own step, so a later failure in the same flush
+cannot carry an older span on; only the drainer's probe starts one */
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_that_lands_restarts_the_unanswered_span() {
+    use std::os::unix::net::UnixListener;
+    let path = PathBuf::from(format!(
+        "/tmp/amesh-span-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let listener = UnixListener::bind(&path).unwrap();
+    let reader = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+    });
+    let record = |text: &str| Queued {
+        owner: None,
+        text: text.into(),
+        id: None,
+        replay: false,
+        ask_id: None,
+    };
+    let socket = path.to_string_lossy().into_owned();
+    let mut inbox_fail = 3u8;
+    let mut unanswered = Some(Instant::now() - Duration::from_secs(600));
+    let mut queued = VecDeque::from([record("lands")]);
+    flush_claude_inbox(
+        &socket,
+        None,
+        &mut queued,
+        None,
+        (&mut inbox_fail, &mut unanswered),
+    )
+    .await;
+    reader.join().unwrap();
+    assert_eq!(inbox_fail, 0, "the write landed");
+    assert!(
+        unanswered.is_none(),
+        "the write that landed started the span again"
+    );
+    let _ = fs::remove_file(&path);
+    let mut queued = VecDeque::from([record("refused")]);
+    flush_claude_inbox(
+        &socket,
+        None,
+        &mut queued,
+        None,
+        (&mut inbox_fail, &mut unanswered),
+    )
+    .await;
+    assert!(inbox_fail > 0, "with nobody there the write fails");
+    assert!(
+        unanswered.is_none(),
+        "a failed write alone starts no span; the probe does"
+    );
+}
+
 #[test]
 fn a_claude_code_hook_is_the_program_and_its_words() {
     let dir = std::env::temp_dir().join(format!("amesh-hook-exec-{}", uuid::Uuid::new_v4()));
@@ -1758,4 +1847,523 @@ fn amesh_hooks_are_told_from_others_by_program_and_words() {
         settings["hooks"]["UserPromptSubmit"][0]["hooks"],
         json!(others)
     );
+}
+
+/* the line amesh writes for a Codex hook, quoted for the platform's shell */
+fn amesh_codex_line(program: &str, subcommand: &str) -> String {
+    let words = [
+        "hook".to_owned(),
+        subcommand.to_owned(),
+        "--backend=codex".to_owned(),
+    ];
+    let mut line = crate::sys::shell_word(program).unwrap();
+    for word in words {
+        line.push(' ');
+        line.push_str(&word);
+    }
+    line
+}
+
+/* Codex queues a SessionStart for a compaction, and a compaction drops what the hook added as a
+developer fragment, so a fresh setup takes the compact source and trusts the hook for it */
+#[test]
+fn a_codex_session_start_hook_takes_the_compact_source() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    install_hooks(&hooks, Backend::Codex, "/opt/amesh", None).unwrap();
+    let settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group = &settings["hooks"]["SessionStart"][0];
+    assert_eq!(
+        group["matcher"],
+        json!(CODEX_SESSION_START_MATCHER),
+        "{settings}"
+    );
+    let handler = &group["hooks"][0];
+    let config: DocumentMut = fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let key = format!("{}:session_start:0:0", hooks.display());
+    assert_eq!(
+        config["hooks"]["state"][&key]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(group, handler, "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{config}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* a setup run over its own hooks leaves one hook under the compact trigger and one trust record */
+#[test]
+fn a_second_setup_keeps_the_compact_trigger_and_its_trust() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    for _ in 0..2 {
+        install_hooks(&hooks, Backend::Codex, "/opt/amesh", None).unwrap();
+    }
+    /* a trigger an earlier amesh wrote comes back to what a fresh setup writes, and its record
+    stays one */
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    settings["hooks"]["SessionStart"][0]["matcher"] = json!("startup|resume|clear");
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    install_hooks(&hooks, Backend::Codex, "/opt/amesh", None).unwrap();
+    let settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let groups = settings["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{settings}");
+    assert_eq!(
+        groups[0]["hooks"].as_array().unwrap().len(),
+        1,
+        "{settings}"
+    );
+    assert_eq!(
+        groups[0]["matcher"],
+        json!(CODEX_SESSION_START_MATCHER),
+        "{settings}"
+    );
+    let config: DocumentMut = fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let state = config["hooks"]["state"].as_table().unwrap();
+    let keys: Vec<&str> = state
+        .iter()
+        .filter(|(key, _)| key.contains("session_start"))
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys.len(), 1, "{config}");
+    assert_eq!(
+        config["hooks"]["state"][keys[0]]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(&groups[0], &groups[0]["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{config}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* an installation written before the compact source existed keeps the same program but learns
+the trigger an upgrade writes, and its trust follows the trigger it now runs on */
+/* The trust records of a config.toml, built through toml_edit: Codex keys a record by a path,
+and a Windows run spells that path with backslashes a hand-built basic string would read as
+escapes. A `None` leaves the record's enabled flag out, as a fresh setup writes it */
+fn trust_config(records: &[(&str, &str, Option<bool>)]) -> String {
+    let mut state = toml_edit::Table::new();
+    state.set_implicit(true);
+    for (key, hash, enabled) in records {
+        let mut record = toml_edit::Table::new();
+        record.insert("trusted_hash", toml_edit::value(*hash));
+        if let Some(enabled) = enabled {
+            record.insert("enabled", toml_edit::value(*enabled));
+        }
+        state.insert(key, toml_edit::Item::Table(record));
+    }
+    let mut hooks = toml_edit::Table::new();
+    hooks.set_implicit(true);
+    hooks.insert("state", toml_edit::Item::Table(state));
+    let mut config = DocumentMut::new();
+    config.insert("hooks", toml_edit::Item::Table(hooks));
+    config.to_string()
+}
+
+/* Codex keys a record by a path, and a Windows run spells that path with backslashes: what these
+tests write has to read back unchanged. A hand-built basic string did not (\U opened a unicode
+escape, and setup refused the config a test had written) */
+#[test]
+fn trust_records_survive_a_windows_path() {
+    let key = r"C:\Users\RUNNER~1\AppData\Local\Temp\.codex\hooks.json:session_start:0:0";
+    let written = trust_config(&[(key, "sha256:0123", Some(false))]);
+    let parsed: DocumentMut = written.parse().unwrap();
+    assert_eq!(
+        parsed["hooks"]["state"][key]["trusted_hash"].as_str(),
+        Some("sha256:0123"),
+        "{written}"
+    );
+    assert_eq!(
+        parsed["hooks"]["state"][key]["enabled"].as_bool(),
+        Some(false),
+        "{written}"
+    );
+}
+
+#[test]
+fn an_installed_codex_hook_learns_the_compact_source() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/opt/amesh", None).unwrap();
+    let key = format!("{}:session_start:0:0", hooks.display());
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    settings["hooks"]["SessionStart"][0]["matcher"] = json!("startup|resume|clear");
+    let handler = settings["hooks"]["SessionStart"][0]["hooks"][0].clone();
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    fs::write(
+        &config,
+        trust_config(&[(
+            key.as_str(),
+            codex_trust_hash(
+                &settings["hooks"]["SessionStart"][0],
+                &handler,
+                "session_start",
+            )
+            .unwrap()
+            .as_str(),
+            None,
+        )]),
+    )
+    .unwrap();
+    setup_update::update_hooks(
+        &hooks,
+        Some(&config),
+        Backend::Codex,
+        "/opt/amesh",
+        &|program: &str| program == "/opt/amesh",
+    )
+    .unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(
+        group["matcher"],
+        json!(CODEX_SESSION_START_MATCHER),
+        "{after}"
+    );
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(amesh_codex_line("/opt/amesh", "session")),
+        "{after}"
+    );
+    let written: DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        written["hooks"]["state"][&key]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(group, &group["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* a group that also holds another program's hook keeps its trigger: the trigger decides when
+that hook runs, and its approval named the trigger it had. The moved amesh hook's trust follows
+the command alone */
+#[test]
+fn a_shared_codex_group_keeps_its_trigger_when_the_hook_moves() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/old/amesh", None).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group = settings["hooks"]["SessionStart"][0].clone();
+    let mut shared = group.clone();
+    shared["matcher"] = json!("startup|resume|clear");
+    shared["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "command", "command": "/usr/bin/true", "timeout": 5}));
+    settings["hooks"]["SessionStart"][0] = shared.clone();
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks.display());
+    fs::write(
+        &config,
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(&shared, &shared["hooks"][0], "session_start")
+                    .unwrap()
+                    .as_str(),
+                None,
+            ),
+            (key(1).as_str(), "sha256:other", None),
+        ]),
+    )
+    .unwrap();
+    setup_update::update_hooks(
+        &hooks,
+        Some(&config),
+        Backend::Codex,
+        "/opt/amesh",
+        &|program: &str| program == "/old/amesh",
+    )
+    .unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!("startup|resume|clear"), "{after}");
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(amesh_codex_line("/opt/amesh", "session")),
+        "{after}"
+    );
+    assert_eq!(
+        group["hooks"][1]["command"],
+        json!("/usr/bin/true"),
+        "{after}"
+    );
+    let written: DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        written["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(group, &group["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{written}"
+    );
+    assert_eq!(
+        written["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some("sha256:other"),
+        "{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* a group another installation of amesh wrote belongs to that installation: this upgrade moves
+one program, so it leaves that group's trigger and its approval as it found them */
+#[test]
+fn a_from_upgrade_leaves_another_installations_session_start_group_alone() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/opt/a/amesh", None).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    settings["hooks"]["SessionStart"][0]["matcher"] = json!("startup|resume|clear");
+    let mut other = settings["hooks"]["SessionStart"][0].clone();
+    other["hooks"][0]["command"] = json!(amesh_codex_line("/opt/b/amesh", "session"));
+    settings["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(other.clone());
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    let key = |group: usize| format!("{}:session_start:{group}:0", hooks.display());
+    fs::write(
+        &config,
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(
+                    &settings["hooks"]["SessionStart"][0],
+                    &settings["hooks"]["SessionStart"][0]["hooks"][0],
+                    "session_start",
+                )
+                .unwrap()
+                .as_str(),
+                None,
+            ),
+            (
+                key(1).as_str(),
+                codex_trust_hash(&other, &other["hooks"][0], "session_start")
+                    .unwrap()
+                    .as_str(),
+                None,
+            ),
+        ]),
+    )
+    .unwrap();
+    let other_hash = codex_trust_hash(&other, &other["hooks"][0], "session_start").unwrap();
+    setup_update::update_hooks(
+        &hooks,
+        Some(&config),
+        Backend::Codex,
+        "/opt/new/amesh",
+        &|program: &str| program == "/opt/a/amesh",
+    )
+    .unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let moved = &after["hooks"]["SessionStart"][0];
+    assert_eq!(
+        moved["matcher"],
+        json!(CODEX_SESSION_START_MATCHER),
+        "{after}"
+    );
+    assert_eq!(
+        moved["hooks"][0]["command"],
+        json!(amesh_codex_line("/opt/new/amesh", "session")),
+        "{after}"
+    );
+    assert_eq!(after["hooks"]["SessionStart"][1], other, "{after}");
+    let written: DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        written["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(moved, &moved["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{written}"
+    );
+    assert_eq!(
+        written["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(other_hash.as_str()),
+        "{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* another installation's amesh hook in the same group makes the trigger shared: it is kept, the
+moved hook's trust follows its command alone, and the other installation's approval is not
+rewritten for a group it did not move */
+#[test]
+fn a_from_upgrade_shares_the_trigger_with_another_installations_hook_in_its_group() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/opt/a/amesh", None).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let mut group = settings["hooks"]["SessionStart"][0].clone();
+    group["matcher"] = json!("startup|resume|clear");
+    group["hooks"].as_array_mut().unwrap().push(json!({
+        "type": "command",
+        "command": amesh_codex_line("/opt/b/amesh", "session"),
+        "timeout": 5
+    }));
+    settings["hooks"]["SessionStart"][0] = group.clone();
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks.display());
+    let other_hash = codex_trust_hash(&group, &group["hooks"][1], "session_start").unwrap();
+    fs::write(
+        &config,
+        trust_config(&[
+            (
+                key(0).as_str(),
+                codex_trust_hash(&group, &group["hooks"][0], "session_start")
+                    .unwrap()
+                    .as_str(),
+                None,
+            ),
+            (key(1).as_str(), other_hash.as_str(), None),
+        ]),
+    )
+    .unwrap();
+    setup_update::update_hooks(
+        &hooks,
+        Some(&config),
+        Backend::Codex,
+        "/opt/new/amesh",
+        &|program: &str| program == "/opt/a/amesh",
+    )
+    .unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group_after = &after["hooks"]["SessionStart"][0];
+    assert_eq!(
+        group_after["matcher"],
+        json!("startup|resume|clear"),
+        "{after}"
+    );
+    assert_eq!(
+        group_after["hooks"][0]["command"],
+        json!(amesh_codex_line("/opt/new/amesh", "session")),
+        "{after}"
+    );
+    assert_eq!(group_after["hooks"][1], group["hooks"][1], "{after}");
+    let written: DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        written["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(group_after, &group_after["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{written}"
+    );
+    assert_eq!(
+        written["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(other_hash.as_str()),
+        "{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* a trigger someone else chose is left as it is: amesh rewrites only the trigger it wrote */
+#[test]
+fn a_codex_trigger_amesh_did_not_write_is_left_alone() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/old/amesh", None).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    settings["hooks"]["SessionStart"][0]["matcher"] = json!("resume");
+    let group = settings["hooks"]["SessionStart"][0].clone();
+    fs::write(&hooks, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+    let key = format!("{}:session_start:0:0", hooks.display());
+    fs::write(
+        &config,
+        trust_config(&[(
+            key.as_str(),
+            codex_trust_hash(&group, &group["hooks"][0], "session_start")
+                .unwrap()
+                .as_str(),
+            None,
+        )]),
+    )
+    .unwrap();
+    setup_update::update_hooks(
+        &hooks,
+        Some(&config),
+        Backend::Codex,
+        "/opt/amesh",
+        &|program: &str| program == "/old/amesh",
+    )
+    .unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!("resume"), "{after}");
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(amesh_codex_line("/opt/amesh", "session")),
+        "{after}"
+    );
+    let written: DocumentMut = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        written["hooks"]["state"][&key]["trusted_hash"].as_str(),
+        Some(
+            codex_trust_hash(group, &group["hooks"][0], "session_start")
+                .unwrap()
+                .as_str()
+        ),
+        "{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/* removing amesh takes its trust records with it: the state table names the handler's group and
+index, and a record left behind would describe a hook that is gone */
+#[test]
+fn removing_amesh_leaves_no_codex_trust_records() {
+    let dir = std::env::temp_dir().join(format!("amesh-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let hooks = dir.join("hooks.json");
+    let config_path = dir.join("config.toml");
+    install_hooks(&hooks, Backend::Codex, "/opt/amesh", None).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+    let mut config: DocumentMut = fs::read_to_string(&config_path).unwrap().parse().unwrap();
+    assert!(
+        config["hooks"]["state"]
+            .as_table()
+            .is_some_and(|state| !state.is_empty()),
+        "{config}"
+    );
+    assert!(strip_amesh_hooks(
+        &mut settings,
+        Backend::Codex,
+        Some((&mut config, &hooks)),
+    ));
+    assert!(
+        config["hooks"]["state"]
+            .as_table()
+            .is_none_or(|state| state.is_empty()),
+        "{config}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

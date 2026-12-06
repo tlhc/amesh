@@ -1043,6 +1043,22 @@ fn replay_after_first_beat(
         &mut Child,
     ),
 ) {
+    replay_with_ask_state(beat_secs, &[true], driver, run)
+}
+
+/* the hub answers whether ask-contract is still open with each of answers in turn, then
+with the last one */
+fn replay_with_ask_state(
+    beat_secs: &str,
+    answers: &'static [bool],
+    driver: AppDriver,
+    run: impl FnOnce(
+        tokio::sync::mpsc::UnboundedSender<Value>,
+        mpsc::Receiver<String>,
+        mpsc::Receiver<Value>,
+        &mut Child,
+    ),
+) {
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
         routing::{get, post},
@@ -1064,6 +1080,7 @@ fn replay_after_first_beat(
     let queued = Arc::new(Mutex::new(Some(queued)));
     let (ping, first_beat) = mpsc::channel();
     let (received, receipts) = mpsc::channel();
+    let asked = Arc::new(AtomicUsize::new(0));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
         let app = Router::new()
@@ -1073,7 +1090,10 @@ fn replay_after_first_beat(
             )
             .route(
                 "/asks/ask-contract/wait",
-                post(|| async { axum::Json(json!({"open":true})) }),
+                post(move || {
+                    let asked = asked.fetch_add(1, Ordering::SeqCst);
+                    async move { axum::Json(json!({"open": answers[asked.min(answers.len() - 1)]})) }
+                }),
             )
             .route(
                 "/ws",
@@ -1200,6 +1220,36 @@ fn codex_websocket_frame_sequence() {
             std::thread::sleep(Duration::from_millis(25));
         }
     });
+}
+
+/* the hub retires an ask's copies when it closes, but one the drainer took while the ask was
+open is out of its reach: the drainer asks again before it hands the ask to Codex, and the
+next record still goes */
+#[test]
+fn a_copy_of_an_ask_closed_after_it_arrived_is_not_submitted() {
+    let driver: AppDriver = Arc::new(|_| None);
+    replay_with_ask_state(
+        "1",
+        &[true, false],
+        driver,
+        |frames, submissions, _receipts, _drainer| {
+            let fixture = ws_frames();
+            let mut bound = fixture["bound"].clone();
+            bound["session_id"] = json!("th2");
+            frames.send(bound).unwrap();
+            let mut ask = fixture["ask"].clone();
+            ask["replay"] = json!(false);
+            frames.send(ask).unwrap();
+            frames.send(replay_frame("evt_after", false)).unwrap();
+            let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+            let request: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                client_id(&request),
+                "amesh:evt_after",
+                "the closed ask must not reach Codex: {request}"
+            );
+        },
+    );
 }
 
 fn replay_frame(id: &str, replay: bool) -> Value {
@@ -1458,7 +1508,11 @@ fn parked_replay_retires_an_ask_closed_during_the_backoff() {
         )["ok"],
         true
     );
-    assert_eq!(probe.queued(), 1, "closed ask is still in the inbox");
+    assert_eq!(
+        probe.queued(),
+        0,
+        "the ack retires the hub's copy; the drainer's parked one must still not go out"
+    );
     {
         let mut history = probe.history.lock().unwrap();
         history.replay_item_error = None;

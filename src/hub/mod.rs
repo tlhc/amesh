@@ -106,6 +106,20 @@ struct Hub {
     /* what each runtime last said it is doing, by peer_id. Memory only: after a restart
     nobody knows until the runtime reports again, and unknown is the honest answer */
     activity: Fact<HashMap<String, Activity>>,
+    /* asks a Claude Code drainer wrote into its host's inbox that no prompt has carried yet, by
+    peer, with when: the host holds what its inbox takes during a turn until the turn ends and
+    then starts a turn with it, so a hook leaves these out of its list meanwhile. Memory only:
+    a restarted hub lists them again, as it did before this was kept */
+    held_by_claude: HashMap<String, HashMap<String, Instant>>,
+    /* the open asks the peer's current session has been shown whole, by a prompt that carried
+    one or by a hook that printed it into the model's context: a later recv of the same ask does
+    not hold it back again, and a later list only names it */
+    shown: HashMap<String, HashSet<String>>,
+    /* when an acknowledging connection first attached while the peer owed asks: an ask going out
+    from a backlog counts its time in transit from here, not from when it was queued, and a
+    reconnect does not start it again; it goes once the peer owes no ask, at a recv, a close or
+    a detach */
+    live_since: HashMap<String, u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1412,6 +1426,9 @@ impl Hub {
             events: Fact::default(),
             event_seq: now_micros(),
             batches: HashMap::new(),
+            held_by_claude: HashMap::new(),
+            shown: HashMap::new(),
+            live_since: HashMap::new(),
             sweep_at: 0,
             reclaim: true,
             reclaim_failed: false,
@@ -2322,6 +2339,7 @@ fn router(app: App) -> Router {
         .route("/notify", post(notify))
         .route("/broadcast", post(broadcast))
         .route("/asks/pending", get(pending_asks))
+        .route("/asks/shown", post(shown_asks))
         .route("/asks/pending/settle", post(settle_pending))
         .route("/jobs", get(list_jobs).post(create_job))
         .route(
@@ -2851,6 +2869,7 @@ async fn register_peer(
     if replaced || binding {
         hub.unloaded_threads.remove(&peer_id);
         hub.awaiting_confirmation.remove(&peer_id);
+        forget_held(&mut hub, &peer_id);
         if let Some((_, tx)) = hub.sockets.get(&peer_id) {
             let kind = if replaced { REPLACED } else { "bound" };
             let _ = tx.send(Outbound::Control(
@@ -2925,6 +2944,7 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
             hub.recv_known.remove(id);
             hub.owed.remove(id);
         }
+        forget_held(hub, id);
         changed = true;
     }
     /* the owner never came back: the backlog is not a promise anyone can still keep */
@@ -2937,6 +2957,7 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
     for id in &expired {
         hub.owed.remove(id);
         hub.inbox.remove_peer(id);
+        forget_held(hub, id);
         if !hub.recv_live.contains(id) {
             hub.recv_known.remove(id);
         }
@@ -3208,6 +3229,7 @@ async fn ack_ask(
         let named = req.from_peer.as_deref().is_some_and(|id| !id.is_empty());
         row.closed_by = Some(if named { "recipient" } else { "hand" }.into());
     }
+    retire_ask_copies(&mut hub, &ask.to_peer_id, &req.correlation_id);
     /* every runtime renders the text alone, so the outcome travels inside it */
     let message = match (&req.message, req.failed) {
         (Some(text), true) => Some(format!("[failed] {text}")),
@@ -3354,6 +3376,10 @@ struct PendingQuery {
     peer_id: Option<String>,
 }
 
+/* how long an ask written into a Claude Code inbox counts as held by the host: past it, a hook
+lists the ask again, which a host that lost it needs and one that was only slow shows twice */
+const HELD_SECS: u64 = 600;
+
 /* how long a pending read keeps what it handed out from the next read; a reader that never
 settles gets the records back after it, so a lost answer or a lost settle loses nothing */
 const LEASE_SECS: u64 = 60;
@@ -3376,6 +3402,46 @@ async fn pending_asks(
         .values()
         .filter(|a| a.open && a.to_peer_id == peer_id)
         .cloned()
+        .collect();
+    /* an ask on its way through a Claude Code inbox, on the drainer's socket or written into
+    the inbox and held there, reaches the model by itself; a hook that listed it as well would
+    show it twice */
+    let claude = hub
+        .peers
+        .get(&peer_id)
+        .is_some_and(|peer| peer.backend == "claude-code");
+    let held_for = Duration::from_secs(crate::cli::env_secs("AMESH_HELD_SECS", HELD_SECS));
+    let live_since = hub.live_since.get(&peer_id).copied().unwrap_or(0);
+    let shown = |cid: &str| {
+        hub.shown
+            .get(&peer_id)
+            .is_some_and(|seen| seen.contains(cid))
+    };
+    let in_transit = |ask: &Ask| {
+        let cid = ask.correlation_id.as_str();
+        claude
+            && !shown(cid)
+            && ((hub.recv_live.contains(&peer_id)
+                && hub.inbox.records(&peer_id).iter().any(|record| {
+                    record.event()["type"] == "ask"
+                        && record.event()["correlation_id"] == cid
+                        && now_unix().saturating_sub(record.queued_at().max(live_since))
+                            < held_for.as_secs()
+                }))
+                || hub
+                    .held_by_claude
+                    .get(&peer_id)
+                    .and_then(|held| held.get(cid))
+                    .is_some_and(|at| at.elapsed() < held_for))
+    };
+    let asks: Vec<Value> = open
+        .iter()
+        .map(|ask| {
+            let mut row = json!(ask);
+            row["in_transit"] = json!(in_transit(ask));
+            row["shown"] = json!(shown(&ask.correlation_id));
+            row
+        })
         .collect();
     /* with an acknowledging connection attached, the inbox holds copies already on the
     socket and waiting for recv; handing them out here as well would deliver them twice.
@@ -3429,7 +3495,56 @@ async fn pending_asks(
         hub.inbox.lease(&peer_id, &id, ids, until);
         id
     });
-    Ok(Json(json!({"asks": open, "inbox": inbox, "lease": lease})))
+    Ok(Json(json!({"asks": asks, "inbox": inbox, "lease": lease})))
+}
+
+#[derive(Deserialize)]
+struct ShownReq {
+    peer_id: String,
+    session_id: String,
+    correlation_ids: Vec<String>,
+}
+
+/* a session reports the open asks it has been shown whole: the
+ones its prompt carries, which the host has handed on and so are no longer held back from the
+lists, and the ones it printed into the model's context itself. A list names them without their
+text from then on. Only the peer's current session may say so, and only for its own open asks */
+async fn shown_asks(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<ShownReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&app, &headers)?;
+    let mut hub = app.inner.lock().await;
+    let current = hub
+        .peers
+        .get(&req.peer_id)
+        .is_some_and(|peer| !peer.session_id.is_empty() && peer.session_id == req.session_id);
+    let mut accepted = Vec::new();
+    for cid in req.correlation_ids.iter().filter(|_| current) {
+        if hub
+            .asks
+            .get(cid)
+            .is_some_and(|ask| ask.open && ask.to_peer_id == req.peer_id)
+        {
+            if let Some(held) = hub.held_by_claude.get_mut(&req.peer_id) {
+                held.remove(cid);
+            }
+            hub.shown
+                .entry(req.peer_id.clone())
+                .or_default()
+                .insert(cid.clone());
+            accepted.push(cid.clone());
+        }
+    }
+    if hub
+        .held_by_claude
+        .get(&req.peer_id)
+        .is_some_and(HashMap::is_empty)
+    {
+        hub.held_by_claude.remove(&req.peer_id);
+    }
+    Ok(Json(json!({"ok": true, "accepted": accepted})))
 }
 
 #[derive(Deserialize)]
@@ -3453,6 +3568,9 @@ async fn settle_pending(
     /* only once the removal is written: after a failed write the records are back and still
     held for this reader's retry */
     hub.inbox.release(&req.peer_id, &req.lease);
+    if !owes_an_ask(&hub, &req.peer_id) {
+        hub.live_since.remove(&req.peer_id);
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -4893,12 +5011,61 @@ fn close_job_ask(hub: &mut Hub, job: &Job, reply: String, failed: bool) -> Optio
         "message": ask.reply,
         "failed": failed,
     });
-    /* a copy the worker has not taken yet would still be replayed to it and worked on */
-    hub.inbox.retain(&worker, |record| {
+    retire_ask_copies(hub, &worker, cid);
+    Some(ack)
+}
+
+/* a copy the recipient has not taken yet would still be replayed to it and worked on, and
+one an attached acknowledger holds would count against the queue where no receipt comes */
+fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
+    hub.inbox.retain(recipient, |record| {
         let held = record.event();
         !(held["type"] == "ask" && held["correlation_id"] == cid)
     });
-    Some(ack)
+    if !owes_an_ask(hub, recipient) {
+        hub.live_since.remove(recipient);
+    }
+    if let Some(held) = hub.held_by_claude.get_mut(recipient) {
+        held.remove(cid);
+        if held.is_empty() {
+            hub.held_by_claude.remove(recipient);
+        }
+    }
+    if let Some(seen) = hub.shown.get_mut(recipient) {
+        seen.remove(cid);
+        if seen.is_empty() {
+            hub.shown.remove(recipient);
+        }
+    }
+}
+
+fn owes_an_ask(hub: &Hub, peer_id: &str) -> bool {
+    hub.inbox
+        .records(peer_id)
+        .iter()
+        .any(|record| record.event()["type"] == "ask")
+}
+
+/* an acknowledging connection of a Claude Code peer attached: asks it still owes go out from
+here, so their time in transit starts now unless an earlier attachment already started it */
+fn note_attach(hub: &mut Hub, peer_id: &str) {
+    let claude = hub
+        .peers
+        .get(peer_id)
+        .is_some_and(|peer| peer.backend == "claude-code");
+    if claude && owes_an_ask(hub, peer_id) {
+        hub.live_since
+            .entry(peer_id.to_string())
+            .or_insert_with(now_unix);
+    }
+}
+
+/* a peer that leaves, or whose name moves to another session, takes along what the hub kept
+about asks on their way to its host */
+fn forget_held(hub: &mut Hub, peer_id: &str) {
+    hub.held_by_claude.remove(peer_id);
+    hub.shown.remove(peer_id);
+    hub.live_since.remove(peer_id);
 }
 
 async fn list_jobs(
@@ -7139,14 +7306,21 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 }
             }
             .min(WAIT_MAX_SECS);
-            let captured = wait_capture(
-                app,
-                &id,
-                timeout,
-                args.get("from_peer").and_then(Value::as_str),
-            )
-            .await?;
-            wait_summary(&captured, timeout).to_string()
+            let caller = args.get("from_peer").and_then(Value::as_str);
+            let captured = wait_capture(app, &id, timeout, caller).await?;
+            let mut summary = wait_summary(&captured, timeout);
+            /* the recipient looking again at what it was asked, without waiting: a reminder
+            names an ask the session was already shown, and this brings its text back */
+            if timeout == 0 {
+                let hub = app.inner.lock().await;
+                if caller
+                    .and_then(|caller| resolve(&hub, caller))
+                    .is_some_and(|peer| peer.peer_id == captured.ask.to_peer_id)
+                {
+                    summary["text"] = json!(captured.ask.text);
+                }
+            }
+            summary.to_string()
         }
         "amesh_watch" => {
             let id = args
@@ -7403,6 +7577,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
         hub.awaiting_confirmation.remove(&peer.peer_id);
         if recv {
             hub.recv_live.insert(peer.peer_id.clone());
+            note_attach(&mut hub, &peer.peer_id);
         } else {
             hub.recv_live.remove(&peer.peer_id);
         }
@@ -7524,6 +7699,35 @@ fn persist_received(
     if expected == 0 {
         return Ok(());
     }
+    let written_ask = hub
+        .inbox
+        .records(peer_id)
+        .iter()
+        .find(|r| r.event()["id"].as_str() == Some(id) && r.event()["type"] == "ask")
+        .and_then(|r| r.event()["correlation_id"].as_str().map(str::to_string));
+    let still_owes_an_ask = hub
+        .inbox
+        .records(peer_id)
+        .iter()
+        .any(|r| r.event()["type"] == "ask" && r.event()["id"].as_str() != Some(id));
+    if !still_owes_an_ask {
+        hub.live_since.remove(peer_id);
+    }
+    if let Some(cid) = written_ask.filter(|cid| {
+        hub.peers
+            .get(peer_id)
+            .is_some_and(|peer| peer.backend == "claude-code")
+            && hub.asks.get(cid).is_some_and(|ask| ask.open)
+            && !hub
+                .shown
+                .get(peer_id)
+                .is_some_and(|seen| seen.contains(cid))
+    }) {
+        hub.held_by_claude
+            .entry(peer_id.to_string())
+            .or_default()
+            .insert(cid, Instant::now());
+    }
     let committed = write_inbox_change(hub, |tx| {
         Ok(tx.execute(
             "DELETE FROM inbox WHERE peer_id=?1
@@ -7590,6 +7794,9 @@ async fn close_connection(
     if hub.sockets.get(peer_id).map(|(g, _)| *g) == Some(gen) {
         hub.sockets.remove(peer_id);
         hub.recv_live.remove(peer_id);
+        if !owes_an_ask(&hub, peer_id) {
+            hub.live_since.remove(peer_id);
+        }
         hub.builds.remove(peer_id);
         hub.unloaded_threads.remove(peer_id);
         hub.awaiting_confirmation.remove(peer_id);

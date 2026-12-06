@@ -311,6 +311,11 @@ pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
     free || io::Error::last_os_error().raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32)
 }
 
+/* a pipe disappears with its server, so its existence is already whether anyone serves it */
+pub(crate) async fn local_endpoint_alive(path: &Path) -> bool {
+    local_endpoint_exists(path)
+}
+
 /* Claude Code takes nothing on its inbox pipe here before a valid auth line */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = true;
 

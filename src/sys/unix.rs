@@ -59,6 +59,19 @@ pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
     path.exists()
 }
 
+/* whether a listener still answers at the name: a host killed outright leaves its socket file
+behind, so only a refused or nameless connection says it is gone; anything else, a busy or
+slow listener or a denied one, counts as still there */
+pub(crate) async fn local_endpoint_alive(path: &Path) -> bool {
+    match tokio::time::timeout(Duration::from_millis(500), connect_local(path)).await {
+        Ok(Err(error)) => !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+        _ => true,
+    }
+}
+
 /* Claude Code's inbox socket here takes an auth line without insisting on one */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
 

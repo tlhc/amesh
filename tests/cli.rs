@@ -211,6 +211,158 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     );
 }
 
+/* an installation from before the compact source keeps its program but takes the trigger the
+upgrade writes, and its trust follows the trigger the hook now runs on */
+#[test]
+fn setup_from_takes_the_compact_source_and_its_trust() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let handler = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
+    let trust = |program: &str, matcher: &str| {
+        let mut handler = handler(program);
+        handler["async"] = json!(false);
+        let identity =
+            json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler("/old dir/amesh")]}]}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let key = format!("{}:session_start:0:0", hooks_path.display());
+    fs::write(
+        codex.join("config.toml"),
+        trust_records(&[(key.as_str(), trust("/old dir/amesh", old).as_str(), None)]),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(
+        group["matcher"],
+        json!("startup|resume|clear|compact"),
+        "{after}"
+    );
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{after}"
+    );
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let written = config["hooks"]["state"][&key]["trusted_hash"]
+        .as_str()
+        .unwrap();
+    let moved = format!("'{}' hook session --backend=codex", new.display());
+    let mut moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
+    moved_handler["async"] = json!(false);
+    let identity = json!({"matcher": "startup|resume|clear|compact", "event_name": "session_start", "hooks": [moved_handler]});
+    assert_eq!(
+        written,
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        ),
+        "{config}"
+    );
+}
+
+/* a SessionStart group that also holds another program's hook keeps its trigger through an
+upgrade: the trigger decides when that hook runs, and its approval named that trigger */
+#[test]
+fn setup_from_leaves_a_shared_codex_trigger_alone() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
+    let other = json!({"type": "command", "command": "/usr/bin/true", "timeout": 5});
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity =
+            json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh("/old dir/amesh"), other.clone()]}]}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks_path.display());
+    fs::write(
+        codex.join("config.toml"),
+        trust_records(&[
+            (
+                key(0).as_str(),
+                trust(&amesh("/old dir/amesh"), old).as_str(),
+                None,
+            ),
+            (key(1).as_str(), "sha256:other", None),
+        ]),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group["matcher"], json!(old), "{after}");
+    assert_eq!(group["hooks"][1], other, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some("sha256:other"),
+        "{config}"
+    );
+    let moved = amesh(new.to_str().unwrap());
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved, old).as_str()),
+        "{config}"
+    );
+}
+
 /* setup --from moves a hook Claude Code takes as program and words by its program alone:
 the words, the timeout and every other field stay, and another program's hook stays whole */
 #[test]
@@ -294,12 +446,14 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
     let key = |index: usize| format!("{}:user_prompt_submit:0:{index}", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:other\"\n\n[hooks.state.\"{}\"]\ntrusted_hash = \"{}\"\n",
-            key(0),
-            key(1),
-            trust(&amesh("/old dir/amesh"))
-        ),
+        trust_records(&[
+            (key(0).as_str(), "sha256:other", None),
+            (
+                key(1).as_str(),
+                trust(&amesh("/old dir/amesh")).as_str(),
+                None,
+            ),
+        ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
@@ -361,10 +515,11 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     fs::create_dir_all(&codex).unwrap();
     fs::write(
         &config_path,
-        format!(
-            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:stale\"\nenabled = false\n",
-            key("user_prompt_submit", 0)
-        ),
+        trust_records(&[(
+            key("user_prompt_submit", 0).as_str(),
+            "sha256:stale",
+            Some(false),
+        )]),
     )
     .unwrap();
     run(&["setup", "codex", "--home", root]);
@@ -398,8 +553,12 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     fs::write(
         &config_path,
         format!(
-            "{amesh_record}\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\nenabled = false\n",
-            key("user_prompt_submit", 2)
+            "{amesh_record}\n{}",
+            trust_records(&[(
+                key("user_prompt_submit", 2).as_str(),
+                "sha256:theirs",
+                Some(false)
+            )])
         ),
     )
     .unwrap();
@@ -438,6 +597,28 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
         json!({"matcher": "user-placeholder", "hooks": []}),
         "an empty group of the user's keeps its place"
     );
+}
+
+/* The trust records of a config.toml, built through toml_edit: Codex keys a record by a path,
+and a Windows run spells that path with backslashes a hand-built basic string would read as
+escapes. A `None` leaves the record's enabled flag out, as a fresh setup writes it */
+fn trust_records(records: &[(&str, &str, Option<bool>)]) -> String {
+    let mut state = toml_edit::Table::new();
+    state.set_implicit(true);
+    for (key, hash, enabled) in records {
+        let mut record = toml_edit::Table::new();
+        record.insert("trusted_hash", toml_edit::value(*hash));
+        if let Some(enabled) = enabled {
+            record.insert("enabled", toml_edit::value(*enabled));
+        }
+        state.insert(key, toml_edit::Item::Table(record));
+    }
+    let mut hooks = toml_edit::Table::new();
+    hooks.set_implicit(true);
+    hooks.insert("state", toml_edit::Item::Table(state));
+    let mut config = toml_edit::DocumentMut::new();
+    config.insert("hooks", toml_edit::Item::Table(hooks));
+    config.to_string()
 }
 
 /* the trust records of a Codex hooks file, by key: the record's text, or Null */
@@ -492,10 +673,12 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
     fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
     let config = real.join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str(&format!(
-        "\n[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:theirs\"\n",
-        key("user_prompt_submit", 1)
-    ));
+    text.push('\n');
+    text.push_str(&trust_records(&[(
+        key("user_prompt_submit", 1).as_str(),
+        "sha256:theirs",
+        None,
+    )]));
     fs::write(&config, text).unwrap();
     assert!(
         codex_state(&config)
@@ -4249,6 +4432,981 @@ fn a_hook_settles_the_inbox_it_showed() {
     );
 }
 
+/* an ask shows its text to the model once: a hook that hands records over in its Inbox does not
+list the same asks again, and a prompt that is the ask's own peer message (a drainer started
+or steered the turn with it) leaves it out of the list; the rest stay listed */
+#[test]
+fn a_hook_lists_an_ask_its_context_does_not_already_carry() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "listed-once", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let ask = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = ask("first question");
+    ask("second question");
+    let context = |prompt: &str| {
+        let shown = sandbox.run(
+            &["hook", "prompt", "--backend", "codex"],
+            Some(json!({"session_id": "listed-once", "cwd": sandbox.root, "prompt": prompt})),
+        );
+        let value: Value = serde_json::from_slice(&shown.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let times = |context: &str, text: &str| context.matches(text).count();
+    let handed = context("hello");
+    assert_eq!(
+        (
+            times(&handed, "first question"),
+            times(&handed, "second question")
+        ),
+        (1, 1),
+        "the Inbox hands both over and the list repeats neither:\n{handed}"
+    );
+    let delivered = format!(
+        "<peer-message from=\"@s\" to=\"@{peer_id}\" type=\"ask\" correlation-id=\"{first}\">\nfirst question\n</peer-message>"
+    );
+    let steered = context(&delivered);
+    assert_eq!(
+        (
+            times(&steered, "first question"),
+            times(&steered, "second question")
+        ),
+        (0, 0),
+        "the ask the prompt carries is not listed again:\n{steered}"
+    );
+    let later = context("next");
+    assert_eq!(
+        (
+            times(&later, "first question"),
+            times(&later, "second question")
+        ),
+        (0, 0),
+        "open asks the context does not carry are named:\n{later}"
+    );
+}
+
+/* once a Claude Code session has been shown an ask whole, a later reminder names it without its
+text: the stop that holds the turn for an open ask the model put off says which one, and the
+text stays a wait away */
+#[test]
+fn a_reminder_names_an_ask_the_session_was_already_shown() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "claude-shown", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "the deferred question",
+            "--from-peer",
+            "s",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hook = |event: &str, extra: Value| {
+        let mut input = payload.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default()
+    };
+    let handed = hook("prompt", json!({"prompt": "hello"}));
+    let context = handed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        context.matches("the deferred question").count(),
+        1,
+        "handed over once:\n{context}"
+    );
+    let held = hook("stop", json!({"stop_hook_active": false}));
+    let reason = held["reason"].as_str().unwrap_or_default();
+    assert_eq!(
+        held["decision"], "block",
+        "an open ask still holds the turn: {held}"
+    );
+    assert!(
+        reason.contains(&cid),
+        "the reminder names the ask: {reason}"
+    );
+    assert!(
+        !reason.contains("the deferred question"),
+        "and leaves its text out: {reason}"
+    );
+}
+
+/* a Claude Code session that starts with an ask owed is handed it by its SessionStart hook, once:
+the next prompt's list names the ask without its text, and the recipient's look, which does not
+wait, brings the text back */
+#[test]
+fn a_session_start_hands_a_backlog_over_once() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "claude-start", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "the backlog question",
+            "--from-peer",
+            "s",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let context = |event: &str, extra: Value| {
+        let mut input = payload.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let started = context("session", json!({}));
+    assert_eq!(
+        started.matches("the backlog question").count(),
+        1,
+        "handed over once:\n{started}"
+    );
+    let next = context("prompt", json!({"prompt": "hello"}));
+    assert!(
+        next.contains(&cid) && !next.contains("the backlog question"),
+        "named, not repeated:\n{next}"
+    );
+    let look = sandbox.json(
+        &["mcp", "--peer-id", &peer_id],
+        Some(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "amesh_wait", "arguments": {"correlation_id": cid, "timeout_seconds": 0}}}),
+        ),
+    );
+    let text = look["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("the backlog question"),
+        "the look brings the text back: {look}"
+    );
+}
+/* Another installation of amesh owns its own SessionStart group: an upgrade that moves one
+program leaves that group's trigger and its approval exactly as they were, and the group is not
+rewritten at all */
+#[test]
+fn setup_from_leaves_another_installations_codex_group_alone() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity =
+            json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let elsewhere = json!({"matcher": old, "hooks": [amesh("/other dir/amesh")]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [
+            {"matcher": old, "hooks": [amesh("/old dir/amesh")]},
+            elsewhere.clone()
+        ]}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let key = |group: usize| format!("{}:session_start:{group}:0", hooks_path.display());
+    let elsewhere_hash = trust(&elsewhere["hooks"][0], old);
+    fs::write(
+        codex.join("config.toml"),
+        trust_records(&[
+            (
+                key(0).as_str(),
+                trust(&amesh("/old dir/amesh"), old).as_str(),
+                None,
+            ),
+            (key(1).as_str(), elsewhere_hash.as_str(), None),
+        ]),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !stderr.contains("also holds a hook of another program"),
+        "a group of another installation alone is not amesh's to move: {stderr}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group = &after["hooks"]["SessionStart"][0];
+    assert_eq!(
+        group["matcher"],
+        json!("startup|resume|clear|compact"),
+        "{after}"
+    );
+    assert_eq!(
+        group["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{after}"
+    );
+    assert_eq!(after["hooks"]["SessionStart"][1], elsewhere, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(elsewhere_hash.as_str()),
+        "{config}"
+    );
+    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved_handler, "startup|resume|clear|compact").as_str()),
+        "{config}"
+    );
+}
+
+/* another installation's amesh hook in the same group makes the trigger shared: the trigger and
+that hook's approval are kept, and only the moved hook's trust follows its command */
+#[test]
+fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity =
+            json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let theirs = amesh("/other dir/amesh");
+    let group = json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), theirs.clone()]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
+    )
+    .unwrap();
+    let key = |index: usize| format!("{}:session_start:0:{index}", hooks_path.display());
+    let theirs_hash = trust(&theirs, old);
+    fs::write(
+        codex.join("config.toml"),
+        trust_records(&[
+            (
+                key(0).as_str(),
+                trust(&group["hooks"][0], old).as_str(),
+                None,
+            ),
+            (key(1).as_str(), theirs_hash.as_str(), None),
+        ]),
+    )
+    .unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("also holds a hook of another program"),
+        "the shared group is named, so its trigger stays as it is: {stderr}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group_after = &after["hooks"]["SessionStart"][0];
+    assert_eq!(group_after["matcher"], json!(old), "{after}");
+    assert_eq!(group_after["hooks"][1], theirs, "{after}");
+    let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["hooks"]["state"][&key(1)]["trusted_hash"].as_str(),
+        Some(theirs_hash.as_str()),
+        "{config}"
+    );
+    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    assert_eq!(
+        config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
+        Some(trust(&moved_handler, old).as_str()),
+        "{config}"
+    );
+}
+
+#[test]
+fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "reminder-context", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = send("alpha original");
+    let second = send("beta original");
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let initial = read("prompt", "");
+    assert_eq!(initial.matches("alpha original").count(), 1);
+    assert_eq!(initial.matches("beta original").count(), 1);
+    assert!(
+        !initial.contains(
+            "Rows that name only a correlation_id and from_peer are still-open asks shown earlier"
+        ),
+        "{initial}"
+    );
+    let named = read("prompt", "");
+    assert!(named.contains(&first) && named.contains(&second));
+    assert!(!named.contains("alpha original") && !named.contains("beta original"));
+    assert_eq!(
+        named
+            .matches("Rows that name only a correlation_id and from_peer are still-open asks shown earlier")
+            .count(),
+        1,
+        "{named}"
+    );
+    let rows = named.split_once("Pending asks:\n").unwrap().1;
+    let end = rows.find("\n]").unwrap() + 2;
+    let list: Value = serde_json::from_str(&rows[..end]).unwrap();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.as_object().unwrap().len() == 2));
+    for source in ["compact", "clear"] {
+        let restored = read("session", source);
+        assert_eq!(
+            restored.matches("alpha original").count(),
+            1,
+            "{source}: {restored}"
+        );
+        assert_eq!(
+            restored.matches("beta original").count(),
+            1,
+            "{source}: {restored}"
+        );
+        assert!(
+            restored.contains("context restored"),
+            "{source}: {restored}"
+        );
+        let next = read("prompt", "");
+        assert!(
+            !next.contains("alpha original") && !next.contains("beta original"),
+            "{next}"
+        );
+    }
+    for source in ["resume", "startup"] {
+        let resumed = read("session", source);
+        assert!(
+            resumed.contains(&first) && !resumed.contains("alpha original"),
+            "{source}: {resumed}"
+        );
+    }
+    let unseen = send("gamma original");
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let restored = read("session", "compact");
+    let rows = restored.split_once("Pending asks:\n").unwrap().1;
+    let end = rows.find("\n]").unwrap() + 2;
+    let list: Value = serde_json::from_str(&rows[..end]).unwrap();
+    let fresh = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["correlation_id"] == unseen)
+        .unwrap();
+    assert_eq!(fresh["text"], "gamma original");
+    assert!(
+        fresh.get("status").is_none(),
+        "unseen asks are not restored: {fresh}"
+    );
+
+    send("delta original");
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let mixed = read("prompt", "");
+    assert!(
+        mixed.contains(&first) && !mixed.contains("alpha original"),
+        "{mixed}"
+    );
+    assert_eq!(mixed.matches("delta original").count(), 1, "{mixed}");
+    assert_eq!(
+        mixed
+            .matches("Rows that name only a correlation_id and from_peer")
+            .count(),
+        1,
+        "{mixed}"
+    );
+}
+
+#[test]
+fn a_codex_prompt_reports_the_ask_it_carries() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "codex-carried", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "sender",
+            "--peer-id",
+            "sender",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "carried question",
+            "--from-peer",
+            "sender",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    let read = |prompt: &str| {
+        let mut input = payload.clone();
+        input["prompt"] = json!(prompt);
+        let out = sandbox.run(&["hook", "prompt", "--backend", "codex"], Some(input));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let prompt = format!("<peer-message from=\"@sender\" to=\"@{peer_id}\" type=\"ask\" correlation-id=\"{cid}\">\ncarried question\n</peer-message>");
+    assert!(!read(&prompt).contains("carried question"));
+    let later = read("next");
+    assert!(
+        later.contains(&cid) && !later.contains("carried question"),
+        "{later}"
+    );
+}
+
+fn report_shown(sandbox: &Sandbox, peer_id: &str, session: &str, cid: &str) {
+    let body = json!({"peer_id": peer_id, "session_id": session, "correlation_ids": [cid]});
+    let (status, response) = hub_http(
+        &sandbox.bind,
+        "POST",
+        "/asks/shown",
+        Some(&body),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{response}");
+    let result: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(result["accepted"], json!([cid]), "{response}");
+}
+
+#[test]
+fn a_pi_hook_separates_reminders_from_delivery_and_reports_whole() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "pi-reminder", "cwd": sandbox.root});
+    let start = sandbox.json(
+        &["hook", "session", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    let peer_id = start["peer_id"].as_str().unwrap().to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = send("pi whole original");
+    let second = send("pi carried original");
+    let inbox = sandbox.json(
+        &["hook", "prompt", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    assert_eq!(inbox["inbox"].as_array().unwrap().len(), 2);
+    assert_eq!(inbox["whole"], json!([]));
+    assert!(!inbox["context"].as_str().unwrap().contains("Inbox:"));
+    assert_eq!(inbox["pending"], json!([]));
+    let lease = inbox["lease"].as_str().unwrap();
+    sandbox.json(&["peer", "settle", lease, "--peer-id", &peer_id], None);
+    let mut input = payload.clone();
+    input["carried"] = json!([second.clone()]);
+    let reminder = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input.clone()));
+    assert_eq!(reminder["whole"], json!([first.clone()]));
+    assert_eq!(reminder["pending"].as_array().unwrap().len(), 1);
+    let context = reminder["context"].as_str().unwrap();
+    assert!(
+        context.contains("pi whole original") && !context.contains("pi carried original"),
+        "{context}"
+    );
+    report_shown(&sandbox, &peer_id, "pi-reminder", &first);
+    let named = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input.clone()));
+    assert_eq!(named["whole"], json!([]));
+    assert_eq!(
+        named["pending"],
+        json!([{"correlation_id": first, "from_peer": "s"}])
+    );
+    let ctx = named["context"].as_str().unwrap();
+    assert_eq!(
+        ctx.matches("Rows that name only a correlation_id and from_peer")
+            .count(),
+        1,
+        "{ctx}"
+    );
+    assert!(
+        !ctx.contains("pi whole original") && !ctx.contains("pi carried original"),
+        "{ctx}"
+    );
+
+    let third = send("pi shown backlog");
+    report_shown(&sandbox, &peer_id, "pi-reminder", &third);
+    let backlog = sandbox.json(&["hook", "stop", "--backend", "pi"], Some(input));
+    assert_eq!(backlog["whole"], json!([]));
+    assert!(backlog["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row == &json!({"correlation_id": third, "from_peer": "s"})));
+    /* inbox is the original transport batch, deduplicated by record id in the extension
+    accept log; pending and whole are the reminder channel, filtered by shown. */
+    assert_eq!(backlog["inbox"][0]["correlation_id"], third);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    assert!(!backlog["context"]
+        .as_str()
+        .unwrap()
+        .contains("pi shown backlog"));
+}
+
+#[test]
+fn a_codex_compact_restores_an_open_named_ask() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "codex-compact", "cwd": sandbox.root});
+    let peer_id = codex_hook_peer(&sandbox, &payload);
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let cid = sandbox.json(
+        &[
+            "peer",
+            "ask",
+            &peer_id,
+            "codex restore original",
+            "--from-peer",
+            "s",
+            "--watch",
+            "false",
+        ],
+        None,
+    )["correlation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "codex"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(
+        read("prompt", "").matches("codex restore original").count(),
+        1
+    );
+    let restored = read("session", "compact");
+    assert_eq!(
+        restored.matches("codex restore original").count(),
+        1,
+        "{restored}"
+    );
+    assert!(restored.contains("context restored"), "{restored}");
+    let next = read("prompt", "");
+    assert!(
+        next.contains(&cid) && !next.contains("codex restore original"),
+        "{next}"
+    );
+}
+
+#[test]
+fn a_shown_ask_in_the_inbox_is_named_or_restored_not_delivered_twice() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let payload = json!({"session_id": "shown-backlog", "cwd": sandbox.root});
+    sandbox.json(
+        &["hook", "session", "--backend", "claude-code"],
+        Some(payload.clone()),
+    );
+    let peer_id = sandbox.json(&["peer", "list"], None)[0]["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = sandbox.root.to_str().unwrap().to_string();
+    sandbox.json(
+        &[
+            "peer",
+            "register",
+            "--name",
+            "s",
+            "--peer-id",
+            "s",
+            "--path",
+            &root,
+        ],
+        None,
+    );
+    let send = |text: &str| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer_id,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let read = |event: &str, source: &str| {
+        let mut input = payload.clone();
+        input["source"] = json!(source);
+        let out = sandbox.run(&["hook", event, "--backend", "claude-code"], Some(input));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let first = send("shown but still owed");
+    report_shown(&sandbox, &peer_id, "shown-backlog", &first);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    let ordinary = read("prompt", "");
+    assert!(
+        ordinary.contains(&first) && !ordinary.contains("shown but still owed"),
+        "{ordinary}"
+    );
+    assert!(!ordinary.contains("Inbox:"), "{ordinary}");
+    assert_eq!(inbox_count(&sandbox, &peer_id), 0);
+    let second = send("shown compact backlog");
+    report_shown(&sandbox, &peer_id, "shown-backlog", &second);
+    assert_eq!(inbox_count(&sandbox, &peer_id), 1);
+    let restored = read("session", "compact");
+    assert_eq!(
+        restored.matches("shown compact backlog").count(),
+        1,
+        "{restored}"
+    );
+    assert!(
+        restored.contains("context restored") && !restored.contains("Inbox:"),
+        "{restored}"
+    );
+    assert_eq!(inbox_count(&sandbox, &peer_id), 0);
+    let pending = sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
+    assert_eq!(pending["inbox"], json!([]));
+    assert!(pending["asks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["correlation_id"] == second && a["open"] == true));
+}
+
+/* An upgrade that moves one installation and rewrites no trust record leaves the config file
+untouched: the other installation's approved hash is the same hash after the group keeps its
+trigger, and writing it back would rewrite a file amesh has no business changing */
+#[test]
+fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.root;
+    let new = root.join("new/amesh");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks_path = codex.join("hooks.json");
+    let config_path = codex.join("config.toml");
+    let amesh = |program: &str| json!({"type": "command", "command": format!("'{}' hook session --backend=codex", program), "timeout": 10});
+    let trust = |handler: &Value, matcher: &str| {
+        let mut handler = handler.clone();
+        handler["async"] = json!(false);
+        let identity =
+            json!({"matcher": matcher, "event_name": "session_start", "hooks": [handler]});
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    };
+    let old = "startup|resume|clear";
+    let group =
+        json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), amesh("/other dir/amesh")]});
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
+    )
+    .unwrap();
+    /* only the other installation's record exists, and it carries the quoting and the comment a
+    person wrote; the moved handler has none. The key goes in through toml_edit, and the quoting
+    and the comment are put back over its rendering, so a Windows path cannot break the file */
+    let key = format!("{}:session_start:0:1", hooks_path.display());
+    let hash = trust(&group["hooks"][1], old);
+    let written = format!(
+        "# edited by hand\n\n{}",
+        trust_records(&[(key.as_str(), hash.as_str(), None)])
+    )
+    .replace(
+        &format!("trusted_hash = \"{hash}\""),
+        &format!("trusted_hash = '{hash}'  # approved"),
+    );
+    fs::write(&config_path, &written).unwrap();
+    let before = fs::metadata(&config_path).unwrap();
+    let result = isolate_session_env(&mut Command::new(&new), root)
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), written);
+    let after = fs::metadata(&config_path).unwrap();
+    assert_eq!(
+        after.modified().unwrap(),
+        before.modified().unwrap(),
+        "written back"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.ino(), before.ino(), "written back through a new file");
+    }
+    let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    let group_after = &hooks["hooks"]["SessionStart"][0];
+    assert_eq!(group_after["matcher"], json!(old), "{hooks}");
+    assert_eq!(
+        group_after["hooks"][0]["command"],
+        json!(format!("'{}' hook session --backend=codex", new.display())),
+        "{hooks}"
+    );
+    assert_eq!(group_after["hooks"][1], group["hooks"][1], "{hooks}");
+}
+
 /* a proxy to the hub that cuts the connection carrying POST /asks/pending/settle. Requests are
 read whole, framed by Content-Length, so the settle is told by its exact path before any byte
 of it is forwarded, whether the client opens a connection per request or keeps one open */
@@ -4914,6 +6072,62 @@ fn hook_ws_stays_up_after_hub_kill_past_retry_window() {
         still.is_none(),
         "hook ws exited after hub SIGKILL past retry window: {still:?}"
     );
+}
+
+/* a Claude Code killed outright leaves its inbox socket file behind; its drainer leaves too,
+once nobody has answered there for the whole span, with the hub up (asked after a write the
+inbox refuses) or down (asked on a failed reconnect), instead of waiting on the file */
+#[test]
+fn hook_ws_leaves_an_inbox_its_host_left_behind() {
+    for hub_up in [true, false] {
+        let mut sandbox = Sandbox::new();
+        let worker = sandbox.id("worker");
+        sandbox.start();
+        register_drain_peer(&sandbox, "claude-code");
+        register_boss(&sandbox);
+        let sock = sandbox.root.join("dead.s");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+        let mut child = sandbox
+            .command()
+            .args(["hook", "ws", "--peer-id", worker])
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+            .env("AMESH_WS_BEAT_SECS", "1")
+            .env("AMESH_WS_RETRY_SECS", "2")
+            .env("AMESH_UNANSWERED_INBOX_SECS", "2")
+            .env("AMESH_UNREACHABLE_HUB_SECS", "1")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        if hub_up {
+            sandbox.json(
+                &[
+                    "peer",
+                    "notify",
+                    worker,
+                    "anyone there",
+                    "--from-peer",
+                    "boss",
+                ],
+                None,
+            );
+        } else if let Some(daemon) = sandbox.daemon.as_mut() {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exited = None;
+        while exited.is_none() && Instant::now() < deadline {
+            exited = child.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            exited.is_some(),
+            "the drainer waited on a dead inbox, hub up: {hub_up}"
+        );
+    }
 }
 
 #[test]
