@@ -5074,6 +5074,74 @@ fn report_shown(sandbox: &Sandbox, peer_id: &str, session: &str, cid: &str) {
 }
 
 #[test]
+fn a_pi_tree_hook_restores_only_selected_shown_asks_without_leasing_records() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let mut payload = json!({"session_id": "pi-tree", "cwd": sandbox.root});
+    let start = sandbox.json(
+        &["hook", "session", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    let peer = start["peer_id"].as_str().unwrap().to_string();
+    sandbox.json(&["peer", "register", "--name", "s", "--peer-id", "s"], None);
+    let send = |text| {
+        sandbox.json(
+            &[
+                "peer",
+                "ask",
+                &peer,
+                text,
+                "--from-peer",
+                "s",
+                "--watch",
+                "false",
+            ],
+            None,
+        )["correlation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let retained = send("retained whole");
+    let lost = send("lost whole");
+    let unshown = send("unshown whole");
+    report_shown(&sandbox, &peer, "pi-tree", &retained);
+    report_shown(&sandbox, &peer, "pi-tree", &lost);
+    let before = inbox_count(&sandbox, &peer);
+    payload["source"] = json!("tree");
+    payload["peer_id"] = json!(peer);
+    payload["restore_cids"] = json!([]);
+    let view = sandbox.json(
+        &["hook", "session", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    assert_eq!(view["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(view["whole"], json!([]));
+    assert_eq!(view["context"], "");
+    payload["restore_cids"] = json!([lost, unshown]);
+    let restored = sandbox.json(
+        &["hook", "session", "--backend", "pi"],
+        Some(payload.clone()),
+    );
+    assert_eq!(restored["whole"], json!([lost]));
+    assert_eq!(restored["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(restored["pending"][0]["correlation_id"], lost);
+    let context = restored["context"].as_str().unwrap();
+    assert!(
+        context.contains("lost whole")
+            && !context.contains("retained whole")
+            && !context.contains("unshown whole")
+            && context.contains("context restored after session-tree navigation")
+    );
+    assert_eq!(inbox_count(&sandbox, &peer), before);
+    assert!(restored.get("inbox").is_none() && restored.get("lease").is_none());
+    payload["carried"] = json!([lost]);
+    let carried = sandbox.json(&["hook", "session", "--backend", "pi"], Some(payload));
+    assert_eq!(carried["whole"], json!([]));
+    assert_eq!(inbox_count(&sandbox, &peer), before);
+}
+
+#[test]
 fn a_pi_hook_separates_reminders_from_delivery_and_reports_whole() {
     let mut sandbox = Sandbox::new();
     sandbox.start();

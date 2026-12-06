@@ -303,6 +303,7 @@ export default function AmeshHooks(pi) {
   let landedAsk = false;
   let warned = false;
   let localSession;
+  let treeGeneration = 0;
   let inboundSessionId;
   const pending = [];
   const accepted = new Map();
@@ -519,14 +520,15 @@ export default function AmeshHooks(pi) {
   /* a hook that reads pending must wait for native presentations already proved here to
   reach the hub; the model and the next hook can both run before a timer fires */
   let showing = Promise.resolve();
-  function ReportShown(cids) {
+  function ReportShown(cids, generation) {
     const peer = selfId;
     const session = localSession;
     if (!cids.length || !peer || !session) {
       return;
     }
     showing = showing.then(async () => {
-      if (!dead && peer === selfId && session === localSession) {
+      if (!dead && peer === selfId && session === localSession &&
+          (generation === undefined || generation === treeGeneration)) {
         await PostHub("/asks/shown", {
           peer_id: peer,
           session_id: session,
@@ -550,12 +552,12 @@ export default function AmeshHooks(pi) {
   /* a draft can be discarded, or appended after the hook returns. Only its own entry
   proves presentation; an older reminder of the same kind cannot prove this one. */
   let wholePending = [];
-  function WholeMessage(customType, content, cids) {
+  function WholeMessage(customType, content, cids, generation) {
     const message = { customType, content, display: true };
     if (cids.length) {
       const id = randomUUID();
       message.details = { ameshPresentation: id };
-      wholePending.push({ id, cids, customType, content });
+      wholePending.push({ id, cids, customType, content, generation });
     }
     return message;
   }
@@ -563,16 +565,21 @@ export default function AmeshHooks(pi) {
   function ReportWhole(entries) {
     const waiting = [];
     const cids = [];
+    const restored = [];
     for (const item of wholePending) {
+      if (item.generation !== undefined && item.generation !== treeGeneration) {
+        continue;
+      }
       if (entries.some((entry) => entry?.type === "custom_message" && entry.customType === item.customType &&
           entry.details?.ameshPresentation === item.id && entry.content === item.content)) {
-        cids.push(...item.cids);
+        (item.generation === undefined ? cids : restored).push(...item.cids);
       } else {
         waiting.push(item);
       }
     }
     wholePending = waiting;
     ReportShown(cids);
+    ReportShown(restored, treeGeneration);
   }
 
   function SettleUnverified(batch, ctx) {
@@ -717,6 +724,7 @@ export default function AmeshHooks(pi) {
     if (localSession !== session) {
       CancelIdle();
       localSession = session;
+      treeGeneration++;
       inflight = false;
       inflightText = null;
       /* a batch sent to the previous session can no longer be read from this tree; keep it
@@ -753,6 +761,10 @@ export default function AmeshHooks(pi) {
     if (dead || session !== localSession) {
       return { session_id: session };
     }
+    return InvokeHook(event, ctx, session, extra);
+  }
+
+  function InvokeHook(event, ctx, session, extra) {
     const carried = Carried();
     const payload = JSON.stringify({
       session_id: session,
@@ -1681,6 +1693,100 @@ export default function AmeshHooks(pi) {
     }
     Flush();
   }
+  function TreeProjection(ctx) {
+    try {
+      const entries = ctx.sessionManager?.buildContextEntries?.();
+      return Array.isArray(entries) ? entries : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function WholeInBranch(entries, ask) {
+    const wrapped = FormatPeer(ask.from_peer, "ask", ask.text, ask.correlation_id);
+    return entries.some((entry) => {
+      if (entry?.type === "message" && entry.message?.role === "user") {
+        // The body is escaped, so a closing wrapper marks one complete native delivery
+        // even when several records share the same user message.
+        return EntryText(entry).split(/(?<=<\/peer-message>)\n\n/).some((part) =>
+          part.replace(/^(<peer-message [^>]*?) record-id="[^"]*">/, "$1>") === wrapped);
+      }
+      if (entry?.type !== "custom_message" ||
+          !["amesh", "amesh-reminder", "amesh-restore"].includes(entry.customType) ||
+          typeof entry.content !== "string") {
+        return false;
+      }
+      const match = /^Pending asks:\s*(\[[\s\S]*?\n\])/m.exec(entry.content);
+      if (!match) return false;
+      try {
+        const rows = JSON.parse(match[1]);
+        return Array.isArray(rows) && rows.some((row) =>
+          row?.correlation_id === ask.correlation_id && row.from_peer === ask.from_peer &&
+          row.text === ask.text);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  async function SessionTree(_event, ctx) {
+    const generation = ++treeGeneration;
+    const session = localSession;
+    const manager = ctx.sessionManager;
+    const valid = () => !dead && selfId && session === localSession &&
+      manager?.getSessionId() === session && generation === treeGeneration;
+    if (!valid() || typeof manager.getLeafId !== "function") return;
+    const leaf = manager.getLeafId();
+    const current = () => {
+      if (!valid()) return null;
+      const entries = TreeProjection(ctx);
+      // An append may advance the leaf within this branch during the read.
+      return entries && (manager.getLeafId() === leaf || leaf === null ||
+        entries.some((entry) => entry?.id === leaf)) ? entries : null;
+    };
+    if (!current()) return;
+    try {
+      await WaitShown();
+      if (!current()) return;
+      const read = (cids) => InvokeHook("session", ctx, session, {
+        source: "tree", peer_id: selfId, restore_cids: cids,
+      });
+      const view = await read([]);
+      let entries = current();
+      if (!entries || !Array.isArray(view.candidates)) return;
+      const missing = view.candidates.filter((ask) => !WholeInBranch(entries, ask))
+        .map((ask) => ask.correlation_id);
+      const result = missing.length ? await read(missing) : view;
+      entries = current();
+      if (!entries) return;
+      // Re-evaluate against the new response; transport delivery while the look was
+      // outstanding can have made a previously absent item visible.
+      const byCid = new Map((result.candidates || []).map((ask) => [ask.correlation_id, ask]));
+      const needed = new Set((result.whole || []).filter((cid) =>
+        byCid.has(cid) && !WholeInBranch(entries, byCid.get(cid))));
+      const rows = (result.pending || []).filter((row) => needed.has(row.correlation_id));
+      const whole = rows.map((row) => row.correlation_id);
+      const primerHeld = entries.some((entry) => entry?.type === "custom_message" &&
+        entry.customType === "amesh" && typeof entry.content === "string" && entry.content.includes("amesh:"));
+      const primer = !primerHeld ? String(result.primer || "") : "";
+      const restored = whole.length ? `Pending asks:\n${JSON.stringify(rows, null, 2)}` : "";
+      const content = [primer, restored].filter(Boolean).join("\n");
+      if (content) {
+        pi.sendMessage(WholeMessage(primer ? "amesh" : "amesh-restore", content, whole, generation),
+          { triggerTurn: false });
+        if (valid()) {
+          const landed = TreeProjection(ctx);
+          if (landed) ReportWhole(landed);
+          await WaitShown();
+        }
+      }
+    } catch (error) {
+      console.error(`[amesh] tree restoration: ${error.message}`);
+    }
+  }
+
+  pi.on("session_tree", SessionTree);
+
   pi.on("session_compact", SessionCompact);
 
   pi.on("session_start", SessionStart);

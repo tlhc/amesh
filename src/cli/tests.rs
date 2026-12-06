@@ -1608,9 +1608,9 @@ fn a_claude_code_hook_is_the_program_and_its_words() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/* Codex takes one line and hands it to the platform's shell: sh on Unix, where the program
-and the peer id are quoted for a POSIX shell, and cmd.exe on Windows, where they are
-double-quoted. Pinned word for word, since Codex trusts a hook by a hash of this line */
+/* Codex takes one line and hands it to the session's shell. On Windows a path that
+cannot be bare uses PowerShell's call operator. Pinned word for word, since Codex trusts
+a hook by a hash of this line */
 #[test]
 fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     let dir = std::env::temp_dir().join(format!("amesh-hook-line-{}", uuid::Uuid::new_v4()));
@@ -1624,7 +1624,7 @@ fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     #[cfg(windows)]
     let (program, line) = (
         r"C:\opt\my tools\工作\amesh.exe",
-        r#""C:\opt\my tools\工作\amesh.exe" hook prompt --backend=codex --peer-id="pinned-id""#,
+        r"& 'C:\opt\my tools\工作\amesh.exe' hook prompt --backend=codex --peer-id=pinned-id",
     );
     install_hooks(&path, Backend::Codex, program, Some("pinned-id")).unwrap();
     assert_eq!(
@@ -1635,7 +1635,7 @@ fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     assert_eq!(
         only_prompt_handler(&path)["command"],
         line.strip_suffix(if cfg!(windows) {
-            r#" --peer-id="pinned-id""#
+            " --peer-id=pinned-id"
         } else {
             " --peer-id='pinned-id'"
         })
@@ -1680,26 +1680,168 @@ fn a_codex_mcp_entry_forwards_codex_home_by_name() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/* cmd.exe expands %NAME%, and !NAME! with delayed expansion on, even inside double quotes, so
-a Codex hook whose program path holds either character is refused before anything is
-written */
-#[cfg(windows)]
+/* the Windows strategies are pinned independently of the volume's short-name policy */
 #[test]
-fn a_codex_hook_refuses_a_program_path_cmd_would_expand() {
-    let dir = std::env::temp_dir().join(format!("amesh-hook-cmd-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("hooks.json");
-    for program in [r"C:\100%\amesh.exe", r"C:\wow!\amesh.exe"] {
-        assert!(
-            install_hooks(&path, Backend::Codex, program, None).is_err(),
-            "{program}"
-        );
-        assert!(
-            !path.exists() && !dir.join("config.toml").exists(),
-            "{program}"
+fn windows_codex_bare_program_word_avoids_lookup() {
+    for program in [
+        r"C:\bin\amesh.exe",
+        r"C:\工作\amesh.exe",
+        r"C:\PROGRA~1\AMESH.EXE",
+    ] {
+        assert_eq!(
+            crate::sys::windows_program_word(program, |_| panic!("bare paths need no lookup"))
+                .as_deref(),
+            Some(program)
         );
     }
-    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_codex_program_word_uses_a_safe_short_alias() {
+    let long = r"C:\my tools\工作\amesh.exe";
+    assert_eq!(
+        crate::sys::windows_program_word(long, |_| Some(r"C:\MYTOOL~1\AMESH.EXE".into()))
+            .as_deref(),
+        Some(r"C:\MYTOOL~1\AMESH.EXE")
+    );
+    assert_eq!(
+        crate::sys::windows_program_word(long, |_| Some(long.into())).as_deref(),
+        Some(r"& 'C:\my tools\工作\amesh.exe'")
+    );
+    assert_eq!(
+        crate::sys::windows_program_word(long, |_| Some(r"~\AMESH.EXE".into())).as_deref(),
+        Some(r"& 'C:\my tools\工作\amesh.exe'")
+    );
+}
+
+#[test]
+fn windows_codex_program_word_quotes_powershell_literals() {
+    for (program, word) in [
+        (
+            r"C:\it's & tools\amesh.exe",
+            r"& 'C:\it''s & tools\amesh.exe'",
+        ),
+        (r"C:\100%\wow!\amesh.exe", r"& 'C:\100%\wow!\amesh.exe'"),
+        (
+            r"C:\it’s\‘tools’\amesh.exe",
+            r"& 'C:\it’’s\‘‘tools’’\amesh.exe'",
+        ),
+        (r"C:\‚tools‛\amesh.exe", r"& 'C:\‚‚tools‛‛\amesh.exe'"),
+    ] {
+        assert_eq!(
+            crate::sys::windows_program_word(program, |_| None).as_deref(),
+            Some(word)
+        );
+        assert_eq!(
+            crate::sys::powershell_program(word),
+            Some((program.into(), ""))
+        );
+    }
+    assert!(crate::sys::windows_program_word(r#"C:\"bad\amesh.exe"#, |_| None).is_none());
+}
+
+#[test]
+fn windows_codex_program_word_rejects_home_expansion() {
+    assert!(crate::sys::windows_program_word(r"~\tools\amesh.exe", |_| {
+        panic!("a home-relative path must be rejected before lookup")
+    })
+    .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_legacy_cmd_codex_hook_moves_to_the_new_shell_form() {
+    let old = r"C:\old tools\amesh.exe";
+    let handler = json!({
+        "type": "command",
+        "command": r#""C:\old tools\amesh.exe" hook session --backend=codex --peer-id="peer-1""#
+    });
+    assert_eq!(
+        hook_line::amesh_program(&handler, "session", Backend::Codex).as_deref(),
+        Some(old)
+    );
+    let moved = hook_line::moved(
+        &handler,
+        "session",
+        Backend::Codex,
+        |path| path == old,
+        r"C:\bin\amesh.exe",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        moved,
+        r"C:\bin\amesh.exe hook session --backend=codex --peer-id=peer-1"
+    );
+}
+
+/* setup, migration and uninstall recognise the invocation form they write */
+#[cfg(windows)]
+#[test]
+fn powershell_codex_hook_round_trips_through_ownership_and_move() {
+    let old = r"C:\amesh tools\it's & good\amesh.exe";
+    let new = r"C:\new tools\amesh.exe";
+    let handler = hook_line::handler(old, "session", Backend::Codex, Some("peer-1")).unwrap();
+    assert_eq!(
+        hook_line::amesh_program(&handler, "session", Backend::Codex).as_deref(),
+        Some(old)
+    );
+    let moved = hook_line::moved(&handler, "session", Backend::Codex, |path| path == old, new)
+        .unwrap()
+        .unwrap();
+    let moved = json!({ "type": "command", "command": moved });
+    assert_eq!(
+        hook_line::amesh_program(&moved, "session", Backend::Codex).as_deref(),
+        Some(new)
+    );
+    let foreign = json!({
+        "type": "command",
+        "command": format!("{}; echo unrelated", handler["command"].as_str().unwrap())
+    });
+    assert!(!hook_line::is_amesh(&foreign, "session", Backend::Codex));
+}
+
+/* the real Windows alias is usable for migration where the volume supplies one */
+#[cfg(windows)]
+#[test]
+fn a_short_codex_program_still_names_the_old_executable_when_moved() {
+    let root = std::env::temp_dir().join(format!("amesh-short-{}", uuid::Uuid::new_v4()));
+    let old = root.join("old amesh tools").join("amesh.exe");
+    let new = root.join("new amesh tools").join("amesh.exe");
+    for path in [&old, &new] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let old_text = old.to_str().unwrap();
+    let new_text = new.to_str().unwrap();
+    let handler = hook_line::handler(old_text, "session", Backend::Codex, Some("peer-1")).unwrap();
+    let named = hook_line::amesh_program(&handler, "session", Backend::Codex).unwrap();
+    let old_path = crate::sys::canonical(&old).unwrap();
+    assert_eq!(crate::sys::canonical(&named).unwrap(), old_path);
+    if !handler["command"].as_str().unwrap().starts_with("& ") {
+        assert_ne!(
+            named, old_text,
+            "the old path has spaces, so this is its short alias"
+        );
+        let moved = hook_line::moved(
+            &handler,
+            "session",
+            Backend::Codex,
+            |path| crate::sys::canonical(path).is_ok_and(|path| path == old_path),
+            new_text,
+        )
+        .unwrap()
+        .unwrap();
+        let moved = json!({ "type": "command", "command": moved });
+        let new_name = hook_line::amesh_program(&moved, "session", Backend::Codex).unwrap();
+        assert_eq!(
+            crate::sys::canonical(new_name).unwrap(),
+            crate::sys::canonical(&new).unwrap()
+        );
+    } else {
+        eprintln!("this volume has no usable short alias; the PowerShell path was checked");
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 /* Codex finds its directory under the profile Windows keeps for the account, whatever
@@ -1856,12 +1998,7 @@ fn amesh_codex_line(program: &str, subcommand: &str) -> String {
         subcommand.to_owned(),
         "--backend=codex".to_owned(),
     ];
-    let mut line = crate::sys::shell_word(program).unwrap();
-    for word in words {
-        line.push(' ');
-        line.push_str(&word);
-    }
-    line
+    hook_line::line(program, &words).unwrap()
 }
 
 /* Codex queues a SessionStart for a compaction, and a compaction drops what the hook added as a

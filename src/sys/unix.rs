@@ -81,6 +81,15 @@ pub(crate) fn shell_word(text: &str) -> Option<String> {
     Some(format!("'{}'", text.replace('\'', "'\"'\"'")))
 }
 
+pub(crate) fn shell_arg_word(text: &str) -> Option<String> {
+    shell_word(text)
+}
+
+/* a PowerShell invocation is a separate syntax used by the Windows hooks */
+pub(crate) fn codex_program(_: &str) -> Option<(String, &str)> {
+    None
+}
+
 /* a file name here is its bytes: a case-sensitive volume holds AMESH beside amesh */
 pub(crate) const FILE_NAMES_IGNORE_CASE: bool = false;
 

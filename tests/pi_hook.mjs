@@ -3044,6 +3044,176 @@ await test("a draft from the previous session cannot report shown in the replace
   }
 });
 
+await test("tree restoration reads only the current branch; one missing shown ask returns whole", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  const asks = [];
+  let current = [];
+  let leaf = "branch-a";
+  state.ctx.sessionManager.getLeafId = () => leaf;
+  state.ctx.sessionManager.buildContextEntries = () => current;
+  const request = http.request;
+  let reports = 0;
+  http.request = function (options, ...args) {
+    if (options.path === "/asks/shown") reports++;
+    return request.call(this, options, ...args);
+  };
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    const retained = TakeAsk(peer, "tree retained original");
+    const lost = TakeAsk(peer, "tree lost original");
+    asks.push(retained, lost);
+    const report = await fetch(`http://${process.env.AMESH_BIND}/asks/shown`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${process.env.AMESH_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ peer_id: peer, session_id: state.ctx.sessionManager.getSessionId(),
+        correlation_ids: asks.map((ask) => ask.correlation_id) }),
+    });
+    assert.equal(report.status, 200);
+    const wrapper = (ask) => ({ type: "message", message: { role: "user",
+      content: `<peer-message from="@${ask.record.from_peer}" to="@${peer}" type="ask" correlation-id="${ask.correlation_id}" record-id="${ask.record.id}">\n${ask.record.text}\n</peer-message>` } });
+    const primer = { type: "custom_message", customType: "amesh", content: "amesh: existing primer" };
+    const old = wrapper(lost);
+    state.history.push(primer, wrapper(retained), old);
+    current = [primer, wrapper(retained), { type: "message", message: { role: "assistant", content: old.message.content } }];
+    instance.messages.length = 0;
+    const queued = await HubQueued(peer);
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 1);
+    const restored = instance.messages[0];
+    assert.match(restored.message.content, /tree lost original/);
+    assert.doesNotMatch(restored.message.content, /tree retained original/);
+    assert.match(restored.message.content, /context restored after session-tree navigation/);
+    assert.deepEqual(restored.options, { triggerTurn: false });
+    assert.equal(await HubQueued(peer), queued);
+    assert.equal(instance.users.length, 0);
+    assert.equal(reports, 0, "a send is not a native presentation");
+    current.push({ type: "custom_message", ...restored.message });
+    await instance.handlers.get("agent_end")({}, state.ctx);
+    assert.equal(reports, 1, "the exact native entry proves the restored text");
+    instance.messages.length = 0;
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 0, "a second tree event on the same leaf adds nothing");
+    leaf = "branch-b";
+    instance.messages.length = 0;
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 0, "the branch already carries both whole texts");
+    current = state.history;
+    leaf = "branch-old";
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 0, "the original branch carries both raw messages");
+    current = [wrapper(retained), old];
+    leaf = "no-primer";
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 1, "only the missing primer is appended");
+    assert.equal(instance.messages[0].message.customType, "amesh");
+    assert.doesNotMatch(instance.messages[0].message.content, /tree lost original|tree retained original/);
+    instance.messages.length = 0;
+    state.ctx.sessionManager.buildContextEntries = undefined;
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(instance.messages.length, 0, "unknown projection retains the footer fallback");
+  } finally {
+    http.request = request;
+    for (const ask of asks) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("tree restoration keeps the other missing ask when one arrives during the read", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  const asks = [];
+  let leaf = "branch-origin", reads = 0, current = [];
+  let arrival;
+  state.ctx.sessionManager.getLeafId = () => leaf;
+  state.ctx.sessionManager.buildContextEntries = () => {
+    if (++reads === 4 && arrival) {
+      current.push(arrival);
+      leaf = arrival.id;
+    }
+    return current;
+  };
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    const first = TakeAsk(peer, "arriving while reading");
+    const second = TakeAsk(peer, "still missing while reading");
+    asks.push(first, second);
+    const reported = await fetch(`http://${process.env.AMESH_BIND}/asks/shown`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${process.env.AMESH_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ peer_id: peer, session_id: state.ctx.sessionManager.getSessionId(),
+        correlation_ids: asks.map((ask) => ask.correlation_id) }),
+    });
+    assert.equal(reported.status, 200);
+    current = [{ id: leaf, type: "custom_message", customType: "amesh", content: "amesh: existing primer" }];
+    arrival = { id: "branch-new", type: "message", message: { role: "user",
+      content: `<peer-message from="@${first.record.from_peer}" to="@${peer}" type="ask" correlation-id="${first.correlation_id}">\n${first.record.text}\n</peer-message>` } };
+    reads = 0;
+    instance.messages.length = 0;
+    await instance.handlers.get("session_tree")({}, state.ctx);
+    assert.equal(leaf, arrival.id, "the arrival advanced the same branch");
+    assert.equal(instance.messages.length, 1);
+    assert.match(instance.messages[0].message.content, /still missing while reading/);
+    assert.doesNotMatch(instance.messages[0].message.content, /arriving while reading/);
+  } finally {
+    for (const ask of asks) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
+await test("tree evidence requires complete native wrappers or whole native pending rows", async () => {
+  const state = VerifySession();
+  const instance = VerifyInstance(state);
+  let ask;
+  let current = [], leaf = "evidence";
+  state.ctx.sessionManager.getLeafId = () => leaf;
+  state.ctx.sessionManager.buildContextEntries = () => current;
+  try {
+    await verifyStarted(state, instance);
+    const peer = ReminderPeer(instance);
+    ask = TakeAsk(peer, "escaped & <body>\nsecond line");
+    const reported = await fetch(`http://${process.env.AMESH_BIND}/asks/shown`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${process.env.AMESH_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ peer_id: peer, session_id: state.ctx.sessionManager.getSessionId(),
+        correlation_ids: [ask.correlation_id] }),
+    });
+    assert.equal(reported.status, 200);
+    const raw = `<peer-message from="@${ask.record.from_peer}" to="@${peer}" type="ask" correlation-id="${ask.correlation_id}" record-id="${ask.record.id}">\nescaped &amp; &lt;body>\nsecond line\n</peer-message>`;
+    const other = '<peer-message from="@other" to="@me" type="notify">\nother\n</peer-message>';
+    const native = (content, role = "user") => ({ type: "message", message: { role, content } });
+    const pending = (row) => ({ type: "custom_message", customType: "amesh-reminder",
+      content: `Pending asks:\n${JSON.stringify([row], null, 2)}` });
+    const row = { correlation_id: ask.correlation_id, from_peer: ask.record.from_peer, text: ask.record.text };
+    const cases = [
+      ["exact escaped native wrapper", native(raw), false],
+      ["native multi-record batch", native(other + "\n\n" + raw), false],
+      ["prefix text", native("quoted:\n" + raw), true],
+      ["suffix text", native(raw + "\ncomment"), true],
+      ["changed separator", native(other + "\n" + raw), true],
+      ["assistant quote", native(raw, "assistant"), true],
+      ["tool quote", native(raw, "toolResult"), true],
+      ["truncated native body", native(raw.replace("second line", "")), true],
+      ["unescaped body", native(raw.replace("&amp;", "&")), true],
+      ["whole native pending row", pending(row), false],
+      ["CID-only native row", pending({ correlation_id: ask.correlation_id, from_peer: ask.record.from_peer }), true],
+      ["truncated native row", pending({ ...row, text: "escaped &" }), true],
+    ];
+    for (const [name, entry, missing] of cases) {
+      leaf = name;
+      current = [{ type: "custom_message", customType: "amesh", content: "amesh: existing primer" }, entry];
+      instance.messages.length = 0;
+      await instance.handlers.get("session_tree")({}, state.ctx);
+      assert.equal(instance.messages.length, missing ? 1 : 0, name);
+    }
+  } finally {
+    if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+    await instance.handlers.get("session_shutdown")({}, state.ctx);
+  }
+});
+
 await test("manual compaction appends restored asks and only the missing primer without a turn", async () => {
   const state = VerifySession();
   const instance = VerifyInstance(state);

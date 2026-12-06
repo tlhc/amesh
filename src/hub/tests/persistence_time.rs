@@ -351,7 +351,8 @@ async fn pending_failure_restores_exact_image() {
         State(app.clone()),
         HeaderMap::new(),
         Query(PendingQuery {
-            peer_id: Some("worker".into())
+            peer_id: Some("worker".into()),
+            presentation_session: None,
         })
     )
     .await

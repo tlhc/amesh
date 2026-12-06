@@ -4786,6 +4786,57 @@ fn tell_activity_again(session: Option<&str>) {
 
 const OPEN_ASK_REMINDER: &str = "Rows that name only a correlation_id and from_peer are still-open asks shown earlier, not new assignments. If the full original request is missing from context or uncertain (for example after compaction), first use amesh_wait with its correlation_id and timeout_seconds 0. Follow the complete request and the user's current authorization; do not redo work based on fragments or memory.";
 
+/* tree restoration reads only presentation evidence; the normal pending hook may lease,
+register or settle transports, none of which belongs to a change of branch. */
+fn hook_tree(session: &str, payload: &Value) -> Result<()> {
+    let peer = payload["peer_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("tree requires peer_id")?;
+    let view = request(
+        "GET",
+        &format!(
+            "/asks/pending?peer_id={}&presentation_session={}",
+            escaped(peer),
+            escaped(session)
+        ),
+        None,
+    )?;
+    let asks = view["asks"]
+        .as_array()
+        .ok_or("invalid presentation response")?;
+    let requested = payload["restore_cids"]
+        .as_array()
+        .ok_or("tree requires restore_cids")?;
+    let carried = payload["carried"].as_array();
+    let listed: Vec<Value> = asks.iter().filter(|ask| {
+        requested.iter().any(|cid| cid == &ask["correlation_id"])
+            && !carried.is_some_and(|ids| ids.iter().any(|id| id == &ask["correlation_id"]))
+    }).map(|ask| {
+        let mut row = ask.clone();
+        row["status"] = json!("still-open old ask: context restored after session-tree navigation; not a new assignment");
+        row
+    }).collect();
+    let whole: Vec<&str> = listed
+        .iter()
+        .filter_map(|row| row["correlation_id"].as_str())
+        .collect();
+    let context = if listed.is_empty() {
+        String::new()
+    } else {
+        format!("Pending asks:\n{}", serde_json::to_string_pretty(&listed)?)
+    };
+    let circle = view["circle"]
+        .as_str()
+        .ok_or("presentation response has no circle")?;
+    println!(
+        "{}",
+        json!({"peer_id": peer, "primer": mesh_primer(peer, Backend::Pi, circle),
+        "candidates": asks, "pending": listed, "context": context, "whole": whole})
+    );
+    Ok(())
+}
+
 fn hook(raw: &[String]) -> Result<()> {
     if raw.first().map(String::as_str) == Some("hold") {
         let path = raw.get(1).ok_or("hook hold requires a path")?;
@@ -4909,6 +4960,9 @@ fn hook(raw: &[String]) -> Result<()> {
         return Ok(());
     }
     let session = session.ok_or("hook requires session_id")?;
+    if backend == Backend::Pi && event == "SessionStart" && payload["source"] == "tree" {
+        return hook_tree(session, &payload);
+    }
     let path = payload["cwd"]
         .as_str()
         .filter(|cwd| !cwd.is_empty())
