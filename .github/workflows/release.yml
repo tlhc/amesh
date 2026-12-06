@@ -46,6 +46,7 @@ jobs:
 
   publish:
     needs: [plan, targets]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.targets.result == 'success' && needs.plan.outputs.tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -5,12 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      release_tag:
-        description: Release tag whose uploaded archives are being checked
-        type: string
-        default: ''
 
 permissions:
   contents: read
@@ -32,4 +26,15 @@ jobs:
       arch: ${{ matrix.arch }}
       opencode_arch: ${{ matrix.opencode_arch }}
       extension: ${{ matrix.extension }}
-      release_tag: ${{ inputs.release_tag }}
+
+  required:
+    needs: acceptance
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      RESULT: ${{ needs.acceptance.result }}
+    steps:
+      - run: |
+          echo "acceptance=$RESULT"
+          test "$RESULT" = success

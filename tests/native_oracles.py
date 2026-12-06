@@ -32,6 +32,32 @@ def call(cid):
             "call_id": cid, "arguments": json.dumps(ARGS)}
 
 
+class ScenarioLaneTests(unittest.TestCase):
+    def test_lanes_partition_the_default_list(self):
+        default = hosts.select_scenarios([])
+        normal = hosts.select_scenarios(["--lane=hosts"])
+        lifecycle = hosts.select_scenarios(["--lane=lifecycle"])
+        self.assertEqual(hosts.select_scenarios(["--lane=all"]), default)
+        self.assertEqual(len(default), len(set(default)))
+        self.assertEqual(set(normal) | set(lifecycle), set(default))
+        self.assertEqual(set(normal) & set(lifecycle), set())
+        self.assertTrue(lifecycle)
+        self.assertTrue(all(name.startswith("hub-lifetime") for name in lifecycle))
+        self.assertEqual(len(normal) + len(lifecycle), len(default))
+
+    def test_new_scenarios_are_selected_without_workflow_changes(self):
+        added = ["future-scenario", "hub-lifetime-future"]
+        with patch.object(hosts, "SCENARIOS", [*hosts.SCENARIOS, *added]):
+            self.assertIn(added[0], hosts.select_scenarios(["--lane=hosts"]))
+            self.assertIn(added[1], hosts.select_scenarios(["--lane=lifecycle"]))
+            self.assertEqual(set(hosts.select_scenarios(["--lane=all"])), set(hosts.SCENARIOS))
+
+    def test_explicit_scenario_names_are_unchanged(self):
+        self.assertEqual(hosts.select_scenarios(["pi", "claude"]), ["pi", "claude"])
+        with self.assertRaises(ValueError):
+            hosts.select_scenarios(["--lane=unknown"])
+
+
 class OracleTests(unittest.TestCase):
     def setUp(self):
         self.failed = []

@@ -155,3 +155,30 @@ jobs:
       opencode_arch: ${{ inputs.opencode_arch }}
       extension: ${{ inputs.extension }}
       release_tag: ${{ inputs.release_tag }}
+
+  required:
+    needs: [rust, build, install, windows-acceptance, unix-acceptance]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      TARGET_OS: ${{ inputs.os }}
+      RUST: ${{ needs.rust.result }}
+      BUILD: ${{ needs.build.result }}
+      INSTALL: ${{ needs.install.result }}
+      WINDOWS: ${{ needs.windows-acceptance.result }}
+      UNIX: ${{ needs.unix-acceptance.result }}
+    steps:
+      - run: |
+          echo "rust=$RUST build=$BUILD install=$INSTALL windows=$WINDOWS unix=$UNIX"
+          test "$RUST" = success
+          test "$BUILD" = success
+          if [ "$TARGET_OS" = windows ]; then
+            test "$INSTALL" = skipped
+            test "$UNIX" = skipped
+            test "$WINDOWS" = success
+          else
+            test "$INSTALL" = success
+            test "$UNIX" = success
+            test "$WINDOWS" = skipped
+          fi

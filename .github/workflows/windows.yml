@@ -68,15 +68,15 @@ jobs:
         include:
           - { lane: installer-5, shell: powershell.exe }
           - { lane: installer-7, shell: pwsh }
-          - { lane: hosts, scenarios: 'claude codex codex-live pi opencode s3 claude-life codex-compact pi-life boundaries pi-bound codex-bound recovery pi-session' }
-          - { lane: lifecycle, scenarios: 'hub-lifetime hub-lifetime2' }
+          - { lane: hosts, native: true }
+          - { lane: lifecycle, native: true }
     runs-on: windows-latest
     timeout-minutes: 40
     env:
       AMESH_EXE: ${{ inputs.archive && 'release\amesh.exe' || 'target\debug\amesh.exe' }}
       AMESH_ARCHIVE: ${{ inputs.archive }}
       AMESH_INSTALL_SHELL: ${{ matrix.shell }}
-      AMESH_SCENARIOS: ${{ matrix.scenarios }}
+      AMESH_LANE: ${{ matrix.lane }}
     steps:
       - uses: actions/checkout@v7
       # The installer acceptance compiles version fixtures using rustc.
@@ -123,7 +123,7 @@ jobs:
         timeout-minutes: 10
         run: python tests/native_claude_inbox.py $env:AMESH_EXE
       - name: Install Codex CLI 0.174.0
-        if: ${{ !cancelled() && matrix.scenarios }}
+        if: ${{ !cancelled() && matrix.native }}
         timeout-minutes: 5
         run: |
           npm install -g @openai/codex@0.174.0
@@ -135,7 +135,7 @@ jobs:
         timeout-minutes: 10
         run: python tests/native_codex_socket.py $env:AMESH_EXE
       - name: Install OpenCode 2.4.4
-        if: ${{ !cancelled() && matrix.scenarios }}
+        if: ${{ !cancelled() && matrix.native }}
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -152,7 +152,7 @@ jobs:
         timeout-minutes: 5
         run: python tests/native_setup.py $env:AMESH_EXE
       - name: Install Claude Code 2.1.332 and Pi 1.8.0
-        if: ${{ !cancelled() && matrix.scenarios }}
+        if: ${{ !cancelled() && matrix.native }}
         timeout-minutes: 5
         run: |
           npm install -g @anthropic-ai/claude-code@2.1.332 @earendil-works/pi-coding-agent@1.8.0
@@ -164,15 +164,14 @@ jobs:
           if ($piVersion -cne '1.8.0') { throw "Unexpected Pi version: $piVersion" }
       - name: Agent hosts against a scripted model
         id: hosts
-        if: ${{ !cancelled() && matrix.scenarios }}
+        if: ${{ !cancelled() && matrix.native }}
         timeout-minutes: 20
         shell: pwsh
         # the run stays where it always was, under TEMP: a Codex socket path there is what the
         # AF_UNIX limit was sized for, and a failed run is kept for the upload below
         run: |
           "temp=$env:TEMP" >> $env:GITHUB_OUTPUT
-          $scenarios = $env:AMESH_SCENARIOS -split ' '
-          python tests/native_hosts.py $env:AMESH_EXE @scenarios
+          python tests/native_hosts.py $env:AMESH_EXE "--lane=$env:AMESH_LANE"
       - name: Leave Codex sockets out of the kept run
         if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         shell: pwsh
@@ -190,3 +189,22 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  required:
+    needs: [build, rust, acceptance]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      ARCHIVE: ${{ inputs.archive }}
+      BUILD: ${{ needs.build.result }}
+      RUST: ${{ needs.rust.result }}
+      ACCEPTANCE: ${{ needs.acceptance.result }}
+    steps:
+      - run: |
+          echo "build=$BUILD rust=$RUST acceptance=$ACCEPTANCE"
+          expected=success
+          if [ -n "$ARCHIVE" ]; then expected=skipped; fi
+          test "$BUILD" = "$expected"
+          test "$RUST" = "$expected"
+          test "$ACCEPTANCE" = success

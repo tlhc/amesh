@@ -55,7 +55,7 @@ jobs:
     env:
       AMESH_EXE: ${{ inputs.release_tag && 'release/amesh' || 'target/debug/amesh' }}
       AMESH_NATIVE_ROOT: /tmp/a${{ github.run_id }}
-      AMESH_SCENARIOS: ${{ matrix.lane == 'hosts' && 'claude codex codex-live pi opencode s3 claude-life codex-compact pi-life boundaries pi-bound codex-bound recovery pi-session' || matrix.lane == 'lifecycle' && 'hub-lifetime hub-lifetime2' || '' }}
+      AMESH_LANE: ${{ matrix.lane }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -148,10 +148,7 @@ jobs:
       - name: Agent hosts against a scripted model
         id: hosts
         timeout-minutes: 25
-        shell: bash
-        run: |
-          read -r -a scenarios <<< "$AMESH_SCENARIOS"
-          python3 tests/native_hosts.py "$AMESH_EXE" "${scenarios[@]}"
+        run: python3 tests/native_hosts.py "$AMESH_EXE" "--lane=$AMESH_LANE"
       - name: Keep the host run that failed
         if: ${{ failure() && steps.hosts.outcome == 'failure' }}
         uses: actions/upload-artifact@v7
@@ -163,3 +160,21 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  required:
+    needs: [build, acceptance]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      TARGET_OS: ${{ inputs.os }}
+      BUILD: ${{ needs.build.result }}
+      ACCEPTANCE: ${{ needs.acceptance.result }}
+    steps:
+      - run: |
+          echo "build=$BUILD acceptance=$ACCEPTANCE"
+          expected=success
+          if [ -n "$RELEASE_TAG" ] || [ "$TARGET_OS" = macos ]; then expected=skipped; fi
+          test "$BUILD" = "$expected"
+          test "$ACCEPTANCE" = success

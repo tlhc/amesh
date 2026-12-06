@@ -30,3 +30,15 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - if: matrix.lane == 'test'
         run: cargo test --locked
+
+  required:
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      RESULT: ${{ needs.test.result }}
+    steps:
+      - run: |
+          echo "test=$RESULT"
+          test "$RESULT" = success

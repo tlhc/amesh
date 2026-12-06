@@ -1,6 +1,6 @@
 """Real agent hosts in sessions against a scripted model, Windows above all.
 
-usage: python tests/native_hosts.py <path to amesh or amesh.exe> [claude] [codex] [codex-live] [pi] [opencode] [s3]
+usage: python tests/native_hosts.py <path to amesh or amesh.exe> [--lane=all|hosts|lifecycle] [claude] [codex] [codex-live] [pi] [opencode] [s3]
        [claude-life] [codex-compact] [pi-life] [boundaries] [pi-bound] [codex-bound] [hub-lifetime] [hub-lifetime2] [recovery] [pi-session]
 
 Each host runs in a profile of its own (home, config, data and sessions under the run's root),
@@ -76,12 +76,30 @@ def free_port():
         return s.getsockname()[1]
 
 
+SCENARIOS = ["claude", "codex", "codex-live", "pi", "opencode", "s3",
+             "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound", "codex-bound",
+             "hub-lifetime", "hub-lifetime2", "recovery", "pi-session"]
+
+
+def select_scenarios(args):
+    if not args or args == ["--lane=all"]:
+        return list(SCENARIOS)
+    if args == ["--lane=hosts"]:
+        return [name for name in SCENARIOS if not name.startswith("hub-lifetime")]
+    if args == ["--lane=lifecycle"]:
+        return [name for name in SCENARIOS if name.startswith("hub-lifetime")]
+    if any(arg.startswith("--lane=") for arg in args):
+        raise ValueError("choose one of --lane=all, --lane=hosts, --lane=lifecycle")
+    return args
+
+
 # short on purpose: Codex's App Server socket is CODEX_HOME + the 42 characters of
 # app-server-control/app-server-control.sock, which an AF_UNIX address holds only up to 104
 # bytes on macOS and 108 on Windows
 # AMESH_NATIVE_ROOT names a directory the run's own one goes into, so a CI job can keep it when a
 # check fails
 if __name__ == "__main__":
+    hosts = select_scenarios(sys.argv[2:])
     native_root = os.environ.get("AMESH_NATIVE_ROOT")
     if native_root:
         os.makedirs(native_root, exist_ok=True)
@@ -91,9 +109,6 @@ if __name__ == "__main__":
     exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
     os.makedirs(os.path.dirname(exe))
     shutil.copy2(sys.argv[1], exe)
-    hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
-                             "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound", "codex-bound",
-                             "hub-lifetime", "hub-lifetime2", "recovery", "pi-session"]
     capture_hook = os.path.join(root, "capture_hook.py")
     with open(capture_hook, "w", encoding="utf-8") as f:
         f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
