@@ -16,6 +16,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 tests/release.py
+      - run: python3 tests/native_oracles.py
       - id: release
         env:
           BEFORE: ${{ github.event.before }}
@@ -51,6 +52,8 @@ jobs:
         run: python3 tests/install_release.py
         env:
           AMESH_TEST_RELEASE_BIN: target/release/amesh
+          AMESH_TEST_HISTORICAL_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
       - name: Verify runtime requirements
         if: matrix.os != 'windows'
         env:

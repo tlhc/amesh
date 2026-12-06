@@ -59,8 +59,9 @@ from fake_model import ROUTES, Failure, FakeModel, Text, Tool, latest_input, off
 
 windows = os.name == "nt"
 failures = []
-for stream in (sys.stdout, sys.stderr):
-    stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def check(name, ok, detail=""):
@@ -80,24 +81,25 @@ def free_port():
 # bytes on macOS and 108 on Windows
 # AMESH_NATIVE_ROOT names a directory the run's own one goes into, so a CI job can keep it when a
 # check fails
-native_root = os.environ.get("AMESH_NATIVE_ROOT")
-if native_root:
-    os.makedirs(native_root, exist_ok=True)
-root = tempfile.mkdtemp(prefix="amxh-", dir=native_root or (None if windows else "/tmp"))
-work = os.path.join(root, "工作区")
-os.makedirs(work)
-exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
-os.makedirs(os.path.dirname(exe))
-shutil.copy2(sys.argv[1], exe)
-hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
-                         "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound", "codex-bound",
-                         "hub-lifetime", "hub-lifetime2", "recovery", "pi-session"]
-capture_hook = os.path.join(root, "capture_hook.py")
-with open(capture_hook, "w", encoding="utf-8") as f:
-    f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
-            "    out.write(json.dumps({'stdin': sys.stdin.read()}) + '\\n')\n")
-started = []
-profiles = []
+if __name__ == "__main__":
+    native_root = os.environ.get("AMESH_NATIVE_ROOT")
+    if native_root:
+        os.makedirs(native_root, exist_ok=True)
+    root = tempfile.mkdtemp(prefix="amxh-", dir=native_root or (None if windows else "/tmp"))
+    work = os.path.join(root, "工作区")
+    os.makedirs(work)
+    exe = os.path.join(root, "amesh 安装", os.path.basename(sys.argv[1]))
+    os.makedirs(os.path.dirname(exe))
+    shutil.copy2(sys.argv[1], exe)
+    hosts = sys.argv[2:] or ["claude", "codex", "codex-live", "pi", "opencode", "s3",
+                             "claude-life", "codex-compact", "pi-life", "boundaries", "pi-bound", "codex-bound",
+                             "hub-lifetime", "hub-lifetime2", "recovery", "pi-session"]
+    capture_hook = os.path.join(root, "capture_hook.py")
+    with open(capture_hook, "w", encoding="utf-8") as f:
+        f.write("import json, os, sys\nwith open(os.environ['HOOK_CAPTURE_FILE'], 'a', encoding='utf-8') as out:\n"
+                "    out.write(json.dumps({'stdin': sys.stdin.read()}) + '\\n')\n")
+    started = []
+    profiles = []
 
 
 def profile_env(name):
@@ -517,13 +519,16 @@ def snapshot(env):
 def carries_history(host, requests, last_round, first_round, asks, as_message):
     """the last of requests naming round last_round still carries every round since first_round
     before it and each of asks (once, where it came as a peer message)"""
-    last = next((entry["body"] for entry in reversed(requests) if f"round {last_round}" in json.dumps(entry["body"])), {})
+    conversations = (conversation_items(entry["path"], entry["body"]) for entry in reversed(requests)
+                     if is_main_request(entry))
+    last = next((items for items in conversations if re.search(rf"\bround {last_round}\b", json.dumps(items))), [])
     history, carried = json.dumps(last), asks_in(last)
     missing = [n for n in range(first_round, last_round) if not re.search(rf"\bround {n}\b", history)]
     kept = [ask["cid"] in asks_seen(last) and (carried.get(ask["cid"]) == 1 or not as_message) for ask in asks]
     since = f" since round {first_round}" if first_round > 1 else ""
     check(f"{host}: round {last_round} still carries every earlier round{since} and each ask"
-          + (" once" if as_message else ""), not missing and all(kept), f"missing rounds {missing}, asks {carried}")
+          + (" once" if as_message else ""), bool(last) and not missing and all(kept),
+          f"last round found {bool(last)}, missing rounds {missing}, asks {carried}")
 
 
 def session_of(env, peer_id):
@@ -533,7 +538,7 @@ def session_of(env, peer_id):
                 None) if isinstance(rows, list) else None
 
 
-def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=True, compaction=None):
+def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=True, compaction=None, sender_inbox=None):
     """the hub comes to owe the session nothing, each ask reached the model after it was sent, was
     shown to it once and acked once with its own nonce, and the last round still carries every
     earlier one and each ask (once, where it came as a peer message; Codex between exec runs gets
@@ -556,8 +561,20 @@ def check_asks(host, model, script, asks, peer_id, env, last_round, as_message=T
     requests = [entry for entry in model.requests() if isinstance(entry["body"], dict)]
     check(f"{host}: the model was handed every ask the run sent", len(script.handled) >= len(asks),
           f"{len(script.handled)} handled of {len(asks)}; the peer message or pending-list reader may not match")
+    # peer asks settles what it reads: reuse the answer if another check already read it.
+    if sender_inbox is None:
+        sender_inbox = amesh_json(env, "peer", "asks", "--peer-id", "l2-sender")
+    records = (sender_inbox.get("inbox") or []) if isinstance(sender_inbox, dict) else []
     for ask in asks:
         cid, result = ask["cid"], ask.get("result") or {}
+        calls = tool_calls_for(model, cid, "amesh_ack")
+        check(f"{host}: ask {ask['label']} has exactly one model ack call",
+              len(calls) == 1 and calls[0][1].get("message") == f"got {ask['nonce']}", str(calls)[:400])
+        acks = [record for record in records if isinstance(record, dict) and record.get("type") == "ack"
+                and record.get("correlation_id") == cid]
+        check(f"{host}: ask {ask['label']} has exactly one sender ack",
+              len(acks) == 1 and acks[0].get("failed") is False
+              and (acks[0].get("message") or acks[0].get("text")) == f"got {ask['nonce']}", str(acks)[:400])
         check(f"{host}: ask {ask['label']} closes with the ack of its own nonce",
               result.get("open") is False and result.get("reply") == f"got {ask['nonce']}"
               and result.get("closed_by") == "recipient" and result.get("to_peer_id") == peer_id,
@@ -654,11 +671,34 @@ def compaction_ends(compaction, model, script, still_open, compacted_round):
     return dict(compaction, to_seq=last_seq(model), round=compacted_round)
 
 
+def is_main_request(entry):
+    """Skip the pinned hosts' recognizable title and summary requests, not tool-less turns.
+    An unrecognized model request remains in the window so missing tools cannot hide a turn."""
+    path, body = entry["path"], entry["body"]
+    if path not in ROUTES or not isinstance(body, dict):
+        return False
+    if offered_tools(body):
+        return True
+    items = conversation_items(path, body)
+    if path == "/v1/chat/completions":
+        side_prompts = ("You name conversations so the user can find them later",
+                        "You are a context summarization assistant.")
+        if any(item.get("role") == "system" and any(text.startswith(side_prompts)
+                   for text in strings(item.get("content"))) for item in items if isinstance(item, dict)):
+            return False
+    elif path == "/v1/responses":
+        side_prompts = ("You are performing a CONTEXT CHECKPOINT COMPACTION.",
+                        "amesh native automatic context checkpoint")
+        if any(item.get("role") == "user" and any(text.startswith(side_prompts)
+                   for text in strings(item.get("content"))) for item in latest_input(path, body)
+                   if isinstance(item, dict)):
+            return False
+    return True
+
+
 def first_turn_request(model, after):
-    """the first model call past seq after that offers tools: a turn's, not a side call's or a
-    token count's"""
-    return next((entry for entry in model.requests() if entry["seq"] > after and entry["path"] in ROUTES
-                 and isinstance(entry["body"], dict) and offered_tools(entry["body"])), None)
+    """the first main conversation request past seq after, with or without tools"""
+    return next((entry for entry in model.requests() if entry["seq"] > after and is_main_request(entry)), None)
 
 
 def check_named(host, model, ask, after, before, allows_inbox=True):
@@ -2816,7 +2856,7 @@ def pi_bound_session():
               json.dumps(acks)[:300])
         check("pi-bound: the hub holds the same session at the end",
               session_of(env, peer) == session, str(session_of(env, peer)))
-        check_asks("pi-bound", model, script, [ask], peer, env, 4)
+        check_asks("pi-bound", model, script, [ask], peer, env, 4, sender_inbox=told)
     finally:
         process.stdin.close()
         end(process)
@@ -3118,8 +3158,8 @@ def boundaries_session():
           and all(by_cid[ask["cid"]][0].get("failed") is False and by_cid[ask["cid"]][0].get("message") == f"got {ask['nonce']}"
                   for ask in (kept, fresh)),
           json.dumps({cid: [record.get("message") or record.get("text") for record in records] for cid, records in by_cid.items()})[:500])
-    check_asks("boundaries (first session)", model, script, [kept], "l2-bound", env, 5)
-    check_asks("boundaries (new session)", model2, second, [fresh], "l2-bound", env, 2)
+    check_asks("boundaries (first session)", model, script, [kept], "l2-bound", env, 5, sender_inbox=told)
+    check_asks("boundaries (new session)", model2, second, [fresh], "l2-bound", env, 2, sender_inbox=told)
     quit_claude(process2)
     model.stop()
     model2.stop()
@@ -4013,8 +4053,7 @@ def pi_saved_session():
             script.restorable = {lost["cid"]} & script.handled
             script.rebuilt = True
         check(f"{label}: the prompt on the restored branch settles", prompt(2))
-        new = requests_after(model, after)
-        first = next((entry for entry in new if offered_tools(entry["body"])), None)
+        first = first_turn_request(model, after)
         first_text = whole_request(first) if first else ""
         restored_rows = [row for row in pending_rows(first_text) if row.get("correlation_id") == lost["cid"]
                          and "text" in row]
@@ -4149,6 +4188,7 @@ def recovery_session():
               len(acks) == 1 and acks[0].get("failed") is False
               and str(acks[0].get("message") or acks[0].get("text") or "") == f"got {ask['nonce']}",
               json.dumps(acks)[:300])
+        return told
 
     # Claude Code: the ask's own turn carries the reminder, the wait and the ack in its
     # continuations, because a Stop hook that names an open ask blocks the turn's end
@@ -4177,9 +4217,9 @@ def recovery_session():
                   turn_end is not None,
                   f"{[event.get('type') for event in events.seen[-12:]]}")
             result = await_ack(env, ask)
-            shared_checks("recovery-claude", env, model, script, ask, result)
+            told = shared_checks("recovery-claude", env, model, script, ask, result)
             check_named("recovery-claude", model, ask, ask["after"], last_seq(model))
-            check_asks("recovery-claude", model, script, [ask], "l2-rec-claude", env, 1)
+            check_asks("recovery-claude", model, script, [ask], "l2-rec-claude", env, 1, sender_inbox=told)
         finally:
             quit_claude(process)
             model.stop()
@@ -4245,9 +4285,9 @@ def recovery_session():
                 check("recovery-codex: the recovery round ends", second.returncode == 0 and closes(2, out),
                       f"{err[-300:]}; {out[-300:]}")
                 result = await_ack(env, ask)
-                shared_checks("recovery-codex", env, model, script, ask, result)
+                told = shared_checks("recovery-codex", env, model, script, ask, result)
                 check_named("recovery-codex", model, ask, ask["after"], last_seq(model))
-                check_asks("recovery-codex", model, script, [ask], "l2-rec-codex", env, 2, as_message=False)
+                check_asks("recovery-codex", model, script, [ask], "l2-rec-codex", env, 2, as_message=False, sender_inbox=told)
             finally:
                 end(client.process)
                 end(server)
@@ -4288,60 +4328,61 @@ def recovery_session():
             check("recovery-pi: the ask runs and its run, reminder and recovery and all, settles",
                   run_end is not None, f"{[event.get('type') for event in events.seen[-12:]]}")
             result = await_ack(env, ask)
-            shared_checks("recovery-pi", env, model, script, ask, result)
+            told = shared_checks("recovery-pi", env, model, script, ask, result)
             check_named("recovery-pi", model, ask, ask["after"], last_seq(model), allows_inbox=False)
-            check_asks("recovery-pi", model, script, [ask], peer, env, 1)
+            check_asks("recovery-pi", model, script, [ask], peer, env, 1, sender_inbox=told)
         finally:
             process.stdin.close()
             end(process)
             model.stop()
             stop_hub(env)
 
-try:
-    for host in hosts:
-        print(f"---- {host}", flush=True)
-        try:
-            {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex,
-             "pi": pi_session, "opencode": opencode_session, "claude-life": claude_lifecycle_session,
-             "codex-compact": codex_compact_session, "pi-life": pi_lifecycle_session,
-             "boundaries": boundaries_session, "pi-bound": pi_bound_session,
-             "codex-bound": codex_bound_session, "hub-lifetime": hub_lifetime_session, "hub-lifetime2": lambda: hub_lifetime_session(graceful=True),
-             "recovery": recovery_session, "pi-session": pi_saved_session}[host]()
-        except Exception as error:  # a spike that breaks reports, and the next host still runs
-            check(f"the {host} spike runs to its end", False, repr(error))
-    def leftovers():
-        """processes still running the run's copy of amesh"""
-        if windows:
-            out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                  "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '"
-                                  + exe.replace("'", "''") + "' } | ForEach-Object { $_.ProcessId }"],
-                                 capture_output=True, text=True).stdout.split()
-            return out
-        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-        return [line.split(None, 1)[0] for line in out.splitlines()
-                if any(line.split(None, 1)[-1].startswith(spelling) for spelling in (exe, os.path.realpath(exe)))]
+if __name__ == "__main__":
+    try:
+        for host in hosts:
+            print(f"---- {host}", flush=True)
+            try:
+                {"claude": claude_session, "codex": codex_session, "codex-live": codex_live_session, "s3": claude_asks_codex,
+                 "pi": pi_session, "opencode": opencode_session, "claude-life": claude_lifecycle_session,
+                 "codex-compact": codex_compact_session, "pi-life": pi_lifecycle_session,
+                 "boundaries": boundaries_session, "pi-bound": pi_bound_session,
+                 "codex-bound": codex_bound_session, "hub-lifetime": hub_lifetime_session, "hub-lifetime2": lambda: hub_lifetime_session(graceful=True),
+                 "recovery": recovery_session, "pi-session": pi_saved_session}[host]()
+            except Exception as error:  # a spike that breaks reports, and the next host still runs
+                check(f"the {host} spike runs to its end", False, repr(error))
+        def leftovers():
+            """processes still running the run's copy of amesh"""
+            if windows:
+                out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                      "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '"
+                                      + exe.replace("'", "''") + "' } | ForEach-Object { $_.ProcessId }"],
+                                     capture_output=True, text=True).stdout.split()
+                return out
+            out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+            return [line.split(None, 1)[0] for line in out.splitlines()
+                    if any(line.split(None, 1)[-1].startswith(spelling) for spelling in (exe, os.path.realpath(exe)))]
 
-    for process in started:
-        end(process)
-    for env in profiles:
-        stop_hub(env)
-    deadline = time.monotonic() + 30
-    while leftovers() and time.monotonic() < deadline:
-        time.sleep(0.5)
-    left = leftovers()
-    check("nothing of the run's amesh outlives the hosts and hubs", not left,
-          "; ".join(f"{pid}: {program_of(pid)}" for pid in left))
-    for pid in left:
-        subprocess.run(["taskkill", "/PID", pid, "/F"] if windows else ["kill", "-9", pid], capture_output=True)
-finally:
-    for process in started:
-        end(process)
-    for env in profiles:
-        stop_hub(env)
-    if failures or os.environ.get("AMESH_NATIVE_KEEP"):
-        print(f"kept {root}: each host's model record and amesh state are there")
-    else:
-        shutil.rmtree(root, ignore_errors=True)
+        for process in started:
+            end(process)
+        for env in profiles:
+            stop_hub(env)
+        deadline = time.monotonic() + 30
+        while leftovers() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        left = leftovers()
+        check("nothing of the run's amesh outlives the hosts and hubs", not left,
+              "; ".join(f"{pid}: {program_of(pid)}" for pid in left))
+        for pid in left:
+            subprocess.run(["taskkill", "/PID", pid, "/F"] if windows else ["kill", "-9", pid], capture_output=True)
+    finally:
+        for process in started:
+            end(process)
+        for env in profiles:
+            stop_hub(env)
+        if failures or os.environ.get("AMESH_NATIVE_KEEP"):
+            print(f"kept {root}: each host's model record and amesh state are there")
+        else:
+            shutil.rmtree(root, ignore_errors=True)
 
-print(f"{len(failures)} failed" if failures else "all checks passed")
-sys.exit(1 if failures else 0)
+    print(f"{len(failures)} failed" if failures else "all checks passed")
+    sys.exit(1 if failures else 0)

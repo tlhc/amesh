@@ -1684,7 +1684,7 @@ await test("the reminder re-reads the asks and keeps the inbox it took", async (
     assert.ok(!reminder || !new RegExp(fresh.correlation_id).test(reminder.entries?.[0]?.content ?? ""),
       "the in-flight fresh ask is not reminded again");
     await instance.handlers.get("agent_settled")({}, state.ctx);
-    assert.ok(instance.users.some(({ content }) => content.includes(fresh.correlation_id)), "the leased ask is delivered once by steer");
+    assert.equal(instance.users.filter(({ content }) => content.includes(fresh.correlation_id)).length, 1, "the leased ask is delivered once by steer");
     const deliveredBefore = instance.users.length;
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);

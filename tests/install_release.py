@@ -11,9 +11,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 import unittest
+import urllib.request
 
 PROJECT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ["AMESH_TEST_RELEASE_BIN"]).resolve()
@@ -31,11 +34,67 @@ def installer_function(name):
     return "\n".join(lines[start:lines.index("}", start) + 1])
 
 
+def compare_versions(command, *args):
+    functions = "\n".join(map(installer_function, ("release_version", "no_newer")))
+    return subprocess.run(["sh", "-c", functions + "\n" + command, "versions", *args],
+                          capture_output=True, text=True).returncode == 0
+
+
+def previous_platform_release(entries, target, os_name, arch):
+    """The newest published version before the target with an archive for this platform."""
+    previous = None
+    for entry in entries:
+        tag = entry.get("tag_name", "")
+        if entry.get("draft") or not tag.startswith("v") or tag == target:
+            continue
+        if not compare_versions('no_newer "$1" "$2"', tag[1:], target[1:]):
+            continue
+        name = f"amesh-{tag}-{os_name}-{arch}.tar.gz"
+        if not any(asset.get("name") == name for asset in entry.get("assets", [])):
+            continue
+        if previous is None or compare_versions('no_newer "$1" "$2"', previous[1:], tag[1:]):
+            previous = tag
+    return previous
+
+
+def verify_historical_archive(archive, checksums):
+    hashes = [fields[0] for line in checksums.read_text().splitlines() if len(fields := line.split()) == 2
+              and fields[1] == archive.name]
+    if len(hashes) != 1 or hashlib.sha256(archive.read_bytes()).hexdigest() != hashes[0].lower():
+        raise ValueError(f"missing, ambiguous or wrong checksum for {archive.name}")
+
+
+class HistoricalReleaseTests(unittest.TestCase):
+    def test_previous_release_is_the_newest_older_one_with_the_platform(self):
+        def entry(tag, platform="macos-arm64", draft=False):
+            return {"tag_name": tag, "draft": draft, "assets": [{"name": f"amesh-{tag}-{platform}.tar.gz"}]}
+        releases = [entry("v0.1.12-rc.10", draft=True), entry("v0.1.12-rc.2"),
+                    entry("v0.1.11"), entry("v0.1.12-rc.9", platform="linux-arm64"),
+                    entry("v0.1.12-rc.3"), entry("v0.1.12"), entry("v0.1.12-dev")]
+        for target, os_name, arch, expected in (
+                ("v0.1.12", "macos", "arm64", "v0.1.12-rc.3"),
+                ("v0.1.12-rc.2", "macos", "arm64", "v0.1.11"),
+                ("v0.1.12", "linux", "x86_64", None)):
+            with self.subTest(target=target, platform=f"{os_name}-{arch}"):
+                self.assertEqual(previous_platform_release(releases, target, os_name, arch), expected)
+
+    def test_historical_archive_requires_one_matching_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "archive.tar.gz"
+            checksums = Path(tmp) / "SHA256SUMS"
+            archive.write_bytes(b"release")
+            line = f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
+            checksums.write_text(line)
+            verify_historical_archive(archive, checksums)
+            for bad in ("", line * 2, line.replace(archive.name, "other.tar.gz"), "0" * 64 + "  " + archive.name):
+                with self.subTest(checksums=bad), self.assertRaises(ValueError):
+                    checksums.write_text(bad)
+                    verify_historical_archive(archive, checksums)
+
+
 class ReleaseVersionTests(unittest.TestCase):
     def call(self, command, *args):
-        functions = "\n".join(map(installer_function, ("release_version", "no_newer")))
-        return subprocess.run(["sh", "-c", functions + "\n" + command, "versions", *args],
-                              capture_output=True, text=True).returncode == 0
+        return compare_versions(command, *args)
 
     def test_release_version_grammar(self):
         for version in VERSION_CASES["ascending"] + VERSION_CASES["invalid"]:
@@ -448,6 +507,108 @@ class InstallReleaseTests(unittest.TestCase):
         self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
         self.assertFalse(old.exists())
         self.assertTrue(self.target.is_file())
+
+    @unittest.skipUnless(os.environ.get("AMESH_TEST_HISTORICAL_REPO"), "historical release check runs in release CI")
+    def test_historical_release_upgrades_live_hub(self):
+        repo = os.environ["AMESH_TEST_HISTORICAL_REPO"]
+        pages = json.loads(subprocess.check_output(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], text=True, timeout=90))
+        tag = previous_platform_release([entry for page in pages for entry in page],
+                                        self.tag, self.target_os, self.arch)
+        if tag is None:
+            reason = f"no earlier published release for {self.target_os}-{self.arch}"
+            print(f"historical upgrade skipped: {reason}", flush=True)
+            self.skipTest(reason)
+        print(f"historical upgrade: {tag} -> {self.tag} ({self.target_os}-{self.arch})", flush=True)
+        bundle = f"amesh-{tag}-{self.target_os}-{self.arch}"
+        download = self.root / "previous"
+        download.mkdir()
+        subprocess.run(["gh", "release", "download", tag, "--repo", repo, "--dir", download,
+                        "--pattern", bundle + ".tar.gz", "--pattern", "SHA256SUMS"], check=True, timeout=90)
+        archive = download / (bundle + ".tar.gz")
+        verify_historical_archive(archive, download / "SHA256SUMS")
+        self.target.parent.mkdir(parents=True)
+        with tarfile.open(archive) as package, self.target.open("wb") as output:
+            member = package.getmember(f"{bundle}/amesh")
+            self.assertTrue(member.isfile())
+            with package.extractfile(member) as binary:
+                shutil.copyfileobj(binary, output)
+        self.target.chmod(0o755)
+        self.receipt.write_text("amesh release installer v1\n")
+
+        def cli(*args):
+            result = subprocess.run([self.target, *args], env=self.env, cwd=self.home,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        self.assertEqual(cli("--version").strip(), f"amesh {tag[1:]}")
+        cli("setup", "pi", "--peer-id", "historical-worker")
+        extension = self.home / ".pi/agent/extensions/amesh.ts"
+        log = (self.root / "hub.log").open("w+")
+        daemon = subprocess.Popen([self.target, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
+
+        def stop():
+            if daemon.poll() is None:
+                daemon.terminate()
+                daemon.wait(timeout=10)
+            log.close()
+
+        self.addCleanup(stop)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def health():
+            with opener.open(f"http://{self.env['AMESH_BIND']}/health", timeout=1) as answer:
+                return json.load(answer)
+
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                old_health = health()
+                break
+            except OSError:
+                if daemon.poll() is not None or time.monotonic() >= deadline:
+                    log.seek(0)
+                    self.fail(f"historical hub did not start: {log.read()}")
+                time.sleep(0.1)
+        self.assertEqual(old_health["version"], tag[1:])
+        state = Path(self.env["AMESH_STATE"])
+        inode = state.stat().st_ino
+        for peer in ("sender", "historical-worker"):
+            self.assertTrue(json.loads(cli("peer", "register", "--name", peer, "--backend", "pi",
+                                           "--peer-id", peer, "--path", str(self.home)))["ok"])
+        ask = json.loads(cli("peer", "ask", "historical-worker", "historical open ask",
+                             "--from-peer", "sender", "--watch", "false"))
+        cid = ask["correlation_id"]
+
+        def wait():
+            return json.loads(cli("peer", "wait", cid, "--timeout-seconds", "0"))
+
+        old_ask = wait()
+        self.assertTrue(old_ask["open"])
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        new_health = health()
+        self.assertEqual(new_health["version"], self.version)
+        self.assertNotEqual(new_health["build"], old_health["build"])
+        self.assertIsNone(daemon.poll(), "the original hub process must exec the new binary")
+        self.assertEqual(int(state.with_name(state.name + ".pid").read_text().splitlines()[0]), daemon.pid)
+        self.assertEqual(state.stat().st_ino, inode)
+        restored = wait()
+        self.assertTrue(restored["open"], "the open ask must survive the upgrade")
+        for key in ("correlation_id", "text", "from_peer_id", "to_peer_id"):
+            self.assertEqual(restored[key], old_ask[key], key)
+        cli("peer", "ack", cid, "--from-peer", "historical-worker", "--message", "historical reply")
+        closed = wait()
+        self.assertFalse(closed["open"])
+        self.assertEqual(closed["reply"], "historical reply")
+        self.assertEqual(closed["closed_by"], "recipient")
+        expected = self.root / "expected-profile"
+        expected.mkdir()
+        cli("setup", "pi", "--home", str(expected), "--peer-id", "historical-worker")
+        self.assertIn('const peerId = "historical-worker"', extension.read_text())
+        self.assertTrue(extension.read_bytes() == (expected / ".pi/agent/extensions/amesh.ts").read_bytes(),
+                        "the upgraded Pi extension must match a fresh setup by the new binary")
 
     def test_live_hub_moves_to_local_without_losing_its_database(self):
         old = self.register_cargo()
