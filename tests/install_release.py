@@ -89,8 +89,9 @@ class HistoricalReleaseTests(unittest.TestCase):
                 self.assertIsNone(previous_platform_release(releases, "v0.1.12-rc.1", "macos", "arm64"))
 
     def test_earlier_release_without_platform_archive_fails(self):
-        with self.assertRaisesRegex(ValueError, "earlier.*macos-arm64"):
-            previous_platform_release([self.entry("v0.1.11", "linux-arm64")], "v0.1.12", "macos", "arm64")
+        for target in ("v0.1.12", "v0.1.12-rc.1"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "earlier.*macos-arm64"):
+                previous_platform_release([self.entry("v0.1.11", "linux-arm64")], target, "macos", "arm64")
 
     def test_formal_target_uses_the_newest_earlier_formal_release(self):
         releases = [self.entry("v0.1.10"), self.entry("v0.1.11"), self.entry("v0.1.12-rc.3")]
