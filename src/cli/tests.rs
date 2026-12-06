@@ -2663,3 +2663,21 @@ fn a_live_hub_marker_waits_for_health_and_real_mcp_response() {
 fn a_bad_hub_marker_does_not_hide_a_foreign_listener() {
     hub_marker_startup_case("a_bad_hub_marker_does_not_hide_a_foreign_listener", false);
 }
+
+#[test]
+fn a_failed_replace_leaves_the_target_and_no_temporary_file() {
+    let dir = std::env::temp_dir().join(format!("amesh-atomic-{}", uuid::Uuid::new_v4().simple()));
+    /* a non-empty directory in the file's place lets the temporary file be written and then
+    makes the final rename fail, on every platform and without privileges */
+    let target = dir.join("server.js");
+    fs::create_dir_all(target.join("held")).unwrap();
+    assert!(write_atomic(&target, b"new").is_err());
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let kept = target.join("held").is_dir();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(left, [std::ffi::OsString::from("server.js")]);
+    assert!(kept);
+}
