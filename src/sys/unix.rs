@@ -4,51 +4,70 @@ use std::future::Future;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-/* a stream to a socket file, for a caller on the runtime */
-pub(crate) type LocalStream = tokio::net::UnixStream;
+/* the user's home directory, as the environment names it */
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
 
-/* the same, for a caller that blocks */
-pub(crate) type LocalConn = UnixStream;
+/* whether one of the PATH directories holds a program of this name */
+pub(crate) fn on_path(binary: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(binary).is_file()))
+}
+
+/* a log opened for appending, emptied first once it has grown past the cap */
+pub(crate) fn open_capped_append(path: &Path, cap: u64) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    if file.metadata()?.len() > cap {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+/* how this process names itself to a child it starts, for the child's watch_starter */
+pub(crate) fn starter_token() -> String {
+    std::process::id().to_string()
+}
+
+/* a stream to the socket file a local host listens on */
+pub(crate) type LocalStream = tokio::net::UnixStream;
 
 pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
 }
 
-/* UnixStream has no connect_timeout on rustc 1.98, so the connect runs in a thread bounded
-by recv_timeout. Reads and writes get the same limit */
-pub(crate) fn connect_local_blocking(path: &str, limit: Duration) -> io::Result<LocalConn> {
-    let path = path.to_owned();
-    let conn = run_with_timeout(limit, move || UnixStream::connect(path))?;
-    conn.set_read_timeout(Some(limit))?;
-    conn.set_write_timeout(Some(limit))?;
-    Ok(conn)
+/* one whole message to a local host, sent once the kernel has taken all of it */
+pub(crate) async fn send_local(path: &Path, message: Vec<u8>, limit: Duration) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let send = async {
+        let mut conn = connect_local(path).await?;
+        conn.write_all(&message).await
+    };
+    tokio::time::timeout(limit, send)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the local host took too long"))?
 }
 
-pub(crate) fn run_with_timeout<T: Send + 'static>(
-    timeout: Duration,
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(io::Error::other("timeout worker dropped"))
-        }
-    }
+/* whether anything is at the name a local endpoint goes by */
+pub(crate) fn local_endpoint_exists(path: &Path) -> bool {
+    path.exists()
 }
+
+/* Claude Code's inbox socket here takes an auth line without insisting on one */
+pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
+
+/* a child's standard descriptors are set up in the child, so it holds this process's own
+only when it is handed them */
+pub(crate) fn keep_std_handles_private() {}
+
+/* spawn_detached's setsid already takes the hub out of its starter's session */
+pub(crate) fn leave_starters_tree() {}
 
 /* Starts the command so that it outlives this process and leaves its session. Some is the
 child, to watch and to reap; None would mean the start went through another process and no

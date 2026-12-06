@@ -159,7 +159,7 @@ def notes(base, end, *, require_summary=False):
     return titles, ""
 
 
-def release_body(entries, tag, sha, *, require_summary=False):
+def release_body(entries, tag, sha, *, require_summary=False, windows=False):
     older = sorted(
         (entry["tag_name"] for entry in entries
          if not entry["draft"] and not entry["prerelease"] and TAG.fullmatch(entry["tag_name"])
@@ -178,19 +178,38 @@ def release_body(entries, tag, sha, *, require_summary=False):
             base = candidate
             break
     english, chinese = notes(base, sha, require_summary=require_summary)
-    english = (
-        f"{english}\n\n**Install**\n\n{command}\n\n"
-        "Linux x86_64 and arm64 (glibc 2.35 baseline), macOS 15+ x86_64 and arm64.\n\n"
-        "Existing Cargo installs can migrate, upgrade in place, or keep the current installation.\n\n"
-        f"Release commit: {commit_link(sha)}"
-    )
+    if windows:
+        archive = f"`amesh-{tag}-windows-x86_64.zip`"
+        english_install = (
+            f"Linux and macOS:\n\n{command}\n\n"
+            f"Windows: download {archive} below and extract `amesh.exe`.\n\n"
+            "Linux x86_64 and arm64 (glibc 2.35 baseline), macOS 15+ x86_64 and arm64, "
+            "Windows 10 1803+ x86_64.\n\n"
+            "Existing Cargo installs on Linux and macOS can migrate, upgrade in place, "
+            "or keep the current installation."
+        )
+        chinese_install = (
+            f"Linux 和 macOS：\n\n{command}\n\n"
+            f"Windows：下载本页的 {archive}，解压出 `amesh.exe`。\n\n"
+            "支持 Linux x86_64 和 arm64（glibc 2.35 基线）、macOS 15 及以上版本的 x86_64 和 arm64，"
+            "以及 Windows 10 1803 及以上版本的 x86_64。\n\n"
+            "在 Linux 和 macOS 上，已有 Cargo 安装可选择迁移、原位升级或保持现状。"
+        )
+    else:
+        english_install = (
+            f"{command}\n\n"
+            "Linux x86_64 and arm64 (glibc 2.35 baseline), macOS 15+ x86_64 and arm64.\n\n"
+            "Existing Cargo installs can migrate, upgrade in place, or keep the current installation."
+        )
+        chinese_install = (
+            f"{command}\n\n"
+            "支持 Linux x86_64 和 arm64（glibc 2.35 基线），以及 macOS 15 及以上版本的 x86_64 和 arm64。\n\n"
+            "已有 Cargo 安装可选择迁移、原位升级或保持现状。"
+        )
+    english = f"{english}\n\n**Install**\n\n{english_install}\n\nRelease commit: {commit_link(sha)}"
     if base:
         english += f"\n\n[Compare](https://github.com/{os.environ['GITHUB_REPOSITORY']}/compare/{base}...{sha})"
-    chinese = (
-        f"{chinese}\n\n**安装**\n\n{command}\n\n"
-        "支持 Linux x86_64 和 arm64（glibc 2.35 基线），以及 macOS 15 及以上版本的 x86_64 和 arm64。\n\n"
-        "已有 Cargo 安装可选择迁移、原位升级或保持现状。"
-    )
+    chinese = f"{chinese}\n\n**安装**\n\n{chinese_install}"
     return f"{english.lstrip()}\n\n---\n\n{chinese.lstrip()}"
 
 
@@ -228,6 +247,7 @@ def asset_digest(asset):
 def asset_files(tag, directory):
     names = [f"amesh-{tag}-{platform}-{arch}.tar.gz"
              for platform in ("linux", "macos") for arch in ("x86_64", "arm64")]
+    names.append(f"amesh-{tag}-windows-x86_64.zip")
     archives = [directory / name for name in names]
     for archive in archives:
         if not archive.is_file() or not archive.stat().st_size:
@@ -272,7 +292,7 @@ def publish(tag, sha, directory):
             raise ValueError(f"Draft {tag} points to another commit")
     else:
         draft = api("releases", "POST", tag_name=tag, target_commitish=sha,
-                    name=f"amesh {tag}", body=release_body(entries, tag, sha), draft=True)
+                    name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True)
     for path in files:
         digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
         matching = [asset for asset in draft["assets"] if asset["name"] == path.name]
@@ -306,7 +326,8 @@ def backfill(tag):
         raise ValueError(f"Expected one published release and a Git tag for {tag}")
     entry = matches[0]
     path = f"releases/{entry['id']}"
-    body = release_body(entries, tag, sha, require_summary=True)
+    windows = any(asset["name"] == f"amesh-{tag}-windows-x86_64.zip" for asset in entry.get("assets", []))
+    body = release_body(entries, tag, sha, require_summary=True, windows=windows)
     if api(path)["body"] != entry["body"]:
         raise ValueError(f"Release body changed during generation for {tag}")
     api(path, "PATCH", body=body)

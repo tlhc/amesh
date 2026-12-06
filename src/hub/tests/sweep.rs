@@ -109,26 +109,35 @@ async fn the_sweep_caps_oversized_logs_in_place() {
     let gone = dir.join("hook-ws-forgotten.log");
     let launch = dir.join("codex-app-server.log");
     let unknown = dir.join("notes.log");
+    #[cfg(unix)]
     let outside = temp_state("elsewhere");
+    #[cfg(unix)]
     let elsewhere = outside.with_file_name("kept.txt");
     fs::write(&kept, vec![b'x'; crate::cli::LOG_CAP as usize + 1]).unwrap();
     fs::write(&serve, vec![b'y'; crate::cli::LOG_CAP as usize + 1]).unwrap();
     fs::write(&gone, vec![b'z'; crate::cli::LOG_CAP as usize + 1]).unwrap();
     fs::write(&launch, vec![b'w'; crate::cli::LOG_CAP as usize + 1]).unwrap();
-    fs::write(&elsewhere, vec![b'v'; crate::cli::LOG_CAP as usize + 1]).unwrap();
+    /* a log replaced by a link is left alone through the link, a POSIX arrangement */
+    #[cfg(unix)]
+    {
+        fs::write(&elsewhere, vec![b'v'; crate::cli::LOG_CAP as usize + 1]).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("linked.log")).unwrap();
+    }
     fs::write(&unknown, vec![b'u'; crate::cli::LOG_CAP as usize + 1]).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, dir.join("linked.log")).unwrap();
     sweep_runtime_files(&state).await;
     assert_eq!(
         fs::metadata(&launch).unwrap().len(),
         0,
         "a log amesh does not write itself is capped too"
     );
-    assert_eq!(
-        fs::metadata(&elsewhere).unwrap().len(),
-        crate::cli::LOG_CAP + 1,
-        "a link named like a log leaves the file it names alone"
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&elsewhere).unwrap().len(),
+            crate::cli::LOG_CAP + 1,
+            "a link named like a log leaves the file it names alone"
+        );
+    }
     assert_eq!(
         fs::metadata(&unknown).unwrap().len(),
         crate::cli::LOG_CAP + 1,

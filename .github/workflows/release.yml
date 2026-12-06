@@ -32,21 +32,27 @@ jobs:
           - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, target: aarch64-unknown-linux-gnu }
           - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin }
           - { runner: macos-15, os: macos, arch: arm64, target: aarch64-apple-darwin }
+          - { runner: windows-2022, os: windows, arch: x86_64, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.os == 'windows' && 'llvm-tools' || '' }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: cargo test --locked
+      # the integration tests under tests/ build on Unix only
+      - run: cargo test --locked ${{ matrix.os == 'windows' && '--bin amesh' || '' }}
       - run: cargo build --locked --release
-      - run: python3 tests/install_release.py
+      - if: matrix.os != 'windows'
+        run: python3 tests/install_release.py
         env:
           AMESH_TEST_RELEASE_BIN: target/release/amesh
       - name: Verify runtime requirements
+        if: matrix.os != 'windows'
         env:
           TARGET_OS: ${{ matrix.os }}
         run: |
@@ -57,7 +63,16 @@ jobs:
           else
             test "$(vtool -show-build target/release/amesh | awk '$1 == "minos" {print $2}')" = "$MACOSX_DEPLOYMENT_TARGET"
           fi
+      - name: Verify the Windows binary needs no Visual C++ runtime
+        if: matrix.os == 'windows'
+        shell: bash
+        run: |
+          objdump=$(find "$(rustc --print sysroot)" -name llvm-objdump.exe | head -1)
+          test -n "$objdump"
+          "$objdump" -p target/release/amesh.exe | grep -i "DLL Name" | tee "$RUNNER_TEMP/dlls"
+          if grep -iE "vcruntime|msvcp|api-ms-win-crt" "$RUNNER_TEMP/dlls"; then exit 1; fi
       - name: Package
+        shell: bash
         env:
           TARGET_OS: ${{ matrix.os }}
           TARGET_ARCH: ${{ matrix.arch }}
@@ -67,11 +82,24 @@ jobs:
           cargo install --locked --version 0.9.3 --features cli cargo-about
           cargo about generate --locked --fail --target "$TARGET_TRIPLE" -c scripts/release/about.toml scripts/release/notices.hbs > "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
           test -s "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
-          sh scripts/release/package.sh "$RELEASE_TAG" "$TARGET_OS" "$TARGET_ARCH" target/release/amesh "$RUNNER_TEMP/THIRD-PARTY-NOTICES" dist
+          binary=target/release/amesh
+          if [ "$TARGET_OS" = windows ]; then binary=$binary.exe; fi
+          sh scripts/release/package.sh "$RELEASE_TAG" "$TARGET_OS" "$TARGET_ARCH" "$binary" "$RUNNER_TEMP/THIRD-PARTY-NOTICES" dist
+      - name: Smoke-run the packaged Windows binary
+        if: matrix.os == 'windows'
+        shell: bash
+        timeout-minutes: 10
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python -m zipfile -e "dist/amesh-$RELEASE_TAG-windows-x86_64.zip" "$RUNNER_TEMP/unpacked"
+          python tests/native_smoke.py "$RUNNER_TEMP/unpacked/amesh-$RELEASE_TAG-windows-x86_64/amesh.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           overwrite: true
 

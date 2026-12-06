@@ -3027,23 +3027,30 @@ fn set_toml(document: &mut DocumentMut, path: &[&str], value: toml_edit::Item) -
     Ok(())
 }
 
-fn inject_claude_inbox(socket: &str, token: Option<&str>, text: &str) -> io::Result<()> {
-    let path = socket.strip_prefix("uds:").unwrap_or(socket);
-    let mut conn = crate::sys::connect_local_blocking(path, Duration::from_secs(2))?;
+/* the whole message is ready before the connection opens: Claude Code closes one that has
+not sent a complete first line in time */
+async fn inject_claude_inbox(socket: &str, token: Option<&str>, text: &str) -> io::Result<()> {
+    let mut message = Vec::new();
     if let Some(token) = token.filter(|value| !value.is_empty()) {
-        serde_json::to_writer(&mut conn, &json!({"type": "auth", "token": token}))?;
-        conn.write_all(b"\n")?;
+        serde_json::to_writer(&mut message, &json!({"type": "auth", "token": token}))?;
+        message.push(b'\n');
     }
     serde_json::to_writer(
-        &mut conn,
+        &mut message,
         &json!({"type": "user", "message": {"role": "user", "content": text}}),
     )?;
-    conn.write_all(b"\n")?;
-    Ok(())
+    message.push(b'\n');
+    crate::sys::send_local(claude_inbox_path(socket), message, Duration::from_secs(2)).await
 }
 
 fn claude_inbox_socket() -> Option<String> {
     std::env::var("CLAUDE_CODE_MESSAGING_SOCKET")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+fn claude_inbox_token() -> Option<String> {
+    std::env::var("CLAUDE_CODE_MESSAGING_TOKEN")
         .ok()
         .filter(|value| !value.is_empty())
 }
@@ -3056,7 +3063,11 @@ pub(crate) enum DrainTarget {
 impl DrainTarget {
     fn for_backend(backend: Backend) -> Option<Self> {
         match backend {
-            Backend::ClaudeCode => claude_inbox_socket().map(Self::ClaudeInbox),
+            /* an inbox that insists on the auth line drops a message sent without one after
+            the write went through, so a drainer there would claim what it cannot deliver */
+            Backend::ClaudeCode => claude_inbox_socket()
+                .filter(|_| !crate::sys::INBOX_REQUIRES_AUTH || claude_inbox_token().is_some())
+                .map(Self::ClaudeInbox),
             Backend::Codex => Some(Self::CodexAppServer),
             Backend::Pi | Backend::OpenCode => None,
         }
@@ -3419,7 +3430,11 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     let raw_backend = args.get("backend", Backend::ClaudeCode.as_str());
     let backend = Backend::parse(&raw_backend);
     let Some(target) = backend.and_then(DrainTarget::for_backend) else {
-        if backend == Some(Backend::ClaudeCode) {
+        if backend == Some(Backend::ClaudeCode) && claude_inbox_socket().is_some() {
+            eprintln!(
+                "amesh hook ws: no CLAUDE_CODE_MESSAGING_TOKEN, and the claude-code inbox here takes nothing without it; not draining"
+            );
+        } else if backend == Some(Backend::ClaudeCode) {
             eprintln!(
                 "amesh hook ws: no CLAUDE_CODE_MESSAGING_SOCKET for claude-code; not draining"
             );
@@ -3487,7 +3502,7 @@ fn enqueue_hook_inbound<T>(queued: &mut VecDeque<T>, item: T, warned: &mut bool)
 /* Send in queue order against the session the stream named: a hub
 too old to name one leaves an earlier connection's frames waiting. Ids of the records whose
 injection succeeded come back, and the caller acknowledges them on the socket */
-fn flush_claude_inbox(
+async fn flush_claude_inbox(
     socket: &str,
     token: Option<&str>,
     queued: &mut VecDeque<Queued>,
@@ -3503,7 +3518,7 @@ fn flush_claude_inbox(
             queued.push_front(record);
             return acked;
         }
-        match inject_claude_inbox(socket, token, &record.text) {
+        match inject_claude_inbox(socket, token, &record.text).await {
             Ok(()) => {
                 *inbox_fail = 0;
                 if let Some(id) = record.id {
@@ -3945,10 +3960,10 @@ async fn hook_ws_once(
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
-                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
+                    let token = claude_inbox_token();
                     enqueue_hook_inbound(queued, record, depth_warned);
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
@@ -3989,9 +4004,9 @@ async fn hook_ws_once(
                         eprintln!("amesh hook ws: inbox socket gone, yield");
                         return Ok((true, greeted));
                     }
-                    let token = std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok();
+                    let token = claude_inbox_token();
                     let acked =
-                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail);
+                        flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), &mut inbox_fail).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }

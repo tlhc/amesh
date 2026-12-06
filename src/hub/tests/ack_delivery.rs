@@ -1146,7 +1146,11 @@ async fn a_legacy_link_taken_over_by_an_acknowledger_that_stops_reading_loses_no
 }
 
 /* the greeting carries the session id, so a long one is a frame the tight buffers cannot
-take */
+take. Unix only: Windows takes a whole send of any size on a socket with nothing pending,
+two sends deep, whatever the buffers (measured on windows-latest: an 8 MiB send went through
+whole), so the first frame of a connection cannot be made unwritable there. The deadline is
+the one every later frame meets, and the flood tests above hold it on Windows too */
+#[cfg(unix)]
 #[tokio::test]
 async fn a_peer_whose_greeting_cannot_be_written_is_cut_off() {
     if ran_in_child("a_peer_whose_greeting_cannot_be_written_is_cut_off", "1") {
@@ -1166,7 +1170,8 @@ async fn a_peer_whose_greeting_cannot_be_written_is_cut_off() {
 }
 
 /* a legacy link takes its backlog out of the inbox when it connects, so a greeting it cannot
-write must hand that backlog back */
+write must hand that backlog back; Unix only, for the reason above */
+#[cfg(unix)]
 #[tokio::test]
 async fn a_legacy_peer_whose_greeting_cannot_be_written_keeps_its_backlog() {
     if ran_in_child(

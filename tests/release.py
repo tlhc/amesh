@@ -195,8 +195,37 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, "release_body", return_value="New notes") as body, \
              patch.object(release, "api", return_value=first) as api:
             release.backfill("v0.1.1")
-        body.assert_called_once_with([first], "v0.1.1", sha, require_summary=True)
+        body.assert_called_once_with([first], "v0.1.1", sha, require_summary=True, windows=False)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
+
+    def test_release_notes_offer_the_windows_zip_only_when_the_release_has_it(self):
+        sha = "b" * 40
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "notes", return_value=("Summary.", "摘要。")):
+            with_zip = release.release_body([], "v0.2.0", sha, windows=True)
+            without = release.release_body([], "v0.1.11", sha)
+        english, chinese = with_zip.split("\n\n---\n\n", 1)
+        for section, scope in ((english, "Linux and macOS:"), (chinese, "Linux 和 macOS：")):
+            with self.subTest(scope=scope):
+                self.assertIn(f"{scope}\n\n```sh\n", section)
+                self.assertIn("`amesh-v0.2.0-windows-x86_64.zip`", section)
+                self.assertIn("Windows 10 1803", section)
+        self.assertNotIn("Windows", without)
+
+    def test_backfill_reads_windows_support_from_the_release_assets(self):
+        sha = "b" * 40
+        for name, windows in (("amesh-v0.1.11-linux-x86_64.tar.gz", False),
+                              ("amesh-v0.1.11-windows-x86_64.zip", True)):
+            entry = {"id": 7, "tag_name": "v0.1.11", "draft": False, "prerelease": False,
+                     "body": "Old notes", "assets": [{"name": name}]}
+            with self.subTest(windows=windows), \
+                 patch.object(release, "releases", return_value=[entry]), \
+                 patch.object(release, "tag_target", return_value=sha), \
+                 patch.object(release, "release_body", return_value="New notes") as body, \
+                 patch.object(release, "api", return_value=entry):
+                release.backfill("v0.1.11")
+                body.assert_called_once_with([entry], "v0.1.11", sha, require_summary=True,
+                                             windows=windows)
 
     def test_failed_refresh_preserves_the_published_release_body(self):
         sha = "b" * 40
@@ -262,6 +291,7 @@ class ReleaseTests(unittest.TestCase):
             for os in ("linux", "macos"):
                 for arch in ("x86_64", "arm64"):
                     (directory / f"amesh-{tag}-{os}-{arch}.tar.gz").write_bytes(b"archive")
+            (directory / f"amesh-{tag}-windows-x86_64.zip").write_bytes(b"archive")
             archive = directory / f"amesh-{tag}-linux-x86_64.tar.gz"
 
             def asset(path):
@@ -277,7 +307,7 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(release.subprocess, "run") as git:
                 git.return_value.returncode = 0
                 release.publish(tag, sha, directory)
-            self.assertEqual(github["upload_asset"].call_count, 5)
+            self.assertEqual(github["upload_asset"].call_count, 6)
             github["api"].assert_called_with("releases/7", "PATCH", draft=False, make_latest="false")
 
     def test_missing_asset_digest_is_checked_from_downloaded_bytes(self):

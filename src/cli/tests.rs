@@ -1,12 +1,13 @@
 use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
-use crate::sys::run_with_timeout;
+#[cfg(unix)]
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
-#[test]
-fn inject_claude_inbox_writes_user_frame() {
+#[cfg(unix)]
+#[tokio::test]
+async fn inject_claude_inbox_writes_user_frame() {
     use std::os::unix::net::UnixListener;
     let path = PathBuf::from(format!(
         "/tmp/amesh-in-{}.sock",
@@ -26,7 +27,9 @@ fn inject_claude_inbox_writes_user_frame() {
             line
         }
     });
-    inject_claude_inbox(path.to_str().unwrap(), None, "hello-inbox").unwrap();
+    inject_claude_inbox(path.to_str().unwrap(), None, "hello-inbox")
+        .await
+        .unwrap();
     let line = reader.join().unwrap();
     let frame: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(frame["type"], "user");
@@ -384,16 +387,6 @@ fn drop_inbox_stamp_keeps_a_successor_file() {
 }
 
 #[test]
-fn inject_claude_inbox_connect_times_out() {
-    let err = run_with_timeout(Duration::from_millis(50), || {
-        thread::sleep(Duration::from_secs(2));
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-}
-
-#[test]
 fn cap_log_zeroes_oversize_on_a_live_append_handle() {
     let dir = std::env::temp_dir().join(format!("amesh-logcap-live-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
@@ -645,7 +638,6 @@ fn activity_dir(name: &str) -> PathBuf {
 
 #[test]
 fn hooks_of_one_session_at_once_leave_a_whole_private_record() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = activity_dir("whole");
     let path = dir.join("hook-activity-s.json");
     let gate = std::sync::Arc::new(std::sync::Barrier::new(3));
@@ -675,14 +667,22 @@ fn hooks_of_one_session_at_once_leave_a_whole_private_record() {
     for writer in writers {
         writer.join().unwrap();
     }
-    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    /* the group bits are a POSIX promise; the write itself is cross-platform */
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&path).unwrap().permissions().mode()
+    };
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(torn, 0, "two hooks at once leave one whole record");
-    assert_eq!(
-        mode & 0o077,
-        0,
-        "a permission prompt stays private: {mode:o}"
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "a permission prompt stays private: {mode:o}"
+        );
+    }
 }
 
 #[test]
@@ -744,6 +744,9 @@ fn a_record_without_its_lock_stays_as_it_was() {
     );
 }
 
+/* the routing tests ride the App Server's Unix-domain socket pair, which tokio offers
+only on Unix; the Windows transport runs through the Python acceptance instead */
+#[cfg(unix)]
 mod thread_routing {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
@@ -1274,7 +1277,9 @@ fn a_spawned_drainer_is_told_which_process_spawned_it() {
         .get_envs()
         .find(|(key, _)| *key == DRAINER_PARENT)
         .and_then(|(_, value)| value);
-    let own = std::process::id().to_string();
+    /* the token is the pid on Unix and carries the starter's start time on Windows,
+    so a later process reusing the pid is not mistaken for the starter */
+    let own = crate::sys::starter_token();
     assert_eq!(named, Some(std::ffi::OsStr::new(&own)));
 }
 
@@ -1336,7 +1341,16 @@ fn pi_inbox_sweep_removes_a_settled_name_lock_file_last() {
         dir.join("old-pi.jsonl.owner").exists(),
         "a dry run removes nothing"
     );
-    let sweep = sweep_pi_inbox(&dir, true);
+    /* a child another test forks holds a copy of the lock file's descriptor until it execs,
+    so the lock the dry run just released can still look held for a moment */
+    let mut sweep = sweep_pi_inbox(&dir, true);
+    for _ in 0..50 {
+        if sweep.kept.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        sweep = sweep_pi_inbox(&dir, true);
+    }
     assert!(sweep.kept.is_empty(), "{:?}", sweep.kept);
     assert_eq!(
         sweep.removed,
