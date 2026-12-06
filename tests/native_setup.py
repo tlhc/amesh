@@ -161,8 +161,13 @@ def shell_word(text):
 
 
 def claude_hook(program, subcommand, peer):
-    hook = {"type": "command", "command": program,
-            "args": ["hook", subcommand, "--backend=claude-code", f"--peer-id={peer}"], "timeout": 10}
+    if windows:
+        hook = {"type": "command", "command": program,
+                "args": ["hook", subcommand, "--backend=claude-code", f"--peer-id={peer}"], "timeout": 10}
+    else:
+        hook = {"type": "command",
+                "command": f"{shell_word(program)} hook {subcommand} --backend=claude-code --peer-id={shell_word(peer)}",
+                "timeout": 10}
     if subcommand == "tool":
         hook["async"] = True
     return hook
@@ -206,6 +211,12 @@ def run_codex_hook(line, payload):
     if windows:
         return run(["powershell.exe", "-NoProfile", "-Command", line], payload)
     return run([os.environ.get("SHELL", "/bin/sh"), "-lc", line], payload)
+
+
+def run_claude_hook(handler, payload):
+    if windows:
+        return run([handler.get("command", ""), *handler.get("args", [])], payload)
+    return run(["sh", "-c", handler.get("command", "")], payload)
 
 
 def codex_hook_ran(code, out):
@@ -528,8 +539,8 @@ try:
     claude_session = next((h for h in handlers(read_json(files["claude"]), "SessionStart") if exe in h.get("command", "")), {})
     payload = lambda session: json.dumps({"session_id": session, "cwd": work, "hook_event_name": "SessionStart",
                                           "source": "startup"}).encode()
-    code, _, err = run([claude_session.get("command", exe), *claude_session.get("args", [])], payload("win-claude-session"))
-    check("Claude Code's session hook runs as its program and words", code == 0 and "args" in claude_session,
+    code, out, err = run_claude_hook(claude_session, payload("win-claude-session"))
+    check("Claude Code's session hook runs", codex_hook_ran(code, out),
           f"exit {code}, handler {claude_session}, {err[-300:]}")
     codex_session = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if codex_names(h, exe)), {})
     line = codex_session.get("command", "")
@@ -559,8 +570,8 @@ try:
     check("setup --from keeps each host's form and peer id", not wrong, str(wrong))
     foreign_kept("through setup --from")
     moved_claude = next((h for h in handlers(read_json(files["claude"]), "SessionStart") if moved in h.get("command", "")), {})
-    code, _, err = run([moved_claude.get("command", moved), *moved_claude.get("args", [])], payload("win-claude-moved"))
-    check("the moved Claude hook runs from a path with a space", code == 0,
+    code, out, err = run_claude_hook(moved_claude, payload("win-claude-moved"))
+    check("the moved Claude hook runs from a path with a space", codex_hook_ran(code, out),
           f"exit {code}, handler {moved_claude}, {err[-300:]}")
     moved_codex = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if codex_names(h, moved)), {})
     moved_line = moved_codex.get("command", "")

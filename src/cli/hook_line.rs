@@ -1,7 +1,7 @@
 /* How an amesh hook looks in a host's hooks file: written, recognised, and moved to another
-amesh. A hook is the amesh program and the words after it. Claude Code takes the two apart
-and starts the program itself; Codex takes one line for the platform's shell, so the program
-and the peer id are quoted for that shell. No other file knows this */
+amesh. A hook is the amesh program and the words after it. On Windows Claude Code takes the
+two apart; the other hooks use one line for the platform's shell, with the program and the
+peer id quoted for that shell. No other file knows this */
 use super::*;
 
 /* the words after the program in amesh's hook for one event and host */
@@ -53,11 +53,13 @@ pub(super) fn handler(
     peer_id: Option<&str>,
 ) -> Result<Value> {
     let words = amesh_words(subcommand, backend, peer_id);
-    Ok(if backend == Backend::ClaudeCode {
-        json!({"type": "command", "command": executable, "args": words})
-    } else {
-        json!({"type": "command", "command": line(executable, &words)?})
-    })
+    Ok(
+        if crate::sys::CLAUDE_HOOK_USES_ARGS && backend == Backend::ClaudeCode {
+            json!({"type": "command", "command": executable, "args": words})
+        } else {
+            json!({"type": "command", "command": line(executable, &words)?})
+        },
+    )
 }
 
 /* an error, before setup writes anything, when a hook line could not name this program */

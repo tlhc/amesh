@@ -5774,6 +5774,64 @@ fn a_waiting_hook_holder_exits_when_its_pipe_closes() {
 }
 
 #[test]
+fn claude_hook_runs_when_the_host_uses_only_command() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let setup = sandbox.run(
+        &[
+            "setup",
+            "claude-code",
+            "--home",
+            sandbox.root.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(sandbox.root.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let mut child = isolate_session_env(&mut Command::new("sh"), &sandbox.root)
+        .args(["-c", command])
+        .env("AMESH_BIND", &sandbox.bind)
+        .env("AMESH_TOKEN", "cli-test-token")
+        .env("AMESH_STATE", sandbox.root.join("state.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"session_id": "older-claude", "cwd": sandbox.root})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let response: Value =
+        serde_json::from_slice(&result.stdout).expect("the host must receive hook JSON");
+    assert_eq!(
+        response["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+}
+
+#[test]
 fn installed_hooks_execute_against_the_daemon() {
     let mut sandbox = Sandbox::new();
     /* the pi harness compares primers taken seconds apart, rosters included: the hook peers
@@ -5790,8 +5848,7 @@ fn installed_hooks_execute_against_the_daemon() {
             serde_json::from_slice(&fs::read(sandbox.root.join(path)).unwrap()).unwrap();
         let handler = &config["hooks"]["SessionStart"][0]["hooks"][0];
         let command = handler["command"].as_str().unwrap();
-        /* each host's way: Claude Code starts the program with its words, Codex hands its line
-        to a shell */
+        /* a handler can use either a program with its words or a shell line */
         let mut host = match handler["args"].as_array() {
             Some(args) => {
                 let mut program = Command::new(command);
@@ -11725,10 +11782,11 @@ fn setup_installs_activity_hooks_for_claude_only() {
     let tool = &claude["hooks"]["PostToolUse"][0];
     assert_eq!(tool["matcher"], "*");
     assert_eq!(tool["hooks"][0]["async"], true, "Claude never waits for it");
-    assert_eq!(
-        tool["hooks"][0]["args"],
-        json!(["hook", "tool", "--backend=claude-code"])
-    );
+    assert!(tool["hooks"][0]["args"].is_null());
+    assert!(tool["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" hook tool --backend=claude-code"));
     let codex: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".codex/hooks.json")).unwrap()).unwrap();
     assert!(

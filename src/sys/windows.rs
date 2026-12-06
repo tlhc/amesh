@@ -333,6 +333,8 @@ pub(crate) async fn local_endpoint_alive(path: &Path) -> bool {
 /* Claude Code takes nothing on its inbox pipe here before a valid auth line */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = true;
 
+pub(crate) const CLAUDE_HOOK_USES_ARGS: bool = true;
+
 /* some volumes no longer make short names; the caller checks whether the returned
 spelling can actually be used without quoting */
 pub(crate) fn short_path(path: &str) -> Option<String> {

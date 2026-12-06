@@ -94,6 +94,10 @@ pub(crate) async fn local_endpoint_alive(path: &Path) -> bool {
 /* Claude Code's inbox socket here takes an auth line without insisting on one */
 pub(crate) const INBOX_REQUIRES_AUTH: bool = false;
 
+/* Claude Code here runs a hook's command line through the shell; versions before args support
+ignore an args list and would start amesh with no words */
+pub(crate) const CLAUDE_HOOK_USES_ARGS: bool = false;
+
 /* One word of the line a host hands the shell here to run a hook, sh or the user's login
 shell, quoted so that it reads back as the same text; a POSIX shell can quote any text */
 pub(crate) fn shell_word(text: &str) -> Option<String> {

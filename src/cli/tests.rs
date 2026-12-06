@@ -1501,8 +1501,6 @@ fn only_prompt_handler(path: &Path) -> Value {
     settings["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone()
 }
 
-/* Claude Code takes amesh's hook as the program and its words, which no shell reads on any
-platform; a line an earlier amesh wrote is taken out for it */
 /* a host killed outright leaves its socket file behind: the file proves nothing, only a
 connection a listener answers does */
 #[cfg(unix)]
@@ -1601,25 +1599,46 @@ fn a_claude_code_hook_is_the_program_and_its_words() {
     let earlier = "'/opt/old/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'";
     fs::write(
         &path,
-        json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": earlier}]}]}})
+        json!({"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": earlier}]},
+            {"hooks": [{"type": "command", "command": "/opt/old/amesh", "args": ["hook", "prompt", "--backend=claude-code"]}]}
+        ]}})
             .to_string(),
     )
     .unwrap();
     install_hooks(&path, Backend::ClaudeCode, program, Some("pinned-id")).unwrap();
-    assert_eq!(
-        only_prompt_handler(&path),
+    let pinned = only_prompt_handler(&path);
+    install_hooks(&path, Backend::ClaudeCode, program, None).unwrap();
+    let unpinned = only_prompt_handler(&path);
+    #[cfg(unix)]
+    let expected = [
+        json!({
+            "type": "command",
+            "command": "'/opt/my tools/it'\"'\"'s $HOME/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'",
+            "timeout": 10,
+        }),
+        json!({
+            "type": "command",
+            "command": "'/opt/my tools/it'\"'\"'s $HOME/amesh' hook prompt --backend=claude-code",
+            "timeout": 10,
+        }),
+    ];
+    #[cfg(windows)]
+    let expected = [
         json!({
             "type": "command",
             "command": program,
             "args": ["hook", "prompt", "--backend=claude-code", "--peer-id=pinned-id"],
             "timeout": 10,
-        })
-    );
-    install_hooks(&path, Backend::ClaudeCode, program, None).unwrap();
-    assert_eq!(
-        only_prompt_handler(&path)["args"],
-        json!(["hook", "prompt", "--backend=claude-code"])
-    );
+        }),
+        json!({
+            "type": "command",
+            "command": program,
+            "args": ["hook", "prompt", "--backend=claude-code"],
+            "timeout": 10,
+        }),
+    ];
+    assert_eq!([pinned, unpinned], expected);
     let _ = fs::remove_dir_all(&dir);
 }
 
