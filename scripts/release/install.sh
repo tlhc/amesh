@@ -11,6 +11,12 @@ die() {
     exit 1
 }
 
+release_version() {
+    case $1 in *'
+'*) return 1 ;; esac
+    printf '%s\n' "$1" | LC_ALL=C grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'
+}
+
 action=
 case ${1:-} in
     '') ;;
@@ -21,8 +27,10 @@ case ${1:-} in
     *) die 'use --migrate, --in-place, --keep or --cleanup' ;;
 esac
 [ "$#" -le 1 ] || die 'expected one installation action'
-printf '%s\n' "$tag" | grep -qE '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
-    die 'use install.sh from a GitHub release'
+case $tag in
+    v*) release_version "$target_version" || die 'use install.sh from a GitHub release' ;;
+    *) die 'use install.sh from a GitHub release' ;;
+esac
 case $(uname -s) in Linux) os=linux ;; Darwin) os=macos ;; *) die 'supported systems are Linux and macOS' ;; esac
 case $(uname -m) in
     x86_64|amd64) arch=x86_64 ;;
@@ -103,18 +111,27 @@ find_cargo() {
     esac
 }
 
-formal() {
-    printf '%s\n' "$1" | grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-}
-
 no_newer() {
-    awk -v installed="$1" -v release="$target_version" 'BEGIN {
-        split(installed,a,"."); split(release,b,".")
-        for (i=1;i<=3;i++) {
-            if (length(a[i]) != length(b[i])) exit !(length(a[i]) < length(b[i]))
-            if ("v" a[i] != "v" b[i]) exit !("v" a[i] < "v" b[i])
+    release_version "$1" && release_version "$2" || return 1
+    LC_ALL=C awk -v installed="$1" -v target="$2" '
+        function cmp(x,y) {
+            if (length(x) != length(y)) return length(x) < length(y) ? -1 : 1
+            return "v" x < "v" y ? -1 : ("v" x > "v" y ? 1 : 0)
         }
-    }'
+        function rank(stage) { return stage == "alpha" ? 0 : stage == "beta" ? 1 : stage == "rc" ? 2 : 3 }
+        BEGIN {
+            split(installed,x,"-"); split(target,y,"-")
+            split(x[1],a,"."); split(y[1],b,".")
+            for (i=1;i<=3;i++) {
+                d=cmp(a[i],b[i])
+                if (d) exit (d>0)
+            }
+            split(x[2],a,"."); split(y[2],b,".")
+            r=rank(a[1]); s=rank(b[1])
+            if (r!=s) exit (r>s)
+            if (r==3) exit 0
+            exit (cmp(a[2],b[2])>0)
+        }'
 }
 
 version_of() {
@@ -188,6 +205,19 @@ remaining_references() {
     fi
 }
 
+confirm_cleanup_version() {
+    cargo_version=$(version_of "$old" || :)
+    local_version=$(version_of "$local_bin" || :)
+    if no_newer "$cargo_version" "$local_version"; then return 0; fi
+    if ! ( : </dev/tty ) 2>/dev/null; then
+        die "Cargo amesh ${cargo_version:-with unknown version} preserved; local version is ${local_version:-unknown}."
+    fi
+    printf 'Cargo amesh: %s. Local amesh: %s. Remove the Cargo entry? [y/N] ' \
+        "${cargo_version:-unknown}" "${local_version:-unknown}" >/dev/tty
+    read -r confirm </dev/tty || return 1
+    case $confirm in y|Y) return 0 ;; *) return 1 ;; esac
+}
+
 cleanup_cargo() {
     quiet_clients || die "close the hub and clients that may still use $old, then rerun --cleanup"
     references=$(remaining_references) || die 'could not check references to the old installation'
@@ -255,7 +285,7 @@ fi
 if [ "$action" = cleanup ]; then
     [ -n "$root" ] && [ -x "$local_bin" ] || die 'no Cargo migration to clean up'
     "$cargo_at_destination" && die 'Cargo already manages the target path. Use --in-place to upgrade.'
-    cleanup_cargo
+    if confirm_cleanup_version; then cleanup_cargo; fi
     exit 0
 fi
 
@@ -268,13 +298,13 @@ fi
 
 if [ -n "$root" ] || [ -x "$local_bin" ]; then
     default=
-    if formal "$installed" && no_newer "$installed"; then
+    if no_newer "$installed" "$target_version"; then
         default=1
         if "$cargo_at_destination"; then default=2; fi
     fi
     if [ -n "$root" ] && ! "$cargo_at_destination" && [ -x "$local_bin" ] && [ "$action" != in-place ]; then
         local_version=$(version_of "$local_bin" || :)
-        if ! formal "$local_version" || ! no_newer "$local_version"; then
+        if ! no_newer "$local_version" "$target_version"; then
             printf 'Local amesh at %s also exists, version %s.\n' "$local_bin" "${local_version:-unknown}" >&2
             default=
         fi
@@ -339,7 +369,7 @@ if [ -n "$root" ]; then
         if [ -z "$references" ] && ( : </dev/tty ) 2>/dev/null; then
             printf 'Remove the old Cargo entry %s after all clients are closed? [y/N] ' "$old" >/dev/tty
             read -r remove </dev/tty || remove=
-            case $remove in y|Y) cleanup_cargo; root= ;; esac
+            case $remove in y|Y) if confirm_cleanup_version; then cleanup_cargo; root=; fi ;; esac
         elif [ -n "$references" ]; then
             printf 'Old path still referenced by:\n%s\n' "$references" >&2
         fi

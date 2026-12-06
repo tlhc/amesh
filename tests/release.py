@@ -16,7 +16,7 @@ spec.loader.exec_module(release)
 
 
 class ReleaseTests(unittest.TestCase):
-    def plan(self, paths, bump=False, diverge=False):
+    def plan(self, paths, bump=False, diverge=False, start="0.1.9", to="0.1.10"):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             git = ["git", "-C", directory]
@@ -29,7 +29,7 @@ class ReleaseTests(unittest.TestCase):
                 return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
             manifest = root / "Cargo.toml"
-            manifest.write_text('[package]\nname = "amesh"\nversion = "0.1.9"\n')
+            manifest.write_text(f'[package]\nname = "amesh"\nversion = "{start}"\n')
             initial = commit()
             before = initial
             if diverge:
@@ -42,7 +42,7 @@ class ReleaseTests(unittest.TestCase):
                 file.touch()
                 commit()
             if bump:
-                manifest.write_text('[package]\nname = "amesh"\nversion = "0.1.10"\n')
+                manifest.write_text(f'[package]\nname = "amesh"\nversion = "{to}"\n')
                 commit()
             sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
             previous_directory = pathlib.Path.cwd()
@@ -74,6 +74,39 @@ class ReleaseTests(unittest.TestCase):
     def test_non_fast_forward_push_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "not a fast-forward push"):
             self.plan(["src/main.rs"], bump=True, diverge=True)
+
+    def test_versions_follow_the_shared_order(self):
+        vectors = json.loads((pathlib.Path(__file__).parent / "fixtures/release_versions.json").read_text())
+        ordered = vectors["ascending"]
+        for lower, higher in zip(ordered, ordered[1:]):
+            with self.subTest(lower=lower, higher=higher):
+                self.assertLess(release.version(f"v{lower}"), release.version(f"v{higher}"))
+        for value in ordered:
+            with self.subTest(equal=value):
+                self.assertEqual(release.version(f"v{value}"), release.version(f"v{value}"))
+        for value in vectors["invalid"]:
+            with self.subTest(invalid=value):
+                with self.assertRaisesRegex(ValueError, "Invalid amesh tag"):
+                    release.version(f"v{value}")
+
+    def test_prerelease_pushes_plan_in_release_order(self):
+        for start, to in (("0.1.11", "0.1.12-rc.1"), ("0.1.12-rc.1", "0.1.12-rc.2"),
+                          ("0.1.12-rc.9", "0.1.12-rc.10"), ("0.1.12-alpha.3", "0.1.12-beta.1"),
+                          ("0.1.12-beta.1", "0.1.12-rc.1"), ("0.1.12-rc.2", "0.1.12"),
+                          ("0.1.12", "0.1.13-rc.1")):
+            with self.subTest(start=start, to=to):
+                self.assertEqual(self.plan(["src/main.rs"], bump=True, start=start, to=to), f"v{to}")
+        for start, to in (("0.1.12", "0.1.12-rc.1"), ("0.1.12-rc.2", "0.1.12-rc.1"),
+                          ("0.1.12-beta.1", "0.1.12-alpha.9"), ("0.1.12-rc.1", "0.1.12-rc.1")):
+            with self.subTest(start=start, to=to):
+                with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
+                    self.plan(["src/main.rs"], bump=start != to, start=start, to=to)
+
+    def test_a_prerelease_never_takes_latest(self):
+        self.assertFalse(release.new_latest("v0.1.12-rc.1", "v0.1.11"))
+        self.assertFalse(release.new_latest("v0.1.12-rc.1", None))
+        self.assertTrue(release.new_latest("v0.1.12", "v0.1.11"))
+        self.assertTrue(release.new_latest("v0.1.12", None))
 
     def test_late_release_does_not_take_latest(self):
         self.assertFalse(release.new_latest("v0.1.99", "v0.1.100"))
@@ -266,22 +299,27 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lower_number_on_a_different_history_cannot_publish(self):
         previous, sha = "a" * 40, "b" * 40
-        published = {"tag_name": "v0.1.500", "draft": False, "prerelease": False}
-        with patch.object(release, "run", side_effect=[sha, previous]), \
-             patch.object(release, "tag_target", return_value=None), \
-             patch.object(release, "releases", return_value=[published]), \
-             patch.object(release.subprocess, "run") as git, \
-             patch.object(release, "asset_files", side_effect=AssertionError("unexpected asset preparation")) as assets:
-            git.return_value.returncode = 1
-            with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
-                release.publish("v0.1.3", sha, pathlib.Path("."))
-            git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha, previous])
-            assets.assert_not_called()
+        for newer, prerelease, tag in (("v0.1.500", False, "v0.1.3"), ("v0.1.12-rc.2", True, "v0.1.12-rc.1"),
+                                       ("v0.1.12", False, "v0.1.12-rc.3")):
+            published = {"tag_name": newer, "draft": False, "prerelease": prerelease}
+            with self.subTest(newer=newer, tag=tag), \
+                 patch.object(release, "run", side_effect=[sha, previous]), \
+                 patch.object(release, "tag_target", return_value=None), \
+                 patch.object(release, "releases", return_value=[published]), \
+                 patch.object(release.subprocess, "run") as git, \
+                 patch.object(release, "asset_files",
+                              side_effect=AssertionError("unexpected asset preparation")) as assets:
+                git.return_value.returncode = 1
+                with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
+                    release.publish(tag, sha, pathlib.Path("."))
+                git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha, previous])
+                assets.assert_not_called()
 
     def test_publish_resumes_draft_by_id_and_keeps_newer_latest(self):
         sha = "a" * 40
         tag = "v0.1.99"
-        draft = {"id": 7, "tag_name": tag, "draft": True, "target_commitish": sha, "assets": []}
+        draft = {"id": 7, "tag_name": tag, "draft": True, "prerelease": False,
+                 "target_commitish": sha, "assets": []}
         newer = {"tag_name": "v0.1.100", "draft": False, "prerelease": False}
         with tempfile.TemporaryDirectory() as output, patch.multiple(
             release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
@@ -308,13 +346,97 @@ class ReleaseTests(unittest.TestCase):
                 git.return_value.returncode = 0
                 release.publish(tag, sha, directory)
             self.assertEqual(github["upload_asset"].call_count, 6)
-            github["api"].assert_called_with("releases/7", "PATCH", draft=False, make_latest="false")
+            github["api"].assert_called_with("releases/7", "PATCH", draft=False, prerelease=False,
+                                             make_latest="false")
 
     def test_missing_asset_digest_is_checked_from_downloaded_bytes(self):
         with patch.object(release.subprocess, "check_output", return_value=b"archive") as download:
             digest = release.asset_digest({"id": 42, "digest": None})
         self.assertEqual(digest, "sha256:" + hashlib.sha256(b"archive").hexdigest())
         self.assertTrue(download.call_args.args[0][-1].endswith("/assets/42"))
+
+    def test_a_prerelease_is_published_as_a_prerelease_and_never_latest(self):
+        sha = "a" * 40
+        for tag, earlier, prerelease, latest in (
+            ("v0.1.12-rc.1", [], True, "false"),
+            ("v0.1.12", [{"tag_name": "v0.1.13-rc.1", "draft": False, "prerelease": True}], False, "true"),
+        ):
+            draft = {"id": 9, "tag_name": tag, "draft": True, "prerelease": prerelease,
+                     "target_commitish": sha, "assets": []}
+
+            def api(path, method="GET", **data):
+                if method == "GET":
+                    return {**draft, "prerelease": not prerelease}
+                return draft if method == "POST" else None
+
+            def asset(path):
+                return {"name": path.name, "state": "uploaded",
+                        "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as output, patch.multiple(
+                release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
+                upload_asset=DEFAULT, release_body=DEFAULT
+            ) as github, patch.object(release.subprocess, "run") as git:
+                write_archives(pathlib.Path(output), tag)
+                git.return_value.returncode = 0
+                github["run"].side_effect = [sha, "c" * 40]
+                github["tag_target"].side_effect = [None, None, sha]
+                github["releases"].return_value = earlier
+                github["api"].side_effect = api
+                github["release_body"].return_value = "notes"
+                github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(asset(path))
+                release.publish(tag, sha, pathlib.Path(output))
+                created = [call for call in github["api"].call_args_list if call.args[1:2] == ("POST",)]
+                self.assertEqual(created[0].kwargs["prerelease"], prerelease)
+                github["api"].assert_called_with("releases/9", "PATCH", draft=False,
+                                                 prerelease=prerelease, make_latest=latest)
+
+    def test_the_prerelease_flag_must_match_an_existing_release(self):
+        sha = "a" * 40
+        for tag, flag in (("v0.1.12-rc.1", False), ("v0.1.12", True)):
+            for is_draft in (True, False):
+                entry = {"id": 9, "tag_name": tag, "draft": is_draft, "prerelease": flag,
+                         "target_commitish": sha, "assets": []}
+                with self.subTest(tag=tag, draft=is_draft), patch.multiple(
+                    release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
+                    asset_files=DEFAULT
+                ) as github:
+                    github["run"].return_value = sha
+                    github["tag_target"].return_value = None if is_draft else sha
+                    github["releases"].return_value = [entry]
+                    github["asset_files"].side_effect = AssertionError("unexpected asset preparation")
+                    with self.assertRaisesRegex(ValueError, "prerelease"):
+                        release.publish(tag, sha, pathlib.Path("."))
+                    github["api"].assert_not_called()
+
+    def test_a_prerelease_installs_from_its_own_tag(self):
+        sha = "b" * 40
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "notes", return_value=("Summary.", "摘要。")):
+            pre = release.release_body([], "v0.1.12-rc.1", sha)
+            final = release.release_body([], "v0.1.12", sha)
+        self.assertIn("releases/download/v0.1.12-rc.1/install.sh | sh", pre)
+        self.assertNotIn("releases/latest/download", pre)
+        self.assertIn("releases/latest/download/install.sh | sh", final)
+
+    def test_backfill_regenerates_a_published_prerelease(self):
+        sha = "b" * 40
+        entry = {"id": 7, "tag_name": "v0.1.12-rc.1", "draft": False, "prerelease": True,
+                 "body": "Old notes", "assets": []}
+        with patch.object(release, "releases", return_value=[entry]), \
+             patch.object(release, "tag_target", return_value=sha), \
+             patch.object(release, "release_body", return_value="New notes") as body, \
+             patch.object(release, "api", return_value=entry) as api:
+            release.backfill("v0.1.12-rc.1")
+        body.assert_called_once_with([entry], "v0.1.12-rc.1", sha, require_summary=True, windows=False)
+        api.assert_called_with("releases/7", "PATCH", body="New notes")
+
+
+def write_archives(directory, tag):
+    for os_name in ("linux", "macos"):
+        for arch in ("x86_64", "arm64"):
+            (directory / f"amesh-{tag}-{os_name}-{arch}.tar.gz").write_bytes(b"archive")
+    (directory / f"amesh-{tag}-windows-x86_64.zip").write_bytes(b"archive")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ from urllib.parse import urlencode
 import urllib.request
 
 
-TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
+STAGES = ("alpha", "beta", "rc")
 
 
 def run(*args):
@@ -37,11 +38,17 @@ def version(tag):
     parts = TAG.fullmatch(tag)
     if not parts:
         raise ValueError(f"Invalid amesh tag: {tag}")
-    return tuple(map(int, parts.groups()))
+    major, minor, patch, stage, number = parts.groups()
+    rank = STAGES.index(stage) if stage else len(STAGES)
+    return int(major), int(minor), int(patch), rank, int(number or 0)
+
+
+def prerelease(tag):
+    return version(tag)[3] < len(STAGES)
 
 
 def new_latest(tag, current):
-    return current is None or version(tag) > version(current)
+    return not prerelease(tag) and (current is None or version(tag) > version(current))
 
 
 def is_ancestor(base, end):
@@ -166,9 +173,10 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
          and version(entry["tag_name"]) < version(tag)),
         key=version, reverse=True,
     )
+    source = f"download/{tag}" if prerelease(tag) else "latest/download"
     command = (
         "```sh\n"
-        f"curl -fsSL https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/install.sh | sh\n"
+        f"curl -fsSL https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/{source}/install.sh | sh\n"
         "```"
     )
     base = None
@@ -270,6 +278,8 @@ def publish(tag, sha, directory):
     matches = [entry for entry in entries if entry["tag_name"] == tag]
     if len(matches) > 1:
         raise ValueError(f"Multiple releases found for {tag}")
+    if matches and matches[0]["prerelease"] != prerelease(tag):
+        raise ValueError(f"Existing {tag} release has the wrong prerelease flag")
     target = tag_target(tag)
     if target and target != sha:
         raise ValueError(f"{tag} already points to {target}")
@@ -277,9 +287,8 @@ def publish(tag, sha, directory):
         if target != sha:
             raise ValueError(f"Published {tag} has no matching tag")
         return
-    published = [entry["tag_name"] for entry in entries
-                 if not entry["draft"] and not entry["prerelease"] and TAG.fullmatch(entry["tag_name"])]
-    for previous in published:
+    published = [entry for entry in entries if not entry["draft"] and TAG.fullmatch(entry["tag_name"])]
+    for previous in (entry["tag_name"] for entry in published):
         if version(previous) <= version(tag):
             continue
         base = run("git", "rev-list", "-n", "1", f"refs/tags/{previous}")
@@ -292,7 +301,8 @@ def publish(tag, sha, directory):
             raise ValueError(f"Draft {tag} points to another commit")
     else:
         draft = api("releases", "POST", tag_name=tag, target_commitish=sha,
-                    name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True)
+                    name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True,
+                    prerelease=prerelease(tag))
     for path in files:
         digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
         matching = [asset for asset in draft["assets"] if asset["name"] == path.name]
@@ -307,10 +317,10 @@ def publish(tag, sha, directory):
               if asset["state"] == "uploaded"}
     if actual != expected or not ready["draft"]:
         raise ValueError(f"{tag}: draft assets do not match verified build files")
-    latest = max(published, key=version, default=None)
+    latest = max((entry["tag_name"] for entry in published if not entry["prerelease"]), key=version, default=None)
     if tag_target(tag) not in (None, sha):
         raise ValueError(f"{tag} changed while preparing the draft")
-    api(f"releases/{draft['id']}", "PATCH", draft=False,
+    api(f"releases/{draft['id']}", "PATCH", draft=False, prerelease=prerelease(tag),
         make_latest="true" if new_latest(tag, latest) else "false")
     if tag_target(tag) != sha:
         raise ValueError(f"Published {tag} does not point to {sha}")
@@ -320,7 +330,7 @@ def backfill(tag):
     version(tag)
     entries = releases()
     matches = [entry for entry in entries if entry["tag_name"] == tag
-               and not entry["draft"] and not entry["prerelease"]]
+               and not entry["draft"] and entry["prerelease"] == prerelease(tag)]
     sha = tag_target(tag)
     if len(matches) != 1 or not sha:
         raise ValueError(f"Expected one published release and a Git tag for {tag}")
