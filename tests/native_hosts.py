@@ -1264,6 +1264,14 @@ def codex_session():
                 'requires_openai_auth = false\nsupports_websockets = false\n')
     code, _, err = run([exe, "setup", "codex", "--peer-id", "l2-codex"], env)
     check("codex: amesh setup succeeds", code == 0, err[-300:])
+    config_path = os.path.join(codex_home, "config.toml")
+    with open(config_path, encoding="utf-8") as f:
+        config = f.read()
+    section = "[mcp_servers.amesh]\n"
+    assert section in config
+    # The first exec round needs the host to await MCP startup before sampling.
+    with open(config_path, "w", encoding="utf-8") as f:
+        f.write(config.replace(section, section + "required = true\n", 1))
     # exec has no one to approve an MCP call and cancels it, so the amesh tools the script
     # calls are approved up front, and nothing else
     with open(os.path.join(codex_home, "config.toml"), "a", encoding="utf-8") as f:
