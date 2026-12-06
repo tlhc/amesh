@@ -244,3 +244,67 @@ fn a_later_nonparent_process_token_may_be_alive() {
     assert!(child.wait().unwrap().success(), "{rest}");
     assert!(!super::token_may_be_alive(&token), "{token}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_send_allows_progress_beyond_the_timeout() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+
+    let path = PathBuf::from(format!(
+        "/tmp/amesh-send-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let message = vec![b'x'; 1024 * 1024];
+    let limit = Duration::from_millis(300);
+    let reader = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let read = conn.read_exact(&mut buf).await;
+            match read {
+                Ok(_) => received.extend_from_slice(&buf),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        received
+    });
+    let started = Instant::now();
+    let result = super::send_local(&path, message.clone(), limit).await;
+    fs::remove_file(path).unwrap();
+    result.unwrap();
+    assert!(
+        started.elapsed() > limit,
+        "the sender was backpressured past the limit"
+    );
+    assert_eq!(reader.await.unwrap(), message);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_send_times_out_when_the_reader_stalls() {
+    use std::time::Duration;
+
+    let path = PathBuf::from(format!(
+        "/tmp/amesh-send-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let limit = Duration::from_millis(300);
+    let send = super::send_local(&path, vec![b'x'; 1024 * 1024], limit);
+    let receive = async {
+        let (conn, _) = listener.accept().await.unwrap();
+        conn
+    };
+    let (result, _conn) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+}

@@ -56,13 +56,21 @@ pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
 /* one whole message to a local host, sent once the kernel has taken all of it */
 pub(crate) async fn send_local(path: &Path, message: Vec<u8>, limit: Duration) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let send = async {
-        let mut conn = connect_local(path).await?;
-        conn.write_all(&message).await
-    };
-    tokio::time::timeout(limit, send)
+    let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "the local host took too long");
+    let mut conn = tokio::time::timeout(limit, connect_local(path))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the local host took too long"))?
+        .map_err(timed_out)??;
+    let mut remaining = message.as_slice();
+    while !remaining.is_empty() {
+        let written = tokio::time::timeout(limit, conn.write(remaining))
+            .await
+            .map_err(timed_out)??;
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        remaining = &remaining[written..];
+    }
+    Ok(())
 }
 
 /* whether anything is at the name a local endpoint goes by */
