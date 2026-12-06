@@ -60,7 +60,8 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIsNone(self.plan([path]))
 
     def test_product_push_requires_version_bump(self):
-        for path in ("src/cli/pi_hook.js", "scripts/release/install.sh", "Cargo.lock", "build.rs"):
+        for path in ("src/cli/pi_hook.js", "scripts/release/install.sh", "scripts/release/install.ps1",
+                     "Cargo.lock", "build.rs"):
             with self.subTest(path=path):
                 with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
                     self.plan([path])
@@ -231,7 +232,7 @@ class ReleaseTests(unittest.TestCase):
         body.assert_called_once_with([first], "v0.1.1", sha, require_summary=True, windows=False)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
 
-    def test_release_notes_offer_the_windows_zip_only_when_the_release_has_it(self):
+    def test_release_notes_offer_the_windows_installer_only_when_the_release_has_it(self):
         sha = "b" * 40
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
              patch.object(release, "notes", return_value=("Summary.", "摘要。")):
@@ -241,7 +242,9 @@ class ReleaseTests(unittest.TestCase):
         for section, scope in ((english, "Linux and macOS:"), (chinese, "Linux 和 macOS：")):
             with self.subTest(scope=scope):
                 self.assertIn(f"{scope}\n\n```sh\n", section)
-                self.assertIn("`amesh-v0.2.0-windows-x86_64.zip`", section)
+                self.assertIn('```powershell\npowershell -NoProfile -ExecutionPolicy Bypass -c '
+                              '"irm https://github.com/tlhc/amesh/releases/latest/download/install.ps1 | iex"\n```',
+                              section)
                 self.assertIn("Windows 10 1803", section)
         self.assertNotIn("Windows", without)
 
@@ -345,9 +348,21 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(release.subprocess, "run") as git:
                 git.return_value.returncode = 0
                 release.publish(tag, sha, directory)
-            self.assertEqual(github["upload_asset"].call_count, 6)
+            self.assertEqual(github["upload_asset"].call_count, 7)
             github["api"].assert_called_with("releases/7", "PATCH", draft=False, prerelease=False,
                                              make_latest="false")
+
+    def test_release_assets_carry_both_installers_for_their_tag(self):
+        with tempfile.TemporaryDirectory() as output:
+            directory = pathlib.Path(output)
+            write_archives(directory, "v0.1.12-rc.1")
+            files = release.asset_files("v0.1.12-rc.1", directory)
+            scripts = {path.name: path.read_text() for path in files if path.name.startswith("install.")}
+        self.assertEqual(sorted(scripts), ["install.ps1", "install.sh"])
+        for name, text in scripts.items():
+            with self.subTest(name=name):
+                self.assertIn("v0.1.12-rc.1", text)
+                self.assertNotIn("@AMESH_RELEASE_TAG@", text)
 
     def test_missing_asset_digest_is_checked_from_downloaded_bytes(self):
         with patch.object(release.subprocess, "check_output", return_value=b"archive") as download:
@@ -413,9 +428,10 @@ class ReleaseTests(unittest.TestCase):
         sha = "b" * 40
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
              patch.object(release, "notes", return_value=("Summary.", "摘要。")):
-            pre = release.release_body([], "v0.1.12-rc.1", sha)
-            final = release.release_body([], "v0.1.12", sha)
+            pre = release.release_body([], "v0.1.12-rc.1", sha, windows=True)
+            final = release.release_body([], "v0.1.12", sha, windows=True)
         self.assertIn("releases/download/v0.1.12-rc.1/install.sh | sh", pre)
+        self.assertIn("releases/download/v0.1.12-rc.1/install.ps1 | iex", pre)
         self.assertNotIn("releases/latest/download", pre)
         self.assertIn("releases/latest/download/install.sh | sh", final)
 

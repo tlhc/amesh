@@ -66,7 +66,7 @@ def plan_release(before, sha):
         raise ValueError("This is not a fast-forward push to main; cannot plan the release")
     paths = run("git", "diff", "--name-only", "--no-renames", "-z", before, sha, "--").split("\0")
     product_changed = any(
-        path in {"Cargo.toml", "Cargo.lock", "build.rs", "scripts/release/install.sh"}
+        path in {"Cargo.toml", "Cargo.lock", "build.rs", "scripts/release/install.sh", "scripts/release/install.ps1"}
         or (path.startswith("src/") and "tests" not in path.split("/") and not path.endswith("/tests.rs"))
         for path in paths
     )
@@ -174,11 +174,8 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
         key=version, reverse=True,
     )
     source = f"download/{tag}" if prerelease(tag) else "latest/download"
-    command = (
-        "```sh\n"
-        f"curl -fsSL https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/{source}/install.sh | sh\n"
-        "```"
-    )
+    releases = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/{source}"
+    command = f"```sh\ncurl -fsSL {releases}/install.sh | sh\n```"
     base = None
     for previous in older:
         candidate = run("git", "rev-list", "-n", "1", f"refs/tags/{previous}")
@@ -187,10 +184,10 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
             break
     english, chinese = notes(base, sha, require_summary=require_summary)
     if windows:
-        archive = f"`amesh-{tag}-windows-x86_64.zip`"
+        powershell = f'```powershell\npowershell -NoProfile -ExecutionPolicy Bypass -c "irm {releases}/install.ps1 | iex"\n```'
         english_install = (
             f"Linux and macOS:\n\n{command}\n\n"
-            f"Windows: download {archive} below and extract `amesh.exe`.\n\n"
+            f"Windows (PowerShell):\n\n{powershell}\n\n"
             "Linux x86_64 and arm64 (glibc 2.35 baseline), macOS 15+ x86_64 and arm64, "
             "Windows 10 1803+ x86_64.\n\n"
             "Existing Cargo installs on Linux and macOS can migrate, upgrade in place, "
@@ -198,7 +195,7 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
         )
         chinese_install = (
             f"Linux 和 macOS：\n\n{command}\n\n"
-            f"Windows：下载本页的 {archive}，解压出 `amesh.exe`。\n\n"
+            f"Windows（PowerShell）：\n\n{powershell}\n\n"
             "支持 Linux x86_64 和 arm64（glibc 2.35 基线）、macOS 15 及以上版本的 x86_64 和 arm64，"
             "以及 Windows 10 1803 及以上版本的 x86_64。\n\n"
             "在 Linux 和 macOS 上，已有 Cargo 安装可选择迁移、原位升级或保持现状。"
@@ -260,14 +257,14 @@ def asset_files(tag, directory):
     for archive in archives:
         if not archive.is_file() or not archive.stat().st_size:
             raise ValueError(f"Missing build artifact: {archive}")
-    script = directory / "install.sh"
-    source = Path(__file__).with_name("install.sh").read_text()
-    script.write_text(source.replace("@AMESH_RELEASE_TAG@", tag))
+    scripts = [directory / "install.sh", directory / "install.ps1"]
+    for script in scripts:
+        script.write_text(Path(__file__).with_name(script.name).read_text().replace("@AMESH_RELEASE_TAG@", tag))
     checksum = directory / "SHA256SUMS"
     checksum.write_text("".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in archives
     ))
-    return [*archives, script, checksum]
+    return [*archives, *scripts, checksum]
 
 
 def publish(tag, sha, directory):

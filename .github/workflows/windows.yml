@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 40
     env:
       AMESH_EXE: ${{ inputs.archive && 'release\amesh.exe' || 'target\debug\amesh.exe' }}
+      AMESH_ARCHIVE: ${{ inputs.archive }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -49,6 +50,17 @@ jobs:
       - name: Smoke run of amesh.exe
         timeout-minutes: 5
         run: python tests/native_smoke.py $env:AMESH_EXE
+      - name: Install and upgrade acceptance
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          if ($env:AMESH_ARCHIVE) {
+            $zip = Get-ChildItem archive -Filter *.zip | Select-Object -First 1
+            python tests/install_windows.py $env:AMESH_EXE --archive $zip.FullName
+          } else {
+            python tests/install_windows.py $env:AMESH_EXE
+          }
       - name: Claude Code inbox acceptance
         if: ${{ !cancelled() }}
         timeout-minutes: 10
