@@ -110,8 +110,15 @@ jobs:
     with:
       archive: windows-x86_64
 
+  unix-acceptance:
+    needs: [plan, build]
+    if: needs.plan.outputs.tag != ''
+    uses: ./.github/workflows/unix-native.yml
+    with:
+      release_tag: ${{ needs.plan.outputs.tag }}
+
   publish:
-    needs: [plan, build, windows-acceptance]
+    needs: [plan, build, windows-acceptance, unix-acceptance]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -331,6 +331,11 @@ def listening_pid(address=None):
 
 def program_of(pid):
     """the program file a process runs"""
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
     if windows:
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -356,6 +361,12 @@ def same_file(a, b):
     """one file under two spellings: the runner's TEMP is an 8.3 short name and macOS's /var is
     a link, while a process reports the long, resolved path"""
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+if sys.platform.startswith("linux"):
+    own_program = program_of(str(os.getpid()))
+    check("the running process is identified by its executable path",
+          same_file(own_program or "", sys.executable), f"got {own_program!r}, expected {sys.executable!r}")
 
 
 def answers(address):
