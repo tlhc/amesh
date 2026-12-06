@@ -1642,6 +1642,57 @@ fn a_claude_code_hook_is_the_program_and_its_words() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn upgrade_claude_args_hook(in_place: bool, pinned: bool) {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-upgrade-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let old = "/old dir/amesh";
+    let new = if in_place { old } else { "/new dir/amesh" };
+    let mut words = vec!["hook", "prompt", "--backend=claude-code"];
+    if pinned {
+        words.push("--peer-id=pinned-id");
+    }
+    let original = json!({"type": "command", "command": old, "args": words,
+                          "timeout": 17, "async": true, "custom": "preserved"});
+    let foreign = json!({"type": "command", "command": "/other/amesh", "args": words});
+    fs::write(
+        &path,
+        json!({"hooks": {"UserPromptSubmit": [{"hooks": [original, foreign]}]}}).to_string(),
+    )
+    .unwrap();
+    setup_update::update_hooks(&path, None, Backend::ClaudeCode, new, &|program| {
+        program == old
+    })
+    .unwrap();
+    let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let handlers = &settings["hooks"]["UserPromptSubmit"][0]["hooks"];
+    #[cfg(unix)]
+    let expected = json!({"type": "command", "command": format!("'{new}' hook prompt --backend=claude-code{}", if pinned { " --peer-id='pinned-id'" } else { "" }),
+                          "timeout": 17, "async": true, "custom": "preserved"});
+    #[cfg(windows)]
+    let expected = json!({"type": "command", "command": new, "args": words,
+                          "timeout": 17, "async": true, "custom": "preserved"});
+    assert_eq!(handlers, &json!([expected, foreign]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_args_upgrade_in_place_pinned() {
+    upgrade_claude_args_hook(true, true);
+}
+#[test]
+fn claude_args_upgrade_in_place_unpinned() {
+    upgrade_claude_args_hook(true, false);
+}
+#[test]
+fn claude_args_upgrade_moved_pinned() {
+    upgrade_claude_args_hook(false, true);
+}
+#[test]
+fn claude_args_upgrade_moved_unpinned() {
+    upgrade_claude_args_hook(false, false);
+}
+
 /* Codex takes one line and hands it to the session's shell. On Windows a path that
 cannot be bare uses PowerShell's call operator. Pinned word for word, since Codex trusts
 a hook by a hash of this line */

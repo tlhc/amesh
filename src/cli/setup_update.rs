@@ -208,6 +208,11 @@ pub(super) fn update_hooks(
                             continue;
                         };
                         handler["command"] = json!(replacement);
+                        if backend == Backend::ClaudeCode && !crate::sys::CLAUDE_HOOK_USES_ARGS {
+                            if let Some(handler) = handler.as_object_mut() {
+                                handler.remove("args");
+                            }
+                        }
                         hooks_changed = true;
                         touched = true;
                         moved[handler_index] = true;

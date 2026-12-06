@@ -158,10 +158,7 @@ pub(super) fn is_amesh(handler: &Value, subcommand: &str, backend: Backend) -> b
     amesh_program(handler, subcommand, backend).is_some()
 }
 
-/* The command a handler runs from now on, when it is amesh's hook for this event as the amesh
-that `owned` names wrote it, and `executable` is another program: the same form and words with
-the program changed. A line is written anew for the platform's shell, which on Unix gives back
-the line every amesh has written, word for word */
+/* The command a handler runs after an owned hook moves to this executable. */
 pub(super) fn moved(
     handler: &Value,
     subcommand: &str,
@@ -175,7 +172,7 @@ pub(super) fn moved(
     if !owned(&program) || !fits(&words, subcommand, backend) {
         return Ok(None);
     }
-    let replacement = if handler.get("args").is_some() {
+    let replacement = if handler.get("args").is_some() && crate::sys::CLAUDE_HOOK_USES_ARGS {
         executable.to_owned()
     } else {
         line(executable, &words)?

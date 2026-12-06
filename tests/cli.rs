@@ -363,10 +363,8 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     );
 }
 
-/* setup --from moves a hook Claude Code takes as program and words by its program alone:
-the words, the timeout and every other field stay, and another program's hook stays whole */
 #[test]
-fn setup_from_moves_an_exec_form_hook_by_its_program_alone() {
+fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
     let new = root.join("new/amesh");
@@ -407,9 +405,11 @@ fn setup_from_moves_an_exec_form_hook_by_its_program_alone() {
     let new = new.to_str().unwrap();
     assert_eq!(
         after["hooks"]["UserPromptSubmit"][0]["hooks"],
-        json!([handler(new, &prompt), handler("/other/amesh", &prompt)])
+        json!([{"type": "command", "command": format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"), "timeout": 10},
+               handler("/other/amesh", &prompt)])
     );
-    tool["command"] = json!(new);
+    tool.as_object_mut().unwrap().remove("args");
+    tool["command"] = json!(format!("'{new}' hook tool --backend=claude-code"));
     assert_eq!(
         after["hooks"]["PostToolUse"],
         json!([{"matcher": "*", "hooks": [tool]}])
