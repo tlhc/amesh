@@ -53,7 +53,9 @@ pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
 }
 
-/* one whole message to a local host, sent once the kernel has taken all of it */
+/* one whole message to a local host, sent once the kernel has taken all of it. `limit`
+bounds connecting and each wait for a write to make progress, so the whole send may take
+longer than `limit` while every write makes progress within it */
 pub(crate) async fn send_local(path: &Path, message: Vec<u8>, limit: Duration) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "the local host took too long");

@@ -1591,7 +1591,7 @@ async fn a_write_that_lands_restarts_the_unanswered_span() {
 }
 
 #[test]
-fn a_claude_code_hook_is_the_program_and_its_words() {
+fn a_claude_code_hook_has_the_form_this_platform_writes() {
     let dir = std::env::temp_dir().join(format!("amesh-hook-exec-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
@@ -1855,7 +1855,7 @@ fn a_legacy_cmd_codex_hook_moves_to_the_new_shell_form() {
     .unwrap()
     .unwrap();
     assert_eq!(
-        moved,
+        moved["command"],
         r"C:\bin\amesh.exe hook session --backend=codex --peer-id=peer-1"
     );
 }
@@ -1874,7 +1874,6 @@ fn powershell_codex_hook_round_trips_through_ownership_and_move() {
     let moved = hook_line::moved(&handler, "session", Backend::Codex, |path| path == old, new)
         .unwrap()
         .unwrap();
-    let moved = json!({ "type": "command", "command": moved });
     assert_eq!(
         hook_line::amesh_program(&moved, "session", Backend::Codex).as_deref(),
         Some(new)
@@ -1917,7 +1916,6 @@ fn a_short_codex_program_still_names_the_old_executable_when_moved() {
         )
         .unwrap()
         .unwrap();
-        let moved = json!({ "type": "command", "command": moved });
         let new_name = hook_line::amesh_program(&moved, "session", Backend::Codex).unwrap();
         assert_eq!(
             crate::sys::canonical(new_name).unwrap(),

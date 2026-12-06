@@ -202,17 +202,12 @@ pub(super) fn update_hooks(
                 let mut moved = vec![false; group["hooks"].as_array().map_or(0, Vec::len)];
                 if let Some(handlers) = group["hooks"].as_array_mut() {
                     for (handler_index, handler) in handlers.iter_mut().enumerate() {
-                        let Some(replacement) =
+                        let Some(next) =
                             hook_line::moved(handler, subcommand, backend, owned, executable)?
                         else {
                             continue;
                         };
-                        handler["command"] = json!(replacement);
-                        if backend == Backend::ClaudeCode && !crate::sys::CLAUDE_HOOK_USES_ARGS {
-                            if let Some(handler) = handler.as_object_mut() {
-                                handler.remove("args");
-                            }
-                        }
+                        *handler = next;
                         hooks_changed = true;
                         touched = true;
                         moved[handler_index] = true;

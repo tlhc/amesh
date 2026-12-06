@@ -1,7 +1,8 @@
 /* How an amesh hook looks in a host's hooks file: written, recognised, and moved to another
-amesh. A hook is the amesh program and the words after it. On Windows Claude Code takes the
-two apart; the other hooks use one line for the platform's shell, with the program and the
-peer id quoted for that shell. No other file knows this */
+amesh. A hook is the amesh program and the words after it. Claude Code takes the two apart
+where crate::sys::CLAUDE_HOOK_USES_ARGS says so; every other hook is one line for the
+platform's shell, with the program and the peer id quoted for that shell. No other file
+knows this */
 use super::*;
 
 /* the words after the program in amesh's hook for one event and host */
@@ -158,24 +159,31 @@ pub(super) fn is_amesh(handler: &Value, subcommand: &str, backend: Backend) -> b
     amesh_program(handler, subcommand, backend).is_some()
 }
 
-/* The command a handler runs after an owned hook moves to this executable. */
+/* The handler an owned hook becomes when it moves to this executable, its other fields kept:
+a shell line stays a shell line, and the program-and-words form stays where Claude Code takes
+it (crate::sys::CLAUDE_HOOK_USES_ARGS) and becomes the shell line elsewhere. None when it is
+not amesh's hook for this event as `owned` names it, or is that handler already */
 pub(super) fn moved(
     handler: &Value,
     subcommand: &str,
     backend: Backend,
     owned: impl Fn(&str) -> bool,
     executable: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Value>> {
     let Some((program, words)) = parts(handler, backend) else {
         return Ok(None);
     };
     if !owned(&program) || !fits(&words, subcommand, backend) {
         return Ok(None);
     }
-    let replacement = if handler.get("args").is_some() && crate::sys::CLAUDE_HOOK_USES_ARGS {
-        executable.to_owned()
+    let mut next = handler.clone();
+    if handler.get("args").is_some() && crate::sys::CLAUDE_HOOK_USES_ARGS {
+        next["command"] = json!(executable);
     } else {
-        line(executable, &words)?
-    };
-    Ok((handler["command"] != replacement.as_str()).then_some(replacement))
+        next["command"] = json!(line(executable, &words)?);
+        if let Some(fields) = next.as_object_mut() {
+            fields.remove("args");
+        }
+    }
+    Ok((next != *handler).then_some(next))
 }

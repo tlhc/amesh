@@ -6,15 +6,16 @@ The run copies the binary into a directory whose name holds a space and Chinese 
 gives setup a home of its own with --home and the hub the same home, and checks what a user
 relies on:
 - setup twice and uninstall once leave 1, 1 and 0 entries naming amesh in each host's hooks
-  and MCP config, in the form the host takes: Claude Code the program and its words apart,
-  Codex one line for its session shell (PowerShell on Windows, sh elsewhere);
+  and MCP config, in the form this platform writes: Claude Code the program and its words
+  apart on Windows and one shell line elsewhere, Codex one line for its session shell
+  (PowerShell on Windows, sh elsewhere);
 - entries that are not amesh's stay as they were, among them hooks whose program is amesh.cmd
   with amesh's very words;
 - each installed session hook runs the way its host runs it, Claude Code starting the program
-  with its words and Codex handing the line to PowerShell ($SHELL -lc elsewhere): it exits 0
-  and the hub lists its peer;
-- setup --from moves every entry to another copy of amesh in the same form, and the trust it
-  keeps for each Codex hook is the trust a fresh setup from that copy writes;
+  with its words on Windows and handing its line to the shell elsewhere, Codex handing the
+  line to PowerShell ($SHELL -lc elsewhere): it exits 0 and the hub lists its peer;
+- setup --from moves every freshly installed entry to another copy of amesh in the same form,
+  and the trust it keeps for each Codex hook is the trust a fresh setup from that copy writes;
 - on Windows, paths that need quoting (including characters cmd.exe would expand) are accepted
   by the PowerShell hook; a bare line also runs in cmd.exe;
 - a real Codex (hooks/list over its app-server) trusts amesh's hooks after setup, and keeps a
