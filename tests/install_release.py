@@ -41,19 +41,32 @@ def compare_versions(command, *args):
 
 
 def previous_platform_release(entries, target, os_name, arch):
-    """The newest published version before the target with an archive for this platform."""
+    """The latest earlier formal release, or the latest earlier release with this platform."""
     previous = None
+    earlier = False
+    formal = "-" not in target
+    has_archive = False
     for entry in entries:
         tag = entry.get("tag_name", "")
         if entry.get("draft") or not tag.startswith("v") or tag == target:
             continue
         if not compare_versions('no_newer "$1" "$2"', tag[1:], target[1:]):
             continue
+        earlier = True
+        if formal and "-" in tag:
+            continue
         name = f"amesh-{tag}-{os_name}-{arch}.tar.gz"
-        if not any(asset.get("name") == name for asset in entry.get("assets", [])):
+        available = any(asset.get("name") == name for asset in entry.get("assets", []))
+        if not formal and not available:
             continue
         if previous is None or compare_versions('no_newer "$1" "$2"', previous[1:], tag[1:]):
             previous = tag
+            has_archive = available
+    if earlier and previous is None:
+        kind = "formal release" if formal else "release"
+        raise ValueError(f"earlier published releases exist, but no eligible {kind} has an archive for {os_name}-{arch}")
+    if previous is not None and not has_archive:
+        raise ValueError(f"earlier formal release {previous} has no archive for {os_name}-{arch}")
     return previous
 
 
@@ -65,18 +78,42 @@ def verify_historical_archive(archive, checksums):
 
 
 class HistoricalReleaseTests(unittest.TestCase):
-    def test_previous_release_is_the_newest_older_one_with_the_platform(self):
-        def entry(tag, platform="macos-arm64", draft=False):
-            return {"tag_name": tag, "draft": draft, "assets": [{"name": f"amesh-{tag}-{platform}.tar.gz"}]}
-        releases = [entry("v0.1.12-rc.10", draft=True), entry("v0.1.12-rc.2"),
-                    entry("v0.1.11"), entry("v0.1.12-rc.9", platform="linux-arm64"),
-                    entry("v0.1.12-rc.3"), entry("v0.1.12"), entry("v0.1.12-dev")]
-        for target, os_name, arch, expected in (
-                ("v0.1.12", "macos", "arm64", "v0.1.12-rc.3"),
-                ("v0.1.12-rc.2", "macos", "arm64", "v0.1.11"),
-                ("v0.1.12", "linux", "x86_64", None)):
-            with self.subTest(target=target, platform=f"{os_name}-{arch}"):
-                self.assertEqual(previous_platform_release(releases, target, os_name, arch), expected)
+    @staticmethod
+    def entry(tag, platform="macos-arm64", draft=False):
+        return {"tag_name": tag, "draft": draft, "assets": [{"name": f"amesh-{tag}-{platform}.tar.gz"}]}
+
+    def test_no_earlier_published_release_returns_none(self):
+        for releases in ([], [self.entry("v0.1.11", draft=True)], [self.entry("v0.1.12")],
+                         [self.entry("v0.1.11-dev")]):
+            with self.subTest(releases=releases):
+                self.assertIsNone(previous_platform_release(releases, "v0.1.12-rc.1", "macos", "arm64"))
+
+    def test_earlier_release_without_platform_archive_fails(self):
+        with self.assertRaisesRegex(ValueError, "earlier.*macos-arm64"):
+            previous_platform_release([self.entry("v0.1.11", "linux-arm64")], "v0.1.12", "macos", "arm64")
+
+    def test_formal_target_uses_the_newest_earlier_formal_release(self):
+        releases = [self.entry("v0.1.10"), self.entry("v0.1.11"), self.entry("v0.1.12-rc.3")]
+        self.assertEqual(previous_platform_release(releases, "v0.1.12", "macos", "arm64"), "v0.1.11")
+
+    def test_formal_target_requires_the_newest_formal_release_for_the_platform(self):
+        releases = [self.entry("v0.1.10"), self.entry("v0.1.11", "linux-arm64")]
+        with self.assertRaisesRegex(ValueError, "v0.1.11.*macos-arm64"):
+            previous_platform_release(releases, "v0.1.12", "macos", "arm64")
+
+    def test_prerelease_target_uses_the_newest_earlier_release(self):
+        releases = [self.entry("v0.1.12-rc.10", draft=True), self.entry("v0.1.12-rc.3"),
+                    self.entry("v0.1.11"), self.entry("v0.1.12-rc.2"),
+                    self.entry("v0.1.12"), self.entry("v0.1.12-dev")]
+        self.assertEqual(previous_platform_release(releases, "v0.1.12-rc.4", "macos", "arm64"), "v0.1.12-rc.3")
+
+    def test_prerelease_target_keeps_platform_fallback(self):
+        releases = [self.entry("v0.1.12-rc.2"), self.entry("v0.1.12-rc.3", "linux-arm64")]
+        self.assertEqual(previous_platform_release(releases, "v0.1.12-rc.4", "macos", "arm64"), "v0.1.12-rc.2")
+
+    def test_formal_target_with_only_earlier_prereleases_fails(self):
+        with self.assertRaisesRegex(ValueError, "earlier.*macos-arm64"):
+            previous_platform_release([self.entry("v0.1.12-rc.1")], "v0.1.12", "macos", "arm64")
 
     def test_historical_archive_requires_one_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -516,7 +553,7 @@ class InstallReleaseTests(unittest.TestCase):
         tag = previous_platform_release([entry for page in pages for entry in page],
                                         self.tag, self.target_os, self.arch)
         if tag is None:
-            reason = f"no earlier published release for {self.target_os}-{self.arch}"
+            reason = "no earlier published release"
             print(f"historical upgrade skipped: {reason}", flush=True)
             self.skipTest(reason)
         print(f"historical upgrade: {tag} -> {self.tag} ({self.target_os}-{self.arch})", flush=True)
