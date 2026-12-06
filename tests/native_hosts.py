@@ -3161,9 +3161,9 @@ def hub_lifetime_session(graceful=False):
     """WP7: the hub a host's own amesh component starts outlives that host. Each host runs in a
     profile of its own with no hub running, its component starts one, and after the host's end
     the same pid and epoch still answer: a hub caught in the host's process tree or job would go
-    with it. Codex on Windows starts its MCP servers in a job that refuses breakaway, so the hub
-    it starts is expected to end with it there; the check stays red until the product side
-    decides otherwise. WP9 uses the same checks with orderly stdin EOF and adds a shared hub."""
+    with it. On Windows, Codex's MCP job keeps the hub it starts; check its warning and
+    the recommended independent background hub instead. WP9 uses the same checks with
+    orderly stdin EOF and adds a shared hub."""
     name = "hub-lifetime2" if graceful else "hub-lifetime"
     profile = "hub-life2" if graceful else "hub-life"
     pin = "l2-life2" if graceful else "l2-life"
@@ -3184,7 +3184,7 @@ def hub_lifetime_session(graceful=False):
             time.sleep(0.2)
         return row
 
-    def watch_outlives(env, host, starter, before):
+    def watch_outlives(env, host, starter, before, outside=False):
         """the hub the host's amesh component started still answers after the host's end, same
         pids and same epoch, for the whole observation window. The identity the window compares
         against must itself be present: an empty one would match a hub that was never there,
@@ -3200,8 +3200,9 @@ def hub_lifetime_session(graceful=False):
         seen = hub_identity(env)
         if seen != before or not before[0] or not before[1]:
             diverged = diverged or seen
-        print(f"     {name}: the hub {host} started, by {starter}; before {before}, window end {seen}", flush=True)
-        check(f"{name}: the hub {host} started outlives {host}",
+        origin = f"the hub started outside {host}" if outside else f"the hub {host} started"
+        print(f"     {name}: {origin}, by {starter}; before {before}, window end {seen}", flush=True)
+        check(f"{name}: {origin} outlives {host}",
               diverged is None and bool(before[0]) and bool(before[1]),
               f"before pids {before[0]}, epoch {before[1]}; at the window's end pids {seen[0]}, "
               f"epoch {seen[1]}; starter {starter}; diverged {diverged}")
@@ -3223,12 +3224,13 @@ def hub_lifetime_session(graceful=False):
               running and process.returncode == 0, f"pid {process.pid}, returncode {process.returncode}")
         return running and process.returncode == 0
 
-    def finish_host(process, env, host, before):
+    def finish_host(process, env, host, before, outside=False):
         starter = hub_starter(before[0])
         if exit_host(process, host):
-            watch_outlives(env, host, starter, before)
+            watch_outlives(env, host, starter, before, outside)
         else:
-            check(f"{name}: the hub {host} started outlives {host}", False, "host did not exit normally")
+            origin = f"the hub started outside {host}" if outside else f"the hub {host} started"
+            check(f"{name}: {origin} outlives {host}", False, "host did not exit normally")
             end(process)
 
     # Claude Code: the MCP server amesh runs in starts the hub as the session opens
@@ -3257,6 +3259,26 @@ def hub_lifetime_session(graceful=False):
         model.stop()
         stop_hub(env)
 
+    if windows and not graceful:
+        warning_home, warning_env = profile_env("hub-life-codex-warning")
+        none_running(warning_env, "Codex warning scenario")
+        warning = start_codex_live("hub-life-codex-warning", warning_env, Script(), "l2-codex-warning",
+                                   os.path.join(root, "cw"))
+        if warning:
+            model, server, _, client, _ = warning
+            path = os.path.join(warning_home, ".amesh", "serve.log")
+            lines = []
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8", errors="replace") as log:
+                    lines = log.readlines()
+            check(f"{name}: a Codex-started hub warns how to start a lasting background hub",
+                  any("the job that started this process keeps its children" in line
+                      and "amesh serve --background" in line for line in lines), "".join(lines)[-600:])
+            end(client.process)
+            end(server)
+            model.stop()
+            stop_hub(warning_env)
+
     # Codex: the App Server loads amesh's MCP server into a thread, which starts the hub
     home, env = profile_env(f"{profile}-codex")
     none_running(env, "Codex")
@@ -3265,16 +3287,30 @@ def hub_lifetime_session(graceful=False):
         code, _, err = run([exe, "setup", "codex", "--peer-id", f"{pin}-codex"], env)
         check(f"{name}: amesh setup for Codex succeeds", code == 0, err[-300:])
         none_running(env, "Codex")
+    external = None
+
+    def before_codex():
+        nonlocal external
+        none_running(env, "Codex")
+        if windows:
+            code, out, err = run([exe, "serve", "--background"], env)
+            external = hub_identity(env)
+            check(f"{name}: the terminal starts the hub before Codex opens",
+                  code == 0 and bool(external[0]) and bool(external[1]),
+                  f"exit {code}, identity {external}, {out} {err[-300:]}")
+
     host = start_codex_live(f"{name}-codex", env, Script(), f"{pin}-codex",
                             os.path.join(root, "cg" if graceful else "cc"), stdio=graceful,
-                            before_start=(lambda: none_running(env, "Codex")) if graceful else None)
+                            before_start=before_codex if windows or graceful else None)
     if host:
         model, server, server_errors, client, thread = host
         if graceful:
             mcp_hub = hub_identity(env)
-            check(f"{name}: Codex's connected MCP server starts the hub before any user turn",
-                  bool(mcp_hub[0]) and bool(mcp_hub[1]) and not model.requests()
-                  and not any(msg.get("method") == "hook/completed" for msg in client.seen),
+            label = ("Codex's connected MCP server joins the terminal's hub" if windows else
+                     "Codex's connected MCP server starts the hub") + " before any user turn"
+            check(f"{name}: {label}",
+                  bool(mcp_hub[0]) and bool(mcp_hub[1]) and (not windows or mcp_hub == external)
+                  and not model.requests() and not any(msg.get("method") == "hook/completed" for msg in client.seen),
                   f"identity {mcp_hub}; model requests {len(model.requests())}")
             # there is no control socket for a stdio App Server: the MCP can start the
             # hub, but the first turn's SessionStart hook supplies the peer identity.
@@ -3283,18 +3319,22 @@ def hub_lifetime_session(graceful=False):
             done = client.wait(completed, after=user_turn(client, thread, "round 1"), seconds=60) if thread else None
             check(f"{name}: the stdio thread completes its first user turn", done is not None)
             after_turn = hub_identity(env)
-            check(f"{name}: the first turn keeps the hub the MCP server launched",
+            label = "the terminal's hub" if windows else "the hub the MCP server launched"
+            check(f"{name}: the first turn keeps {label}",
                   bool(mcp_hub[0]) and bool(mcp_hub[1]) and after_turn == mcp_hub,
                   f"before {mcp_hub}; after {after_turn}")
         row = registered(env, peer_id=f"{pin}-codex")
-        check(f"{name}: Codex's own amesh component starts a hub that registers it",
-              row is not None, str(peers(env))[:300])
+        label = ("Codex registers in the terminal's hub" if windows else
+                 "Codex's own amesh component starts a hub that registers it")
+        check(f"{name}: {label}", row is not None, str(peers(env))[:300])
         before = hub_identity(env)
-        check(f"{name}: the hub Codex started has a pid and an epoch",
-              bool(before[0]) and bool(before[1]), f"identity {before}")
+        label = ("Codex uses the same hub the terminal started" if windows else
+                 "the hub Codex started has a pid and an epoch")
+        check(f"{name}: {label}", bool(before[0]) and bool(before[1]) and (not windows or before == external),
+              f"identity {before}; terminal {external}")
         if not graceful:
             end(client.process)
-        finish_host(server, env, "Codex", before)
+        finish_host(server, env, "Codex", before, outside=windows)
         model.stop()
         stop_hub(env)
 

@@ -38,7 +38,10 @@ async-io = "2"
 socket2 = "0.6"
 tokio-util = { version = "0.7", features = ["compat"] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

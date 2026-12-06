@@ -49,6 +49,8 @@ amesh status
 amesh doctor
 ```
 
+Use `amesh serve --background` to start the hub in the background and return to the terminal once it is ready. If it is already running, the command leaves it alone.
+
 Two agents in the same repo (peer names are `{folder}-{backend}`, so this repo's pi session is `amesh-pi`):
 
 ```bash
@@ -69,6 +71,8 @@ For custom profiles, `setup`, `doctor`, and `uninstall` use `CODEX_HOME` or `CLA
 
 A taken name gets `-2`, `-3`; pi, Claude Code, and Codex can pin one with `--peer-id ID` or `AMESH_PEER_ID`. OpenCode assigns an identity per root session. `amesh mcp`, `amesh hook`, and the pi extension start `amesh serve` when the hub is down and `AMESH_BIND` is loopback, `0.0.0.0` or `::`; it logs to `serve.log` next to the state file. `amesh uninstall [runtime] --apply true` removes the hooks and MCP entries.
 
+A hub that acquires its state lock records a process token in `state.db.pid` beside the resolved state file. When health is unavailable and the port is occupied, a still-live token lets implicit starters wait within the existing startup deadline. It is evidence of a process associated with this state, not proof of port ownership. A hub listening on another address with the same state, or a reused Unix PID, can therefore cause a bounded extra wait. Between binding and writing the token, filesystem and lock I/O can delay publication and a transient failure can still be logged. Older hubs without the token follow the previous behavior.
+
 The pi extension keeps an accept log per peer name in `~/.pi/agent/amesh-inbox`, which stops a replayed message from being injected twice. The hub on the default state deletes a log that no pi window holds once it has gone 24 h without a row, at start and every minute; `amesh gc` lists those logs and `--apply true` deletes them. A replay that arrives after its log is gone is checked against the pi session instead.
 
 ### Codex (App Server)
@@ -82,6 +86,8 @@ codex --remote unix:// -C "$PWD" resume --last
 ```
 
 Pass `-C "$PWD"` to both, since App Server starts in `/`. `amesh setup codex --peer-id ID` pins the name for both MCP and hooks.
+
+On Windows, a hub started by Codex can end when Codex exits. Run `amesh serve --background` once from a terminal before opening Codex to keep the hub running independently in the background until reboot.
 
 A thread admits one turn at a time. While a turn amesh started is running on the thread, `codex exec --remote unix:// … resume <id>` cannot start another one and exits with `already has an active turn`; wait for that turn to end and run the command again, or open a new thread. The native check retries the round on that message (`tests/native_hosts.py`, `codex_session`).
 

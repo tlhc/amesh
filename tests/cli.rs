@@ -3294,9 +3294,11 @@ fn hook_exits_quietly_when_spawn_is_forbidden() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.is_empty());
+    let log = fs::read_to_string(sandbox.root.join("serve.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        !sandbox.root.join("serve.log").exists(),
-        "a forbidden spawn must not open a daemon log"
+        log.contains("cannot start a local hub at 10.0.0.1:1"),
+        "{log}"
     );
     assert!(listen_pids(&sandbox.bind).is_empty());
 }
@@ -9753,6 +9755,128 @@ fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() 
 }
 
 #[test]
+fn serve_background_starts_the_hub_once() {
+    let sandbox = Sandbox::new();
+    assert!(health_name(&sandbox.bind).is_none());
+    for expected in ["ready", "already running"] {
+        let output = sandbox.run_text(
+            &["serve", "--background"],
+            "",
+            &[("AMESH_HUB_START_SECS", "10")],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && stdout.contains(&sandbox.bind),
+            "{stdout}"
+        );
+        assert_eq!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
+    }
+}
+
+#[test]
+fn serve_background_reports_an_occupied_port() {
+    let sandbox = Sandbox::new();
+    let listener = TcpListener::bind(&sandbox.bind).unwrap();
+    let started = Instant::now();
+    let output = sandbox.run_text(
+        &["serve", "--background"],
+        "",
+        &[("AMESH_HUB_START_SECS", "3")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("occupied") && stderr.contains(&sandbox.bind),
+        "{stderr}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "returned before the startup deadline"
+    );
+    drop(listener);
+}
+
+#[test]
+fn serve_background_waits_for_a_hub_that_has_bound_but_is_not_ready() {
+    let sandbox = Sandbox::new();
+    let listener = TcpListener::bind(&sandbox.bind).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let server = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        let body = r#"{"ok":true,"name":"amesh"}"#;
+        while !stopping.load(Ordering::SeqCst) {
+            if let Ok((stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if line == "\r\n" {
+                        let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        break;
+                    }
+                    line.clear();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    let output = sandbox.run_text(
+        &["serve", "--background"],
+        "",
+        &[("AMESH_HUB_START_SECS", "3")],
+    );
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("ready"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn concurrent_background_commands_report_readiness_without_claiming_the_hub() {
+    let sandbox = Sandbox::new();
+    let barrier = std::sync::Barrier::new(8);
+    let outputs: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    sandbox.run_text(
+                        &["serve", "--background"],
+                        "",
+                        &[("AMESH_HUB_START_SECS", "10")],
+                    )
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let mut ready = 0;
+    for output in outputs {
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("started"), "{stdout}");
+        assert!(
+            stdout.contains("ready") || stdout.contains("already running"),
+            "{stdout}"
+        );
+        ready += usize::from(stdout.contains("ready"));
+    }
+    assert!(ready > 0 && health_name(&sandbox.bind).as_deref() == Some("amesh"));
+}
+
+#[test]
 fn peer_list_does_not_start_the_daemon() {
     let sandbox = Sandbox::new();
     let out = sandbox.run(&["peer", "list"], None);
@@ -9903,6 +10027,18 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
             .unwrap()
     };
     let before = version();
+    let mut marker_path = state.as_os_str().to_os_string();
+    marker_path.push(".pid");
+    let marker_path = PathBuf::from(marker_path);
+    let marker = fs::read_to_string(&marker_path).unwrap();
+    let winner_pid = sandbox.daemon.as_ref().unwrap().id().to_string();
+    assert_eq!(marker.trim(), winner_pid, "marker names the listening hub");
+    if state != sandbox.root.join("state.db") {
+        assert!(
+            !sandbox.root.join("state.db.pid").exists(),
+            "marker belongs beside the state target"
+        );
+    }
     let other = Sandbox::new();
     let mut loser = KillChild(Some(
         other
@@ -9937,6 +10073,11 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
         version(),
         before,
         "the second hub must not write the state database"
+    );
+    assert_eq!(
+        fs::read_to_string(marker_path).unwrap(),
+        marker,
+        "loser must not write the marker"
     );
     let winner = sandbox.daemon.as_mut().unwrap();
     assert!(
@@ -9995,6 +10136,10 @@ fn serve_warns_and_runs_when_the_state_lock_cannot_open() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        !sandbox.root.join("state.db.pid").exists(),
+        "without the lock no marker is written"
+    );
     let stderr = fs::read_to_string(log).unwrap();
     assert!(
         stderr.contains("amesh: warning:")
@@ -10002,6 +10147,15 @@ fn serve_warns_and_runs_when_the_state_lock_cannot_open() {
             && stderr.contains("a second hub on this state would not be stopped"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_hub_stays_healthy_when_the_marker_cannot_be_written() {
+    let mut sandbox = Sandbox::new();
+    fs::create_dir(sandbox.root.join("state.db.pid")).unwrap();
+    sandbox.start();
+    assert!(sandbox.root.join("state.db.pid").is_dir());
+    assert_eq!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
 }
 
 #[test]
@@ -10100,6 +10254,8 @@ fn a_hook_names_a_cwd_that_is_gone() {
 #[test]
 fn occupied_non_amesh_port_does_not_spawn() {
     let sandbox = Sandbox::new();
+    let path = sandbox.root.join("serve.log");
+    fs::write(&path, "previous line\n").unwrap();
     let listener = TcpListener::bind(&sandbox.bind).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -10119,11 +10275,30 @@ fn occupied_non_amesh_port_does_not_spawn() {
     });
     std::thread::sleep(Duration::from_millis(50));
     let payload = json!({"session_id": "x", "cwd": sandbox.root}).to_string();
-    let _ = sandbox.run_text(&["hook", "session", "--backend", "pi"], &payload, &[]);
+    let output = sandbox.run_text(&["hook", "session", "--backend", "pi"], &payload, &[]);
     assert_ne!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
     assert!(!listen_pids(&sandbox.bind).is_empty());
-    assert!(!sandbox.root.join("serve.log").exists());
+    let reason = format!(
+        "port at {} is occupied without an amesh health response",
+        sandbox.bind
+    );
+    let log = fs::read_to_string(path).unwrap();
+    assert_eq!(log, format!("previous line\namesh: {reason}\n"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(&reason));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(&reason));
     assert!(!sandbox.root.join("state.db").exists());
+}
+
+#[test]
+fn a_healthy_hub_does_not_add_a_startup_log_entry() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let path = sandbox.root.join("serve.log");
+    fs::write(&path, "previous line\n").unwrap();
+    let payload = json!({"session_id":"healthy", "cwd":sandbox.root}).to_string();
+    let output = sandbox.run_text(&["hook", "session", "--backend", "pi"], &payload, &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(path).unwrap(), "previous line\n");
 }
 
 #[test]

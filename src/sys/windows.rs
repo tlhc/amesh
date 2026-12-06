@@ -38,6 +38,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+mod tcp;
+pub(crate) use tcp::{http_agent, tcp_connect_timeout};
+
 /* the user's profile directory: USERPROFILE, else the one Windows keeps for the account */
 pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
@@ -133,24 +136,34 @@ pub(crate) fn leave_starters_tree() {
         )
     });
     match relaunched {
-        Ok(_) => std::process::exit(0),
+        Ok(limited) => {
+            if limited {
+                eprintln!("amesh: the job that started this process keeps its children; the hub may end with it. {HUB_BACKGROUND_HINT}");
+            }
+            std::process::exit(0);
+        }
         Err(error) => eprintln!("amesh: staying in the starter's process tree: {error}"),
     }
+}
+
+const HUB_BACKGROUND_HINT: &str = "To keep the hub running after the host exits, run `amesh serve --background` once in a terminal before opening the host. The hub then runs in the background until Windows restarts.";
+
+pub(crate) fn warn_codex_hub_lifetime() {
+    eprintln!("amesh: a hub started by Codex on Windows may end with Codex. {HUB_BACKGROUND_HINT}");
 }
 
 /* Out of the starter's console and, where its job allows, out of the job, so that closing the
 window or the job leaves the program running. A job that keeps its processes refuses the
 second part; the program then still leaves the console */
-fn spawn_away(command: &mut Command) -> io::Result<Child> {
+fn spawn_away(command: &mut Command) -> io::Result<bool> {
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     match command.spawn() {
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-            let child = command.spawn()?;
-            eprintln!("amesh: the job that started this process keeps its children; the hub may end with it");
-            Ok(child)
+            command.spawn()?;
+            Ok(true)
         }
-        result => result,
+        result => result.map(|_| false),
     }
 }
 
@@ -541,6 +554,38 @@ pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
     }
 }
 
+fn parse_process_token(token: &str) -> Option<(u32, Option<u64>)> {
+    let (pid, started) = match token.split_once(':') {
+        Some((pid, started)) => (pid, Some(started.parse::<u64>().ok()?)),
+        None => (token, None),
+    };
+    let pid = pid.parse::<u32>().ok()?;
+    (pid > 0).then_some((pid, started))
+}
+
+/* None means the process could not be inspected; Gone means it was absent or replaced. */
+fn inspect_process(pid: u32, started: Option<u64>) -> Option<Starter> {
+    let process = match open_process(pid) {
+        Ok(process) => process,
+        Err(code) if code == Some(ERROR_INVALID_PARAMETER as i32) => return Some(Starter::Gone),
+        Err(_) => return None,
+    };
+    if started.is_some_and(|expected| {
+        started_at(process.as_raw_handle() as HANDLE).is_some_and(|actual| actual != expected)
+    }) {
+        Some(Starter::Gone)
+    } else {
+        Some(Starter::Running(process))
+    }
+}
+
+pub(crate) fn token_may_be_alive(token: &str) -> bool {
+    let Some((pid, started)) = parse_process_token(token) else {
+        return false;
+    };
+    inspect_process(pid, started).is_none_or(|process| !process.gone())
+}
+
 /* The process that started this one. Windows gives an orphan no other parent, so it is
 watched through a handle opened when this process starts; the open handle also keeps its
 pid from going to another process */
@@ -553,32 +598,26 @@ pub(crate) enum Starter {
 process watch it. A starter already gone, or a pid now held by a later process, is Gone */
 pub(crate) fn watch_starter(named: Option<&str>) -> Option<Starter> {
     let named = named.and_then(|token| {
-        let (pid, started) = token.split_once(':').unwrap_or((token, ""));
-        Some((pid.parse::<u32>().ok()?, started.parse::<u64>().ok()))
+        /* older starter tokens with an unreadable time still name their PID */
+        parse_process_token(token)
+            .or_else(|| Some((token.split(':').next()?.parse::<u32>().ok()?, None)))
     });
     let (pid, started) = match named {
         Some(named) => named,
         None => (parent_of(std::process::id())?, None),
     };
-    let process = match open_process(pid) {
-        Ok(process) => process,
-        Err(code) if code == Some(ERROR_INVALID_PARAMETER as i32) => return Some(Starter::Gone),
-        Err(_) => return None,
-    };
-    let now = started_at(process.as_raw_handle() as HANDLE);
-    let later = match (started, now) {
-        (Some(started), Some(now)) => started != now,
-        /* a parent cannot have started after its child */
-        (None, Some(now)) => {
-            started_at(unsafe { GetCurrentProcess() }).is_some_and(|mine| now > mine)
+    let process = inspect_process(pid, started)?;
+    if started.is_none() {
+        if let Starter::Running(handle) = &process {
+            /* a parent cannot have started after its child */
+            if started_at(handle.as_raw_handle() as HANDLE).is_some_and(|now| {
+                started_at(unsafe { GetCurrentProcess() }).is_some_and(|mine| now > mine)
+            }) {
+                return Some(Starter::Gone);
+            }
         }
-        _ => false,
-    };
-    Some(if later {
-        Starter::Gone
-    } else {
-        Starter::Running(process)
-    })
+    }
+    Some(process)
 }
 
 impl Starter {

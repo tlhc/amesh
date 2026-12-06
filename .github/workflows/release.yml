@@ -45,7 +45,7 @@ jobs:
         with:
           node-version: 22
       # the integration tests under tests/ build on Unix only
-      - run: cargo test --locked ${{ matrix.os == 'windows' && '--bin amesh' || '' }}
+      - run: cargo test --locked ${{ matrix.os == 'windows' && '--bin amesh --test windows_connect_probe' || '' }}
       - run: cargo build --locked --release
       - if: matrix.os != 'windows'
         run: python3 tests/install_release.py
@@ -103,8 +103,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  publish:
+  windows-acceptance:
     needs: [plan, build]
+    if: needs.plan.outputs.tag != ''
+    uses: ./.github/workflows/windows.yml
+    with:
+      archive: windows-x86_64
+
+  publish:
+    needs: [plan, build, windows-acceptance]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -118,6 +125,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: '{linux,macos,windows}-*'
           merge-multiple: true
       - run: python3 scripts/release/publish.py "$RELEASE_TAG" "$GITHUB_SHA" dist
         env:

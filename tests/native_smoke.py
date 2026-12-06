@@ -162,6 +162,22 @@ with open(log, "wb") as f:
     f.write(b"x" * 1_200_000)
 
 try:
+    runner_denies_breakaway = False
+    if windows:
+        # The runner must exercise the same rejected creation flags as the first MCP spawn.
+        try:
+            subprocess.run([sys.executable, "-c", "pass"], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                           | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        except OSError as error:
+            if error.winerror == 5:
+                runner_denies_breakaway = True
+                print(f"     runner denies breakaway: {error}")
+            else:
+                print(f"UNAVAILABLE job lifetime stderr check: breakaway probe failed: {error}")
+        else:
+            print("UNAVAILABLE job lifetime stderr check: runner permits breakaway")
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}},
@@ -208,8 +224,25 @@ try:
     alive = health()
     check("a hub started by mcp outlives it", bool(alive and alive.get("ok") and alive.get("name") == "amesh"), str(alive))
     print(f"     cold start and mcp took {time.monotonic() - started:.1f} s")
+    if runner_denies_breakaway:
+        marker = "the job that started this process keeps its children"
+        with open(os.path.join(root, "mcp-err.txt"), encoding="utf-8", errors="replace") as f:
+            stderr = f.read()
+        with open(log, encoding="utf-8", errors="replace") as f:
+            serve_log = f.read()
+        check("the job lifetime warning is in serve.log",
+              marker in serve_log and "amesh serve --background" in serve_log, serve_log[-600:])
+        check("the job lifetime warning is not in the MCP stderr", marker not in stderr, stderr[-600:])
     check("the hub cut the log that was over its cap", os.path.getsize(log) < 1_000_000, f"{os.path.getsize(log)} bytes")
     check("the state lands under the home", os.path.exists(os.path.join(state_dir, "state.db")), os.listdir(state_dir))
+    marker_path = os.path.join(state_dir, "state.db.pid")
+    marker = ""
+    if os.path.isfile(marker_path):
+        with open(marker_path, encoding="utf-8") as f:
+            marker = f.readline().strip()
+    pid = listening_pid()
+    check("the state marker names the listening hub", bool(pid) and marker.split(":", 1)[0] == pid,
+          f"marker {marker!r}, listener {pid}")
 
     code, out, err = amesh("status")
     try:

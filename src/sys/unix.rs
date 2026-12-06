@@ -10,6 +10,17 @@ use std::pin::Pin;
 use std::process::{Child, Command};
 use std::time::Duration;
 
+pub(crate) fn tcp_connect_timeout(
+    addr: &std::net::SocketAddr,
+    timeout: Duration,
+) -> io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect_timeout(addr, timeout)
+}
+
+pub(crate) fn http_agent(config: ureq::config::Config) -> ureq::Agent {
+    config.into()
+}
+
 /* the user's home directory, as the environment names it */
 pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
@@ -110,6 +121,8 @@ pub(crate) fn keep_std_handles_private() {}
 /* spawn_detached's setsid already takes the hub out of its starter's session */
 pub(crate) fn leave_starters_tree() {}
 
+pub(crate) fn warn_codex_hub_lifetime() {}
+
 /* Starts the command so that it outlives this process and leaves its session. Some is the
 child, to watch and to reap; None would mean the start went through another process and no
 handle on the new one came back, which Unix never needs. Either way an error is a start that
@@ -185,6 +198,12 @@ pub(crate) fn pid_confirmed_dead(pid: u32) -> bool {
     pid > 0
         && unsafe { libc::kill(pid, 0) } == -1
         && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+pub(crate) fn token_may_be_alive(token: &str) -> bool {
+    token
+        .parse::<u32>()
+        .is_ok_and(|pid| pid > 0 && !pid_confirmed_dead(pid))
 }
 
 /* The process that started this one. Unix gives an orphan to another parent, so the starter

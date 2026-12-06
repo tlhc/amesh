@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -51,7 +51,7 @@ pub(crate) const LOG_CAP: u64 = 1_000_000;
 const HELP: &str = "amesh [serve|status|doctor|gc|setup|uninstall|peer|jobs|schedule|tui|hook|mcp]
 
 daemon
-  serve                            Start the daemon
+  serve [--background]             Start the daemon (foreground by default)
   status                           Show daemon health and peers
   doctor [--home DIR]               Check daemon, runtimes, hooks and installer curl availability
   gc [--apply true] [--attachments-days N] [--home DIR]
@@ -182,6 +182,19 @@ fn dispatch(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let output = match args[0].as_str() {
+        "serve" if args == ["serve", "--background"] => {
+            let needed_wait = ensure_daemon_ready(true)?;
+            println!(
+                "amesh hub {} at {}",
+                if needed_wait {
+                    "ready"
+                } else {
+                    "already running"
+                },
+                bind_addr()?
+            );
+            return Ok(());
+        }
         "status" if args.len() == 1 => status()?,
         "doctor" => doctor(&Args::parse(&args[1..], &["home"])?)?,
         "gc" => gc(&Args::parse(
@@ -359,7 +372,7 @@ fn bind_occupied(addr: SocketAddr, budget: Duration) -> bool {
     if budget.is_zero() {
         return false;
     }
-    TcpStream::connect_timeout(&addr, budget.min(Duration::from_millis(100))).is_ok()
+    crate::sys::tcp_connect_timeout(&addr, budget.min(Duration::from_millis(100))).is_ok()
 }
 
 fn spawn_serve() -> Result<Option<Child>> {
@@ -386,22 +399,45 @@ fn remaining(deadline: Instant) -> Duration {
 }
 
 fn ensure_daemon() {
+    if let Err(error) = ensure_daemon_ready(false) {
+        let path = state_file().with_file_name("serve.log");
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(mut log) = crate::sys::open_capped_append(&path, LOG_CAP) {
+            let _ = writeln!(log, "amesh: {error}");
+        }
+    }
+}
+
+fn ensure_daemon_ready(wait_occupied: bool) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(env_secs("AMESH_HUB_START_SECS", 2));
     if health_is_amesh_within(remaining(deadline)) {
-        return;
+        return Ok(false);
     }
-    let Ok(addr) = bind_addr() else {
-        return;
-    };
-    if !local_spawn_bind(addr) || bind_occupied(addr, remaining(deadline)) {
-        return;
+    let addr = bind_addr()?;
+    if !local_spawn_bind(addr) {
+        return Err(format!("cannot start a local hub at {addr}").into());
     }
-    let mut child = match spawn_serve() {
-        Ok(child) => child,
-        Err(_) => return,
-    };
+    let occupied = bind_occupied(addr, remaining(deadline));
+    if occupied
+        && !wait_occupied
+        && !fs::read_to_string(crate::hub::state_sidecar(&state_file(), ".pid")).is_ok_and(
+            |marker| {
+                marker
+                    .lines()
+                    .next()
+                    .is_some_and(crate::sys::token_may_be_alive)
+            },
+        )
+    {
+        return Err(format!("port at {addr} is occupied without an amesh health response").into());
+    }
+    let mut child = if occupied { None } else { spawn_serve()? };
+    let mut ready = false;
     while !remaining(deadline).is_zero() {
         if health_is_amesh_within(remaining(deadline)) {
+            ready = true;
             break;
         }
         /* a hub that ended at startup is not coming, unless another one took the port */
@@ -418,6 +454,17 @@ fn ensure_daemon() {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+    }
+    if ready {
+        Ok(true)
+    } else if occupied {
+        Err(format!("port at {addr} is occupied or the hub did not become ready").into())
+    } else {
+        Err(format!(
+            "hub at {addr} did not become ready; check serve.log beside {}",
+            state_file().display()
+        )
+        .into())
     }
 }
 
@@ -2540,7 +2587,11 @@ fn setup(args: &Args) -> Result<()> {
         if args.flags.contains_key("peer-id") {
             return Err("setup --from preserves existing peer IDs".into());
         }
-        return setup_update::update(args, runtimes, from);
+        setup_update::update(args, runtimes, from)?;
+        if runtimes.contains(&Backend::Codex) {
+            crate::sys::warn_codex_hub_lifetime();
+        }
+        return Ok(());
     }
     let root = home(args)?;
     let opencode_paths = if runtimes.contains(&Backend::OpenCode) {
@@ -2583,6 +2634,7 @@ fn setup(args: &Args) -> Result<()> {
                 let profile = codex_profile(args, &root);
                 install_hooks(&profile.join("hooks.json"), backend, &executable, peer_id)?;
                 println!("installed {backend} hooks under {}", profile.display());
+                crate::sys::warn_codex_hub_lifetime();
             }
             Backend::ClaudeCode => {
                 let (hooks, mcp) = claude_profile(args, &root);

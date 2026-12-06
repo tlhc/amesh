@@ -57,6 +57,15 @@ fn filter_peers_keeps_only_named_circle() {
     assert_eq!(kept[0]["peer_id"], "here");
 }
 
+/* On Windows a new HTTP connection is preceded by a probe which sends no bytes. */
+fn received_http_request(stream: &mut std::net::TcpStream) -> bool {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0)
+}
+
 #[test]
 fn codex_bind_step_answers_bind_probes_with_its_nonce_while_unbound() {
     /* AMESH_BIND is process-wide and the unit tests share one process, so the case that
@@ -103,10 +112,12 @@ fn codex_bind_step_answers_bind_probes_with_its_nonce_while_unbound() {
             hub.set_nonblocking(true).unwrap();
             while !stop.load(Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = hub.accept() {
-                    hits.fetch_add(1, Ordering::Relaxed);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 500 Nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    if received_http_request(&mut stream) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1150,8 +1161,12 @@ fn only_a_health_answer_is_cut_off_at_its_cap() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bind = server.local_addr().unwrap();
         thread::spawn(move || {
-            let (mut socket, _) = server.accept().unwrap();
-            let _ = socket.read(&mut [0; 4096]);
+            let mut socket = loop {
+                let (mut socket, _) = server.accept().unwrap();
+                if received_http_request(&mut socket) {
+                    break socket;
+                }
+            };
             /* an asker that has read enough hangs up before the end */
             let _ = write!(
                 socket,
@@ -2503,4 +2518,129 @@ fn removing_amesh_leaves_no_codex_trust_records() {
         "{config}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn hub_marker_startup_case(test_name: &str, live: bool) {
+    use std::io::BufRead;
+    const CHILD: &str = "AMESH_MARKER_STARTUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let filter = format!(
+            "{}::{test_name}",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &filter, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("AMESH_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("amesh-marker-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&root).unwrap();
+    let state = root.join("state.db");
+    let log = root.join("serve.log");
+    fs::write(&log, "previous line\n").unwrap();
+    let marker = if live {
+        format!("{}\nfuture field\n", crate::sys::starter_token())
+    } else {
+        "not a process\n".into()
+    };
+    fs::write(root.join("state.db.pid"), marker).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::env::set_var("AMESH_STATE", &state);
+    std::env::set_var("AMESH_BIND", bind.to_string());
+    std::env::set_var("AMESH_HUB_START_SECS", "3");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let server =
+        thread::spawn(move || {
+            if live {
+                thread::sleep(Duration::from_millis(800));
+            }
+            while !stopping.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(150)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut first = String::new();
+                if !reader.read_line(&mut first).is_ok_and(|n| n > 0) {
+                    continue;
+                }
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if !reader.read_line(&mut line).is_ok_and(|n| n > 0) || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut request_body = vec![0; length];
+                if reader.read_exact(&mut request_body).is_err() {
+                    continue;
+                }
+                let body = if first.starts_with("GET /health ") {
+                if live { json!({"ok":true,"name":"amesh"}) } else { json!({"ok":true}) }
+            } else {
+                assert!(first.starts_with("POST /mcp "), "{first}");
+                let message: Value = serde_json::from_slice(&request_body).unwrap();
+                assert_eq!(message["method"], "initialize");
+                json!({"jsonrpc":"2.0","id":message["id"],"result":{"serverInfo":{"name":"amesh"}}})
+            }.to_string();
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+    ensure_daemon();
+    let reply = live.then(|| {
+        request(
+            "POST",
+            "/mcp",
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})),
+        )
+    });
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    if let Some(reply) = reply {
+        assert_eq!(reply.unwrap()["result"]["serverInfo"]["name"], "amesh");
+        assert_eq!(text, "previous line\n");
+    } else {
+        assert_eq!(text, format!("previous line\namesh: port at {bind} is occupied without an amesh health response\n"));
+    }
+}
+
+#[test]
+fn a_live_hub_marker_waits_for_health_and_real_mcp_response() {
+    hub_marker_startup_case(
+        "a_live_hub_marker_waits_for_health_and_real_mcp_response",
+        true,
+    );
+}
+
+#[test]
+fn a_bad_hub_marker_does_not_hide_a_foreign_listener() {
+    hub_marker_startup_case("a_bad_hub_marker_does_not_hide_a_foreign_listener", false);
 }

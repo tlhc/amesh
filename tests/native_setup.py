@@ -512,8 +512,12 @@ pi_starters = []
 try:
     for round_ in ("once", "twice"):
         for host, peer in (("claude-code", "win-claude"), ("codex", "win-codex")):
-            code, _, err = run([exe, "setup", host, "--home", home, "--peer-id", peer])
+            code, out, err = run([exe, "setup", host, "--home", home, "--peer-id", peer])
             check(f"setup {host} {round_} succeeds", code == 0, err[-400:])
+            if windows and host == "codex":
+                check(f"setup codex {round_} gives the Windows background hub hint",
+                      "To keep the hub running after the host exits, run `amesh serve --background`" in out + err,
+                      (out + err)[-400:])
         counted(f"setup {round_} leaves one entry per host and event", exe, 1)
     wrong = shapes(exe)
     check("each host's amesh hook has the form that host takes", not wrong,

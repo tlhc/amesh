@@ -59,12 +59,13 @@ pub(super) fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .into()
+        crate::sys::http_agent(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .build(),
+        )
     })
 }
 

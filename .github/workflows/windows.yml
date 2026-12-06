@@ -5,11 +5,20 @@ on:
     branches: [main, dev/windows]
   pull_request:
   workflow_dispatch:
+  # release.yml runs the same acceptance on the archive it is about to publish
+  workflow_call:
+    inputs:
+      archive:
+        description: Uploaded artifact holding the Windows release zip
+        type: string
+        default: ''
 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      AMESH_EXE: ${{ inputs.archive && 'release\amesh.exe' || 'target\debug\amesh.exe' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -17,16 +26,33 @@ jobs:
           components: clippy
       - run: rustc -vV
       - name: Build for x86_64-pc-windows-msvc
+        if: ${{ !inputs.archive }}
         run: cargo build --locked --bins
       - name: Clippy on Windows
+        if: ${{ !inputs.archive }}
         run: cargo clippy --locked --bins -- -D warnings
+      - name: Download the release archive
+        if: ${{ inputs.archive }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.archive }}
+          path: archive
+      - name: Unpack amesh.exe from the release archive
+        if: ${{ inputs.archive }}
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem archive -Filter *.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath unpacked
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item (Get-ChildItem unpacked -Recurse -Filter amesh.exe | Select-Object -First 1).FullName $env:AMESH_EXE
+          & $env:AMESH_EXE --version
       - name: Smoke run of amesh.exe
         timeout-minutes: 5
-        run: python tests/native_smoke.py target\debug\amesh.exe
+        run: python tests/native_smoke.py $env:AMESH_EXE
       - name: Claude Code inbox acceptance
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: python tests/native_claude_inbox.py target\debug\amesh.exe
+        run: python tests/native_claude_inbox.py $env:AMESH_EXE
       - name: Install Codex CLI 0.174.0
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -34,7 +60,7 @@ jobs:
       - name: Codex App Server transport acceptance
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: python tests/native_codex_socket.py target\debug\amesh.exe
+        run: python tests/native_codex_socket.py $env:AMESH_EXE
       - name: Install OpenCode 2.4.4
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -49,7 +75,7 @@ jobs:
       - name: Setup and uninstall acceptance
         if: ${{ !cancelled() }}
         timeout-minutes: 5
-        run: python tests/native_setup.py target\debug\amesh.exe
+        run: python tests/native_setup.py $env:AMESH_EXE
       - name: Install Claude Code 2.1.332 and Pi 1.8.0
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -66,7 +92,7 @@ jobs:
         # AF_UNIX limit was sized for, and a failed run is kept for the upload below
         run: |
           "temp=$env:TEMP" >> $env:GITHUB_OUTPUT
-          python tests/native_hosts.py target\debug\amesh.exe
+          python tests/native_hosts.py $env:AMESH_EXE
       - name: Leave Codex sockets out of the kept run
         if: ${{ failure() && steps.hosts.outputs.temp != '' }}
         shell: pwsh
@@ -84,6 +110,11 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+      - name: Closed loopback connection diagnostic
+        if: ${{ !cancelled() && !inputs.archive }}
+        run: |
+          node -p "process.version + ' libuv ' + process.versions.uv"
+          cargo test --locked --test windows_connect_probe -- --nocapture
       - name: Unit tests on Windows
         # 1317 unit tests minus those that ride Unix-domain socket fixtures
         # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
@@ -91,6 +122,6 @@ jobs:
         # three more keep their cross-platform body with only their POSIX
         # permission/symlink sub-assertions gated. The 64 integration-test
         # compile blockers in tests/ stay a known Unix boundary.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.archive }}
         timeout-minutes: 15
         run: cargo test --locked --bin amesh

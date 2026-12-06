@@ -146,3 +146,101 @@ fn a_canonical_path_loses_its_device_prefix_as_codex_spells_it() {
         );
     }
 }
+
+#[test]
+fn the_own_process_token_may_be_alive() {
+    assert!(super::token_may_be_alive(&super::starter_token()));
+}
+
+#[test]
+fn a_pid_only_token_may_be_alive() {
+    assert!(super::token_may_be_alive(&std::process::id().to_string()));
+}
+
+#[test]
+fn invalid_process_tokens_are_not_presence_evidence() {
+    for token in ["", "0", "-1", "not a pid", "42:bad", "42:", "42:1:2"] {
+        assert!(!super::token_may_be_alive(token), "{token}");
+    }
+}
+
+#[test]
+fn an_exited_process_token_is_not_presence_evidence() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let token = child.id().to_string();
+    child.wait().unwrap();
+    assert!(!super::token_may_be_alive(&token), "{token}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_process_token_with_the_wrong_creation_time_is_not_alive() {
+    let token = super::starter_token();
+    let (pid, started) = token
+        .split_once(':')
+        .expect("Windows process creation time");
+    let started = started.parse::<u64>().unwrap();
+    assert!(!super::token_may_be_alive(&format!(
+        "{pid}:{}",
+        started + 1
+    )));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_later_nonparent_process_token_may_be_alive() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "AMESH_LATER_TOKEN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        println!("process-token:{}", super::starter_token());
+        let _ = std::io::stdin().read(&mut [0u8]);
+        return;
+    }
+    let filter = format!(
+        "{}::a_later_nonparent_process_token_may_be_alive",
+        module_path!().split_once("::").unwrap().1
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &filter, "--nocapture"])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let token = loop {
+        let mut line = String::new();
+        assert!(
+            output.read_line(&mut line).unwrap() > 0,
+            "the child reports its token"
+        );
+        if let Some((_, token)) = line.trim_end().split_once("process-token:") {
+            break token.to_string();
+        }
+    };
+    assert!(super::token_may_be_alive(&token), "{token}");
+    let pid = child.id().to_string();
+    assert!(
+        super::token_may_be_alive(&pid),
+        "a pid-only later process is not a parent"
+    );
+    assert!(
+        super::watch_starter(Some(&pid)).is_some_and(|starter| starter.gone()),
+        "the legacy parent-age inference remains specific to watch_starter"
+    );
+    assert!(
+        super::watch_starter(Some(&format!("{pid}:bad"))).is_some_and(|starter| starter.gone()),
+        "the legacy fallback for a malformed starter time still applies"
+    );
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(!super::token_may_be_alive(&token), "{token}");
+}

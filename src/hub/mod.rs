@@ -2194,6 +2194,19 @@ async fn take_port(bind: SocketAddr, wait: Duration) -> Result<tokio::net::TcpLi
     }
 }
 
+pub(crate) fn state_sidecar(state: &Path, suffix: &str) -> PathBuf {
+    let mut real_path = state.to_path_buf();
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&real_path) else {
+            break;
+        };
+        real_path = real_path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    let mut path = real_path.into_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     /* taken before any startup work, so a file replaced while the hub starts is noticed */
     own_build();
@@ -2219,15 +2232,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut real_path = state_path.clone();
-    for _ in 0..40 {
-        let Ok(target) = fs::read_link(&real_path) else {
-            break;
-        };
-        real_path = real_path.parent().unwrap_or(Path::new("")).join(target);
-    }
-    let mut lock_path = real_path.into_os_string();
-    lock_path.push(".lock");
+    let lock_path = state_sidecar(&state_path, ".lock");
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -2238,7 +2243,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             file.try_lock()?;
             Ok(file)
         });
-    let _state_lock = match lock {
+    let state_lock = match lock {
         Ok(file) => Some(file),
         Err(fs::TryLockError::WouldBlock) => {
             return Err(format!(
@@ -2255,6 +2260,12 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
+    if state_lock.is_some() {
+        let _ = fs::write(
+            state_sidecar(&state_path, ".pid"),
+            format!("{}\n", crate::sys::starter_token()),
+        );
+    }
     let app = App {
         inner: Arc::new(Shared::new(load_hub(&state_path)?)),
         token,
