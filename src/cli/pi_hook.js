@@ -137,8 +137,13 @@ const doneKeep = 512;
 const logLimit = 8 * 1024 * 1024;
 
 function LogDir() {
-  const agent =
+  let agent =
     process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  if (agent === "~") {
+    agent = homedir();
+  } else if (agent.startsWith("~/") || (process.platform === "win32" && agent.startsWith("~\\"))) {
+    agent = join(homedir(), agent.slice(2));
+  }
   return join(agent, "amesh-inbox");
 }
 

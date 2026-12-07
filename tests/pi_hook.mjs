@@ -1827,6 +1827,41 @@ function AskVisible(peer, correlationId) {
   }
 }
 
+await test("the accept log expands a tilde agent directory", async () => {
+  const home = join(cwd, "tilde-home");
+  const working = join(cwd, "tilde-work");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(working, { recursive: true });
+  const previous = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+  const previousCwd = process.cwd();
+  let state, instance;
+  try {
+    process.env.HOME = home;
+    process.env.PI_CODING_AGENT_DIR = "~/tilde-agent";
+    process.chdir(working);
+    state = InboxSession();
+    instance = await PinnedInbox(state);
+    await instance.handlers.get("session_start")({}, state.ctx);
+    await waitCount(instance.sockets, 1, 2000);
+    fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
+    fire(instance.sockets[0], { type: "notify", message: "tilde log", id: "evt-tilde-log" });
+    const file = InboxLogFile(join(home, "tilde-agent"), state.id);
+    assert.ok(existsSync(file), "the accept log belongs under HOME");
+    assert.match(readFileSync(file, "utf8"), /evt-tilde-log/);
+    assert.ok(!existsSync(join(working, "~")), "nothing lands under the working directory's tilde");
+  } finally {
+    try {
+      if (instance) await instance.handlers.get("session_shutdown")({}, state.ctx);
+    } finally {
+      process.chdir(previousCwd);
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+});
+
 await test("a record acknowledged before the crash is replayed from the accept log exactly once", async () => {
   InboxLog(cwd);
   const state = InboxSession();

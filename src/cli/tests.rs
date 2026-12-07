@@ -1975,6 +1975,43 @@ fn codex_paths_take_the_profile_windows_keeps() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_expands_a_windows_tilde_path() {
+    if let Some(profile) = std::env::var_os("AMESH_TEST_PI_PROFILE").map(PathBuf::from) {
+        let args = Args::parse(&[], &[]).unwrap();
+        let root = home(&args).unwrap();
+        assert_eq!(
+            pi_agent_dir(&args, &root).join("extensions/amesh.ts"),
+            crate::sys::canonical(profile)
+                .unwrap()
+                .join("pi-alt/extensions/amesh.ts")
+        );
+        println!("pi profile case checked");
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("amesh-pi-profile-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&profile).unwrap();
+    let filter = format!(
+        "{}::pi_agent_dir_expands_a_windows_tilde_path",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &filter, "--nocapture"])
+        .env("AMESH_TEST_PI_PROFILE", &profile)
+        .env("USERPROFILE", &profile)
+        .env("PI_CODING_AGENT_DIR", r"~\pi-alt")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&profile);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("pi profile case checked"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /* amesh's program is the file named amesh, or amesh with the platform's executable suffix,
 compared the way the platform compares file names */
 #[test]

@@ -1792,8 +1792,8 @@ fn claude_profile(args: &Args, root: &Path) -> (PathBuf, PathBuf) {
     }
 }
 
-/* pi loads extensions and its MCP config from PI_CODING_AGENT_DIR when set, read the way
-pi-mcp-adapter's getAgentDir reads it; an explicit --home keeps everything under that root */
+/* the extension path follows Pi core's getAgentDir tilde rules; pi-mcp-adapter 7.0.1
+does not expand tilde-backslash. An explicit --home wins */
 fn pi_agent_dir(args: &Args, root: &Path) -> PathBuf {
     let configured = std::env::var("PI_CODING_AGENT_DIR").unwrap_or_default();
     let configured = configured.trim();
@@ -1805,7 +1805,7 @@ fn pi_agent_dir(args: &Args, root: &Path) -> PathBuf {
     }
     match configured.strip_prefix('~') {
         Some("") => root.to_path_buf(),
-        Some(rest) if rest.starts_with('/') => root.join(&rest[1..]),
+        Some(rest) if rest.starts_with(std::path::is_separator) => root.join(&rest[1..]),
         _ => PathBuf::from(configured),
     }
 }
