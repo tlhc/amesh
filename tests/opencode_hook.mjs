@@ -387,10 +387,10 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         assert.equal(peer.stale, false, "the plugin names the build the hub runs");
         const reports = () =>
           activityRequests.filter(
-            (request) => request.body?.state === "idle",
+            (request) => request.body?.session_id === "opencode:ses_open" && request.body?.state === "idle",
           ).length;
-        /* the enrol's own activity report has to land before the refresh count is taken */
-        await Until(() => reports() >= 1, "the opening activity report must land");
+        /* Both the join and connected reports must land before measuring a refresh. */
+        await Until(() => reports() >= 2, "both opening activity reports must land");
         const beforeRefresh = reports();
         await handlers.join({ sessionID: "ses_open", state: "idle" });
         await handlers.join({ sessionID: "ses_open", state: "idle" });
