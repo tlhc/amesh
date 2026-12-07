@@ -4480,6 +4480,7 @@ fn announce_runtime_peer(
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| project_circle(&path));
+    let path = crate::sys::unprefixed(path);
     let mut body = json!({
         "path": path,
         "backend": backend.as_str(),
@@ -5024,6 +5025,7 @@ fn hook(raw: &[String]) -> Result<()> {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| project_circle(&path));
+    let path = crate::sys::unprefixed(path);
     let mut body =
         json!({"path": path, "backend": backend.as_str(), "circle": circle, "session_id": session});
     /* pi's stop is agent_end, which can still have steers queued: pi reports idle when the
