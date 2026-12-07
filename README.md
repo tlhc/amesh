@@ -22,11 +22,19 @@ After `amesh setup`, each runtime calls the hub's tools through MCP (`amesh mcp`
 
 ### Install from GitHub Releases
 
+Linux and macOS:
+
 ```sh
 curl -fsSL https://github.com/tlhc/amesh/releases/latest/download/install.sh | sh
 ```
 
-The release installer uses `curl`. Once installed, amesh connects directly to the Hub.
+Windows (PowerShell):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/tlhc/amesh/releases/latest/download/install.ps1 | iex"
+```
+
+The Linux and macOS installer uses `curl`. Once installed, amesh connects directly to the Hub.
 
 ### Build from source
 
