@@ -107,6 +107,13 @@ jobs:
         if: matrix.lane == 'lifecycle'
         timeout-minutes: 5
         run: python tests/native_smoke.py $env:AMESH_EXE
+      - name: Install Windows pseudo console support
+        if: matrix.lane == 'lifecycle'
+        run: 'python -m pip install --only-binary=:all: pywinpty==3.1.2'
+      - name: Probe TUI in a Windows pseudo console
+        if: matrix.lane == 'lifecycle'
+        timeout-minutes: 3
+        run: python tests/native_tui_windows.py $env:AMESH_EXE
       - name: Install and upgrade acceptance
         if: ${{ !cancelled() && matrix.shell }}
         timeout-minutes: 20
