@@ -475,16 +475,16 @@ class ReleaseTests(unittest.TestCase):
                         release.publish(tag, sha, pathlib.Path("."))
                     github["api"].assert_not_called()
 
-    def test_a_prerelease_installs_from_its_own_tag(self):
+    def test_every_release_installs_the_latest_installer(self):
         sha = "b" * 40
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
              patch.object(release, "notes", return_value=("Summary.", "摘要。")):
-            pre = release.release_body([], "v0.1.12-rc.1", sha, windows=True)
-            final = release.release_body([], "v0.1.12", sha, windows=True)
-        self.assertIn("releases/download/v0.1.12-rc.1/install.sh | sh", pre)
-        self.assertIn("releases/download/v0.1.12-rc.1/install.ps1 | iex", pre)
-        self.assertNotIn("releases/latest/download", pre)
-        self.assertIn("releases/latest/download/install.sh | sh", final)
+            for tag in ("v0.1.12-rc.1", "v0.1.12"):
+                with self.subTest(tag=tag):
+                    body = release.release_body([], tag, sha, windows=True)
+                    self.assertIn("releases/latest/download/install.sh | sh", body)
+                    self.assertIn("releases/latest/download/install.ps1 | iex", body)
+                    self.assertNotIn("releases/download/", body)
 
     def test_backfill_regenerates_a_published_prerelease(self):
         sha = "b" * 40

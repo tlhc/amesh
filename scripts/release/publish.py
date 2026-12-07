@@ -187,8 +187,7 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
          and version(entry["tag_name"]) < version(tag)),
         key=version, reverse=True,
     )
-    source = f"download/{tag}" if prerelease(tag) else "latest/download"
-    releases = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/{source}"
+    releases = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download"
     command = f"```sh\ncurl -fsSL {releases}/install.sh | sh\n```"
     base = None
     for previous in older:
