@@ -808,3 +808,193 @@ fn waiting_to_register_leaves_the_runtime_free_to_serve_health() {
 fn waiting_to_notify_leaves_the_runtime_free_to_serve_health() {
     check_waiting_write_leaves_the_runtime_free("/notify");
 }
+
+#[test]
+fn legacy_schema_rows_and_queue_times_are_migrated() {
+    let path = temp_state("legacy-all-columns");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE peers (peer_id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL,
+         backend TEXT NOT NULL, circle TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL);
+         CREATE TABLE asks (correlation_id TEXT PRIMARY KEY, from_peer TEXT NOT NULL, to_peer TEXT NOT NULL,
+         to_peer_id TEXT NOT NULL, text TEXT NOT NULL, open INTEGER NOT NULL, reply TEXT);
+         CREATE TABLE jobs (job_id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL,
+         path TEXT NOT NULL, backend TEXT NOT NULL, assigned_peer TEXT, state TEXT NOT NULL, result_summary TEXT);
+         CREATE TABLE schedules (schedule_id TEXT PRIMARY KEY, from_peer TEXT NOT NULL, to_peer TEXT NOT NULL,
+         text TEXT NOT NULL, kind TEXT NOT NULL, fire_at INTEGER NOT NULL, every_seconds INTEGER);
+         CREATE TABLE inbox (peer_id TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL,
+         queued_at INTEGER, PRIMARY KEY(peer_id, seq));
+         CREATE TABLE recv_peers (peer_id TEXT PRIMARY KEY);
+         CREATE TABLE mcp_servers (peer_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         INSERT INTO peers VALUES ('worker','worker','/tmp','pi','circle','online','description');
+         INSERT INTO asks VALUES ('ask-old','sender','worker','worker','old ask',1,NULL);
+         INSERT INTO jobs VALUES ('job-old','old job','prompt','/tmp','pi',NULL,'queued',NULL);
+         INSERT INTO schedules VALUES ('sched-old','sender','worker','old schedule','notify',900,NULL);
+         INSERT INTO inbox VALUES ('worker',0,'{\"id\":\"one\",\"type\":\"notify\"}',NULL);
+         INSERT INTO inbox VALUES ('worker',1,'{\"id\":\"two\",\"type\":\"notify\"}',NULL);
+         INSERT INTO recv_peers VALUES ('worker');
+         INSERT INTO mcp_servers VALUES ('worker','[]');",
+    ).unwrap();
+    db.execute_batch(knowledge::SCHEMA).unwrap();
+    db.execute_batch(job_history::SCHEMA).unwrap();
+    db.execute_batch(
+        "INSERT INTO knowledge VALUES ('kn-old','circle','title','body','scope','evidence',
+         'worker','session',100,1000,NULL,NULL,NULL,NULL);
+         INSERT INTO job_history(job_id,circle,title,created_at,state) VALUES ('job-old','circle','old job',100,'queued');
+         INSERT INTO job_attempts(ask_id,job_id,peer_id,opened_at) VALUES ('ask-old','job-old','worker',100);",
+    ).unwrap();
+    let tables = [
+        "peers",
+        "asks",
+        "jobs",
+        "schedules",
+        "inbox",
+        "recv_peers",
+        "mcp_servers",
+        "knowledge",
+        "job_history",
+        "job_attempts",
+    ];
+    let columns = |db: &Connection, table: &str| {
+        let mut statement = db.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let rows = |db: &Connection, table: &str, names: &[String]| {
+        let mut statement = db
+            .prepare(&format!(
+                "SELECT {} FROM {table} ORDER BY rowid",
+                names.join(",")
+            ))
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                (0..names.len())
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let before: Vec<_> = tables
+        .iter()
+        .map(|table| {
+            let mut names = columns(&db, table);
+            if *table == "inbox" {
+                names.retain(|name| name != "queued_at");
+            }
+            let values = rows(&db, table, &names);
+            (names, values)
+        })
+        .collect();
+    drop(db);
+
+    let fresh_path = temp_state("legacy-fresh-columns");
+    let fresh = open_db(&fresh_path, 777).unwrap();
+    let migrated = open_db(&path, 777).unwrap();
+    for (table, (names, values)) in tables.iter().zip(&before) {
+        let mut migrated_columns = columns(&migrated, table);
+        let mut fresh_columns = columns(&fresh, table);
+        migrated_columns.sort();
+        fresh_columns.sort();
+        assert_eq!(migrated_columns, fresh_columns, "{table} columns");
+        assert_eq!(
+            rows(&migrated, table, names),
+            *values,
+            "{table} original values"
+        );
+        let count: i64 = migrated
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, if *table == "inbox" { 2 } else { 1 }, "{table} rows");
+    }
+    let peer_defaults: (String, i64) = migrated
+        .query_row("SELECT session_id,last_seen FROM peers", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(peer_defaults, (String::new(), 0));
+    let job_defaults: (String, String, String, i64, i64, Option<String>) = migrated
+        .query_row(
+            "SELECT circle,depends_on,from_peer,dispatch,watch,remote_assignee FROM jobs",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        job_defaults,
+        (String::new(), "[]".into(), String::new(), 0, 0, None)
+    );
+    let ask_defaults: (i64, String, String, Option<i64>) = migrated
+        .query_row(
+            "SELECT failed,from_circle,to_circle,watch_until FROM asks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(ask_defaults, (0, String::new(), String::new(), None));
+    use rusqlite::types::Value as SqlValue;
+    for (sql, expected) in [
+        (
+            "SELECT pruned_at,owner FROM recv_peers",
+            vec![SqlValue::Integer(0), SqlValue::Text(String::new())],
+        ),
+        (
+            "SELECT circle FROM schedules",
+            vec![SqlValue::Text(String::new())],
+        ),
+        (
+            "SELECT ask_id,nudge_at,finished_at,created_at,handoff,watch_deadline FROM jobs",
+            vec![SqlValue::Null; 6],
+        ),
+        (
+            "SELECT closed_at,opened_at,closed_by,watch_sent FROM asks",
+            vec![SqlValue::Null; 4],
+        ),
+    ] {
+        let actual: Vec<SqlValue> = migrated
+            .query_row(sql, [], |row| {
+                (0..expected.len()).map(|i| row.get(i)).collect()
+            })
+            .unwrap();
+        assert_eq!(actual, expected, "{sql}");
+    }
+    let times: Vec<(i64, String, Option<i64>)> = {
+        let mut statement = migrated
+            .prepare("SELECT seq,payload,queued_at FROM inbox ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        times,
+        vec![
+            (0, "{\"id\":\"one\",\"type\":\"notify\"}".into(), Some(777)),
+            (1, "{\"id\":\"two\",\"type\":\"notify\"}".into(), Some(777))
+        ]
+    );
+    drop(migrated);
+    drop(fresh);
+    let hub = Hub::open_at(&path, 777).unwrap();
+    assert_eq!(hub.jobs["job-old"].title, "old job");
+    assert_eq!(hub.asks["ask-old"].text, "old ask");
+    assert_eq!(hub.inbox.records("worker").len(), 2);
+}

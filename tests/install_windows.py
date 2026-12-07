@@ -5,6 +5,7 @@ The product script is rendered only into the test's private directory. Both shel
 serially because the real HKCU Path value is shared.
 """
 import argparse
+from contextlib import closing
 import ctypes
 from ctypes import wintypes
 import functools
@@ -18,6 +19,7 @@ import re
 import shutil
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,9 @@ import urllib.request
 import winreg
 import zipfile
 from unittest.mock import patch
+
+from upgrade_state import (UpgradeState, historical_repo, previous_platform_release, release_pages, restore_backup,
+                           verify_historical_archive, version_key)
 
 PROJECT = Path(__file__).resolve().parents[1]
 INSTALLER = PROJECT / "scripts/release/install.ps1"
@@ -171,6 +176,7 @@ class InstallTests(unittest.TestCase):
         self.assets.mkdir()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("AMESH_", "PI_", "CODEX_", "CLAUDE_", "OPENCODE_", "XDG_"))}
+        self.env.pop("GH_TOKEN", None)
         # Python can inherit pwsh's module path even when it starts Windows PowerShell.
         self.env.pop("PSMODULEPATH", None)
         with socket.socket() as s:
@@ -308,6 +314,14 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_version_vectors(self):
+        cases = json.loads(VECTORS.read_text())
+        for i, left in enumerate(cases["ascending"]):
+            for j, right in enumerate(cases["ascending"]):
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(version_key("v" + left) <= version_key("v" + right), i <= j)
+        for invalid in cases["invalid"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                version_key("v" + invalid)
         functions = self.source.rsplit("\nInstall-Amesh", 1)[0]
         script = self.root / "versions.ps1"
         path = str(VECTORS).replace("'", "''")
@@ -385,6 +399,104 @@ foreach ($invalid in $cases.invalid) {{
         self.marker.write_text(f"{child.pid}:1\n")
         self.assert_success(self.install())
         self.assertIsNone(self.health())
+
+    def test_historical_release_upgrade_and_rollback(self):
+        repo = historical_repo(self)
+        pages = release_pages(repo)
+        tag = previous_platform_release([entry for page in pages for entry in page],
+                                        f"v{VERSION}", "windows", "x86_64", ".zip")
+        if tag is None:
+            print("historical upgrade skipped: no earlier published release", flush=True)
+            self.skipTest("no earlier published release")
+        print(f"historical Windows upgrade: {tag} -> v{VERSION}", flush=True)
+        name = f"amesh-{tag}-windows-x86_64"
+        download = self.root / "previous"
+        download.mkdir()
+        subprocess.run(["gh", "release", "download", tag, "--repo", repo, "--dir", download,
+                        "--pattern", name + ".zip", "--pattern", "SHA256SUMS"], check=True, timeout=90)
+        archive = download / (name + ".zip")
+        verify_historical_archive(archive, download / "SHA256SUMS")
+        self.target.parent.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as package, self.target.open("wb") as output:
+            with package.open(f"{name}/amesh.exe") as binary:
+                shutil.copyfileobj(binary, output)
+        self.receipt.write_text(RECEIPT + "\n")
+        self.assertEqual(version_of(self.target, self.env), f"amesh {tag[1:]}")
+        setup = self.run_captured([self.target, "setup", "pi", "--peer-id", "historical-worker"], "old Pi setup")
+        self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
+        extension = self.home / ".pi/agent/extensions/amesh.ts"
+        previous = self.root / "previous-amesh.exe"
+        shutil.copy2(self.target, previous)
+        self.start_hub()
+        sample = UpgradeState(self, self.target, self.env, self.home)
+        sample.seed()
+
+        self.stop_hub()
+        self.assertTrue(wait_for(lambda: self.health() is None), "old hub did not stop")
+        sample.capture_timer(self.state)
+        backup = self.root / "before-upgrade.db"
+        with closing(sqlite3.connect(self.state)) as source, closing(sqlite3.connect(backup)) as destination:
+            source.backup(destination)
+        old = self.start_hub()
+        self.assert_success(self.install())
+        current = wait_for(self.identity)
+        self.assertIsNotNone(current)
+        self.assertEqual(current[2], VERSION)
+        self.assertNotEqual(current[0], old[0])
+        self.assertNotEqual(current[0].split(":")[0], old[0].split(":")[0])
+        self.assertEqual(listener_pid(self.port), int(current[0].split(":")[0]))
+        pi_source = extension.read_text(encoding="utf-8")
+        peer = re.search(r'^const peerId = (.+);$', pi_source, re.M)
+        executable = re.search(r'^const executable = (.+);$', pi_source, re.M)
+        self.assertIsNotNone(peer, "the upgraded Pi extension must keep the peer ID")
+        self.assertIsNotNone(executable, "the upgraded Pi extension must name the executable")
+        self.assertEqual(json.loads(peer.group(1)), "historical-worker")
+        self.assertEqual(os.path.normcase(os.path.realpath(json.loads(executable.group(1)))),
+                         os.path.normcase(os.path.realpath(self.target)))
+        sample.check(self.target)
+        opened = sample.acknowledge_open(self.target)
+
+        self.stop_hub()
+        self.assertTrue(wait_for(lambda: self.health() is None), "new hub did not stop")
+        log = (self.root / "rollback-hub.log").open("w+")
+        self.addCleanup(log.close)
+        def start_previous():
+            log.seek(0, os.SEEK_END)
+            position = log.tell()
+            process = subprocess.Popen([previous, "serve"], cwd=self.home, env=self.env,
+                                       stdout=log, stderr=log)
+            def stop():
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
+            self.addCleanup(stop)
+            self.assertTrue(wait_for(lambda: self.health() or process.poll() is not None),
+                            "old hub did not start")
+            if process.poll() is not None:
+                log.flush()
+                log.seek(position)
+                output = log.read()
+                self.fail(f"old hub cannot read restored state: {output}")
+            self.assertEqual(self.health()["version"], tag[1:])
+            return process
+
+        daemon = start_previous()
+        sample.check(previous, drain=False)
+        written = sample.cli("peer", "notify", "worker", "old version writes after upgrade", "--from-peer", "sender")
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        daemon = start_previous()
+        saved = sample.request("/asks/pending?peer_id=worker")
+        self.assertEqual([row["id"] for row in saved["inbox"]], [written["id"]], "old hub's write persisted")
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        print("old hub read and wrote upgraded state", flush=True)
+        restore_backup(self, backup, self.state)
+        daemon = start_previous()
+        sample.expected["asks"][1] = opened
+        sample.check(previous)
+        daemon.terminate()
+        daemon.wait(timeout=10)
 
     def test_hot_reinstall_refreshes_only_existing_integration(self):
         self.assert_success(self.install())

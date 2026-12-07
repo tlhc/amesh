@@ -1,5 +1,6 @@
 """Exercise the installer with actual release assets over an isolated HTTP server."""
 import functools
+from contextlib import closing
 import hashlib
 import http.server
 import json
@@ -9,6 +10,7 @@ import platform
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -17,6 +19,11 @@ import threading
 import time
 import unittest
 import urllib.request
+from unittest.mock import patch
+
+import upgrade_state
+from upgrade_state import (UpgradeState, historical_repo, previous_platform_release, restore_backup, schema,
+                           verify_historical_archive, version_key)
 
 PROJECT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ["AMESH_TEST_RELEASE_BIN"]).resolve()
@@ -40,43 +47,6 @@ def compare_versions(command, *args):
                           capture_output=True, text=True).returncode == 0
 
 
-def previous_platform_release(entries, target, os_name, arch):
-    """The latest earlier formal release, or the latest earlier release with this platform."""
-    previous = None
-    earlier = False
-    formal = "-" not in target
-    has_archive = False
-    for entry in entries:
-        tag = entry.get("tag_name", "")
-        if entry.get("draft") or not tag.startswith("v") or tag == target:
-            continue
-        if not compare_versions('no_newer "$1" "$2"', tag[1:], target[1:]):
-            continue
-        earlier = True
-        if formal and "-" in tag:
-            continue
-        name = f"amesh-{tag}-{os_name}-{arch}.tar.gz"
-        available = any(asset.get("name") == name for asset in entry.get("assets", []))
-        if not formal and not available:
-            continue
-        if previous is None or compare_versions('no_newer "$1" "$2"', previous[1:], tag[1:]):
-            previous = tag
-            has_archive = available
-    if earlier and previous is None:
-        kind = "formal release" if formal else "release"
-        raise ValueError(f"earlier published releases exist, but no eligible {kind} has an archive for {os_name}-{arch}")
-    if previous is not None and not has_archive:
-        raise ValueError(f"earlier formal release {previous} has no archive for {os_name}-{arch}")
-    return previous
-
-
-def verify_historical_archive(archive, checksums):
-    hashes = [fields[0] for line in checksums.read_text().splitlines() if len(fields := line.split()) == 2
-              and fields[1] == archive.name]
-    if len(hashes) != 1 or hashlib.sha256(archive.read_bytes()).hexdigest() != hashes[0].lower():
-        raise ValueError(f"missing, ambiguous or wrong checksum for {archive.name}")
-
-
 class HistoricalReleaseTests(unittest.TestCase):
     @staticmethod
     def entry(tag, platform="macos-arm64", draft=False):
@@ -87,6 +57,19 @@ class HistoricalReleaseTests(unittest.TestCase):
                          [self.entry("v0.1.11-dev")]):
             with self.subTest(releases=releases):
                 self.assertIsNone(previous_platform_release(releases, "v0.1.12-rc.1", "macos", "arm64"))
+
+    def test_missing_historical_repository_fails_in_ci_and_skips_locally(self):
+        with self.subTest(case="ci"), patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=True):
+            try:
+                historical_repo(self)
+            except unittest.SkipTest as error:
+                self.fail(f"CI must fail rather than skip: {error}")
+            except AssertionError as error:
+                self.assertIn("AMESH_TEST_HISTORICAL_REPO", str(error))
+            else:
+                self.fail("CI must reject a missing historical repository")
+        with self.subTest(case="local"), patch.dict(os.environ, {}, clear=True), self.assertRaises(unittest.SkipTest):
+            historical_repo(self)
 
     def test_earlier_release_without_platform_archive_fails(self):
         for target in ("v0.1.12", "v0.1.12-rc.1"):
@@ -112,9 +95,9 @@ class HistoricalReleaseTests(unittest.TestCase):
         releases = [self.entry("v0.1.12-rc.2"), self.entry("v0.1.12-rc.3", "linux-arm64")]
         self.assertEqual(previous_platform_release(releases, "v0.1.12-rc.4", "macos", "arm64"), "v0.1.12-rc.2")
 
-    def test_formal_target_with_only_earlier_prereleases_fails(self):
-        with self.assertRaisesRegex(ValueError, "earlier.*macos-arm64"):
-            previous_platform_release([self.entry("v0.1.12-rc.1")], "v0.1.12", "macos", "arm64")
+    def test_formal_target_with_only_earlier_prereleases_uses_the_platform_archive(self):
+        self.assertEqual(previous_platform_release([self.entry("v0.1.12-rc.1")], "v0.1.12", "macos", "arm64"),
+                         "v0.1.12-rc.1")
 
     def test_historical_archive_requires_one_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,6 +111,27 @@ class HistoricalReleaseTests(unittest.TestCase):
                 with self.subTest(checksums=bad), self.assertRaises(ValueError):
                     checksums.write_text(bad)
                     verify_historical_archive(archive, checksums)
+
+    def test_windows_historical_release_selection(self):
+        def entry(tag, windows=True):
+            name = f"amesh-{tag}-{'windows-x86_64.zip' if windows else 'linux-x86_64.tar.gz'}"
+            return {"tag_name": tag, "draft": False, "assets": [{"name": name}]}
+
+        with self.subTest(case="empty"):
+            self.assertIsNone(previous_platform_release([], "v0.1.12-rc.2", "windows", "x86_64", ".zip"))
+        with self.subTest(case="no_windows_archive"), self.assertRaisesRegex(ValueError, "no eligible archive.*windows"):
+            previous_platform_release([entry("v0.1.11", False)], "v0.1.12-rc.2", "windows", "x86_64", ".zip")
+        releases = [entry("v0.1.11"), entry("v0.1.12-rc.1")]
+        with self.subTest(case="prerelease"):
+            self.assertEqual(previous_platform_release(releases, "v0.1.12-rc.2", "windows", "x86_64", ".zip"), "v0.1.12-rc.1")
+        with self.subTest(case="formal"):
+            self.assertEqual(previous_platform_release(releases, "v0.1.12", "windows", "x86_64", ".zip"), "v0.1.11")
+        with self.subTest(case="first_windows_formal"):
+            releases = [entry("v0.1.11", False), entry("v0.1.12-rc.2")]
+            self.assertEqual(previous_platform_release(releases, "v0.1.12", "windows", "x86_64", ".zip"), "v0.1.12-rc.2")
+        with self.subTest(case="missing_newest_formal"), self.assertRaisesRegex(ValueError, "v0.1.11.*windows-x86_64"):
+            releases = [entry("v0.1.10"), entry("v0.1.11", False), entry("v0.1.12-rc.2")]
+            previous_platform_release(releases, "v0.1.12", "windows", "x86_64", ".zip")
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -151,10 +155,13 @@ class ReleaseVersionTests(unittest.TestCase):
             for j, target in enumerate(VERSION_CASES["ascending"]):
                 with self.subTest(installed=installed, target=target):
                     self.assertEqual(self.call('no_newer "$1" "$2"', installed, target), i <= j)
+                    self.assertEqual(version_key("v" + installed) <= version_key("v" + target), i <= j)
         for invalid in VERSION_CASES["invalid"]:
             for installed, target in ((invalid, "1.0.0"), ("0.1.11", invalid)):
                 with self.subTest(installed=installed, target=target):
                     self.assertFalse(self.call('no_newer "$1" "$2"', installed, target))
+                    with self.assertRaises(ValueError):
+                        version_key("v" + invalid)
 
 
 class QuietServer(http.server.SimpleHTTPRequestHandler):
@@ -546,17 +553,28 @@ class InstallReleaseTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(self.target.is_file())
 
-    @unittest.skipUnless(os.environ.get("AMESH_TEST_HISTORICAL_REPO"), "historical release check runs in release CI")
     def test_historical_release_upgrades_live_hub(self):
-        repo = os.environ["AMESH_TEST_HISTORICAL_REPO"]
-        pages = json.loads(subprocess.check_output(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], text=True, timeout=90))
-        tag = previous_platform_release([entry for page in pages for entry in page],
-                                        self.tag, self.target_os, self.arch)
-        if tag is None:
-            reason = "no earlier published release"
-            print(f"historical upgrade skipped: {reason}", flush=True)
-            self.skipTest(reason)
+        self.historical_upgrade()
+
+    def test_legacy_schema_upgrades_live_hub(self):
+        self.historical_upgrade("v0.1.1")
+
+    def historical_upgrade(self, legacy_tag=None):
+        repo = historical_repo(self)
+        pages = upgrade_state.release_pages(repo)
+        releases = [entry for page in pages for entry in page]
+        if legacy_tag:
+            legacy = next((entry for entry in releases if entry.get("tag_name") == legacy_tag and not entry.get("draft")), None)
+            self.assertIsNotNone(legacy, f"legacy release {legacy_tag} is missing")
+            asset = f"amesh-{legacy_tag}-{self.target_os}-{self.arch}.tar.gz"
+            self.assertTrue(any(item.get("name") == asset for item in legacy.get("assets", [])),
+                            f"legacy release asset {asset} is missing")
+            tag = legacy_tag
+        else:
+            tag = previous_platform_release(releases, self.tag, self.target_os, self.arch)
+            if tag is None:
+                print("historical upgrade skipped: no earlier published release", flush=True)
+                self.skipTest("no earlier published release")
         print(f"historical upgrade: {tag} -> {self.tag} ({self.target_os}-{self.arch})", flush=True)
         bundle = f"amesh-{tag}-{self.target_os}-{self.arch}"
         download = self.root / "previous"
@@ -599,31 +617,39 @@ class InstallReleaseTests(unittest.TestCase):
             with opener.open(f"http://{self.env['AMESH_BIND']}/health", timeout=1) as answer:
                 return json.load(answer)
 
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                old_health = health()
-                break
-            except OSError:
-                if daemon.poll() is not None or time.monotonic() >= deadline:
-                    log.seek(0)
-                    self.fail(f"historical hub did not start: {log.read()}")
-                time.sleep(0.1)
-        self.assertEqual(old_health["version"], tag[1:])
+        def wait_healthy(process, version):
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    answer = health()
+                    self.assertEqual(answer["version"], version)
+                    return answer
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        log.seek(0)
+                        self.fail(f"hub {version} did not start: {log.read()}")
+                    time.sleep(0.1)
+
+        old_health = wait_healthy(daemon, tag[1:])
         state = Path(self.env["AMESH_STATE"])
         inode = state.stat().st_ino
-        for peer in ("sender", "historical-worker"):
-            self.assertTrue(json.loads(cli("peer", "register", "--name", peer, "--backend", "pi",
-                                           "--peer-id", peer, "--path", str(self.home)))["ok"])
-        ask = json.loads(cli("peer", "ask", "historical-worker", "historical open ask",
-                             "--from-peer", "sender", "--watch", "false"))
-        cid = ask["correlation_id"]
+        old_binary = self.root / "previous-amesh"
+        shutil.copy2(self.target, old_binary)
+        sample = UpgradeState(self, self.target, self.env, self.home)
+        sample.seed()
 
-        def wait():
-            return json.loads(cli("peer", "wait", cid, "--timeout-seconds", "0"))
-
-        old_ask = wait()
-        self.assertTrue(old_ask["open"])
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        sample.capture_timer(state)
+        if legacy_tag:
+            with closing(sqlite3.connect(state)) as database:
+                columns = {row[1] for row in database.execute("PRAGMA table_info(jobs)")}
+            self.assertNotIn("remote_assignee", columns, "v0.1.1 must have the older jobs schema")
+        backup = self.root / "before-upgrade.db"
+        with closing(sqlite3.connect(state)) as source, closing(sqlite3.connect(backup)) as destination:
+            source.backup(destination)
+        daemon = subprocess.Popen([self.target, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
+        old_health = wait_healthy(daemon, tag[1:])
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         new_health = health()
@@ -632,21 +658,66 @@ class InstallReleaseTests(unittest.TestCase):
         self.assertIsNone(daemon.poll(), "the original hub process must exec the new binary")
         self.assertEqual(int(state.with_name(state.name + ".pid").read_text().splitlines()[0]), daemon.pid)
         self.assertEqual(state.stat().st_ino, inode)
-        restored = wait()
-        self.assertTrue(restored["open"], "the open ask must survive the upgrade")
-        for key in ("correlation_id", "text", "from_peer_id", "to_peer_id"):
-            self.assertEqual(restored[key], old_ask[key], key)
-        cli("peer", "ack", cid, "--from-peer", "historical-worker", "--message", "historical reply")
-        closed = wait()
-        self.assertFalse(closed["open"])
-        self.assertEqual(closed["reply"], "historical reply")
-        self.assertEqual(closed["closed_by"], "recipient")
+        if legacy_tag:
+            with closing(sqlite3.connect(state)) as database:
+                columns = {row[1] for row in database.execute("PRAGMA table_info(jobs)")}
+            self.assertIn("remote_assignee", columns, "the old jobs schema must be migrated")
+            fresh_state = self.root / "fresh.db"
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                fresh_bind = f"127.0.0.1:{sock.getsockname()[1]}"
+            fresh_env = dict(self.env, AMESH_STATE=str(fresh_state), AMESH_BIND=fresh_bind)
+            fresh = subprocess.Popen([BINARY, "serve"], env=fresh_env, cwd=self.home, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 10
+                while not fresh_state.exists():
+                    self.assertIsNone(fresh.poll(), "fresh reference hub exited")
+                    self.assertLess(time.monotonic(), deadline, "fresh reference hub did not start")
+                    time.sleep(0.1)
+                while True:
+                    try:
+                        with opener.open(f"http://{fresh_bind}/health", timeout=1):
+                            break
+                    except OSError:
+                        self.assertIsNone(fresh.poll(), "fresh reference hub exited")
+                        self.assertLess(time.monotonic(), deadline, "fresh reference hub did not become ready")
+                        time.sleep(0.1)
+            finally:
+                if fresh.poll() is None:
+                    fresh.terminate()
+                fresh.wait(timeout=10)
+            migrated_schema = schema(state)
+            for table, expected_columns in schema(fresh_state).items():
+                self.assertEqual(migrated_schema.get(table), expected_columns, f"legacy schema {table}")
+        sample.check(self.target)
+        opened = sample.acknowledge_open(self.target)
         expected = self.root / "expected-profile"
         expected.mkdir()
         cli("setup", "pi", "--home", str(expected), "--peer-id", "historical-worker")
         self.assertIn('const peerId = "historical-worker"', extension.read_text())
         self.assertTrue(extension.read_bytes() == (expected / ".pi/agent/extensions/amesh.ts").read_bytes(),
                         "the upgraded Pi extension must match a fresh setup by the new binary")
+
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
+        wait_healthy(daemon, tag[1:])
+        sample.check(old_binary, drain=False)
+        written = sample.cli("peer", "notify", "worker", "old version writes after upgrade", "--from-peer", "sender")
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
+        wait_healthy(daemon, tag[1:])
+        saved = sample.request("/asks/pending?peer_id=worker")
+        self.assertEqual([row["id"] for row in saved["inbox"]], [written["id"]], "old hub's write persisted")
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        print("old hub read and wrote upgraded state", flush=True)
+        restore_backup(self, backup, state)
+        daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
+        wait_healthy(daemon, tag[1:])
+        sample.expected["asks"][1] = opened
+        sample.check(old_binary)
 
     def test_live_hub_moves_to_local_without_losing_its_database(self):
         old = self.register_cargo()
