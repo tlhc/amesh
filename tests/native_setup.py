@@ -67,7 +67,8 @@ def free_port():
 
 
 root = tempfile.mkdtemp(prefix="amesh-setup-")
-work = os.path.join(root, "工作区")
+project = os.path.join(root, "项目 仓库")
+work = os.path.join(project, "工作 目录")
 os.makedirs(work)
 
 
@@ -81,7 +82,7 @@ def install(directory):
 
 exe = install("amesh 安装")
 copies = [exe]
-home = os.path.join(root, "home")
+home = os.path.join(root, "用户 目录")
 os.makedirs(home)
 bind = f"127.0.0.1:{free_port()}"
 env = {k: v for k, v in os.environ.items() if not k.startswith(("AMESH_", "CLAUDE_", "CODEX_"))}
@@ -112,7 +113,7 @@ def run(argv, stdin=b"", timeout=60, environment=None):
             process.kill()
             code = None
     with open(out_path, "rb") as f:
-        stdout = f.read().decode(errors="replace")
+        stdout = f.read().decode("utf-8")
     with open(err_path, "rb") as f:
         stderr = f.read().decode(errors="replace")
     return code, stdout, stderr
@@ -316,6 +317,14 @@ def snapshot_peers():
         return {}
 
 
+def peer_rows(address=None):
+    try:
+        with urllib.request.urlopen(f"http://{address or bind}/peers", timeout=2) as answer:
+            return json.loads(answer.read())
+    except OSError:
+        return []
+
+
 def listening_pid(address=None):
     address = address or bind
     port = address.rsplit(":", 1)[1]
@@ -398,6 +407,26 @@ LOAD = ("const { readFileSync } = await import('node:fs');"
         "const source = readFileSync(process.argv[1], 'utf8');"
         "const loaded = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));"
         "if (loaded.default == null) { console.error('no default export'); process.exit(2); }")
+
+
+# A minimal host context, using the real OpenCode plugin's session-open RPC.
+OPEN = (
+    "const cp = (await import('node:child_process')).default;"
+    "const { syncBuiltinESMExports } = await import('node:module');"
+    "const programs = [], execFile = cp.execFile;"
+    "cp.execFile = (program, ...args) => { programs.push(program); return execFile(program, ...args); };"
+    "syncBuiltinESMExports();"
+    + LOAD +
+    "const location = { directory: process.argv[2] };"
+    "const registration = { dispose() {} }; let join;"
+    "const cleanup = await loaded.default.setup({ location,"
+    "rpc: { async register(_, handlers) { join = handlers.join; return registration; } },"
+    "tool: { async transform(callback) { callback({ add() {} }); return registration; } },"
+    "session: { async get({ sessionID }) { return { id: sessionID, location }; },"
+    "async hook() { return registration; } }, event: { async *subscribe() {} } });"
+    "try { const result = await join({ sessionID: process.argv[3], state: 'idle' }, {});"
+    "console.log(JSON.stringify({ ...result, programs })); } finally { await cleanup(); }"
+)
 
 
 def plugin_program(path):
@@ -533,6 +562,8 @@ def codex_hooks(codex_home):
 pi_binds = []
 pi_starters = []
 try:
+    code, _, err = run(["git", "init", "-q", project])
+    check("git initializes the project with a space and Chinese characters", code == 0, err[-400:])
     for round_ in ("once", "twice"):
         for host, peer in (("claude-code", "win-claude"), ("codex", "win-codex")):
             code, out, err = run([exe, "setup", host, "--home", home, "--peer-id", peer])
@@ -563,12 +594,33 @@ try:
         comspec = os.environ.get("COMSPEC", "cmd.exe")
         code, out, err = run(f'"{comspec}" /C "{line}"', payload("win-codex-thread"))
         check("a bare Windows Codex hook also runs in cmd.exe", codex_hook_ran(code, out), f"exit {code}, {err[-300:]}")
+    if windows:
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        command = f'"{comspec}" /D /S /C ""{exe}" hook session --backend=codex --peer-id=win-cmd-path"'
+        code, out, err = run(command, payload("win-cmd-path"))
+        check("cmd.exe runs a hook from the real executable path with a space and Chinese characters",
+              codex_hook_ran(code, out), f"exit {code}, {err[-300:]}")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not {"win-claude", "win-codex"} <= snapshot_peers().keys():
         time.sleep(0.2)
     peers = snapshot_peers()
     check("the hub lists both sessions' peers",
           peers.get("win-claude") == "claude-code" and peers.get("win-codex") == "codex", json.dumps(peers))
+
+    check("the hub state and Codex profile are under the home with a space and Chinese characters",
+          os.path.isfile(os.path.join(home, ".amesh", "state.db"))
+          and os.path.isfile(files["codex"]) and os.path.isfile(files["codex config"]), home)
+    code, out, err = run([exe, "peer", "register", "--name", "path-probe", "--backend", "pi",
+                          "--peer-id", "path-probe", "--path", project])
+    rows = {row.get("peer_id"): row for row in peer_rows()}
+    reference = rows.get("path-probe", {})
+    hook_peers = [rows.get(name, {}) for name in ("win-claude", "win-codex")]
+    check("hooks in the Chinese project subdirectory register its path and share the git root's circle",
+          code == 0 and bool(reference.get("circle"))
+          and bool(reference.get("path")) and same_file(reference["path"], project)
+          and all(row.get("circle") == reference["circle"] and row.get("path")
+                  and same_file(row["path"], work) for row in hook_peers),
+          f"exit {code}, root {reference}, hooks {hook_peers}, {err[-200:]}")
 
     old_short = windows and not line.startswith("& ") and bool(codex_program(line)) and codex_program(line) != exe
     moved = install("第二份 amesh")
@@ -583,12 +635,12 @@ try:
     foreign_kept("through setup --from")
     moved_claude = next((h for h in handlers(read_json(files["claude"]), "SessionStart") if moved in h.get("command", "")), {})
     code, out, err = run_claude_hook(moved_claude, payload("win-claude-moved"))
-    check("the moved Claude hook runs from a path with a space", codex_hook_ran(code, out),
+    check("the moved Claude hook runs from a path with a space and Chinese characters", codex_hook_ran(code, out),
           f"exit {code}, handler {moved_claude}, {err[-300:]}")
     moved_codex = next((h for h in handlers(read_json(files["codex"]), "SessionStart") if codex_names(h, moved)), {})
     moved_line = moved_codex.get("command", "")
     code, out, err = run_codex_hook(moved_line, payload("win-codex-moved"))
-    check("the moved Codex hook line runs from a path with a space", codex_hook_ran(code, out),
+    check("the moved Codex hook line runs from a path with a space and Chinese characters", codex_hook_ran(code, out),
           f"exit {code}, line {moved_line!r}, {err[-300:]}")
     if old_short:
         check("setup --from follows the old Codex short spelling while its executable exists",
@@ -645,7 +697,7 @@ try:
     approved = {"type": "command", "command": "approved-and-turned-off", "timeout": 5}
     unapproved = {"type": "command", "command": "never-approved", "timeout": 5}
     for action in ("setup", "uninstall"):
-        base = os.path.join(root, f"codex-{action}")
+        base = os.path.join(root, f"Codex 用户 {action}")
         os.makedirs(base)
         codex_home = os.path.join(base, ".codex")
         run([exe, "setup", "codex", "--home", base, "--peer-id", "win-codex"])
@@ -688,7 +740,7 @@ try:
                      os.path.join(".config", "opencode", "plugins", "other.js")),
     }
     for host, (plugin_names, foreign_name) in plugin_hosts.items():
-        base = os.path.join(root, f"{host}-setup")
+        base = os.path.join(root, f"{host} 用户 目录")
         foreign_file = os.path.join(base, foreign_name)
         write(foreign_file, "export default {}\n")
         plugins = [os.path.join(base, name) for name in plugin_names]
@@ -697,10 +749,31 @@ try:
             check(f"setup {host} {round_} leaves amesh's plugin naming this copy",
                   code == 0 and plugin_program(plugins[0]) == exe and all(amesh_plugin(path) for path in plugins),
                   f"exit {code} {err[-300:]} {plugin_program(plugins[0])} {[amesh_plugin(path) for path in plugins]}")
-        for path in plugins:
-            code, _, err = run([node, "--input-type=module", "-e", LOAD, path]) if node else (None, "", "")
-            check(f"node loads the {os.path.basename(path)} setup {host} wrote", code == 0, err[-300:])
-        code, _, err = run([exe, "uninstall", host, "--home", base, "--apply", "true"])
+        for program in (exe, moved):
+            if program == moved:
+                code, _, err = run([moved, "setup", host, "--home", base, "--from", exe])
+                check(f"setup {host} --from moves its plugin to a path with a space and Chinese characters",
+                      code == 0 and plugin_program(plugins[0]) == moved and all(amesh_plugin(path) for path in plugins),
+                      f"exit {code}, {plugin_program(plugins[0])}, {err[-300:]}")
+            for path in plugins:
+                code, _, err = run([node, "--input-type=module", "-e", LOAD, path]) if node else (None, "", "")
+                check(f"node loads the {os.path.basename(path)} setup {host} wrote ({'moved' if program == moved else 'fresh'})",
+                      code == 0, err[-300:])
+            if host == "opencode" and node:
+                session = "native-path-moved" if program == moved else "native-path-fresh"
+                code, out, err = run([node, "--input-type=module", "-e", OPEN, plugins[0], work, session])
+                try:
+                    reply = json.loads(out)
+                except ValueError:
+                    reply = {}
+                calls = reply.get("programs") or []
+                peer = next((row for row in peer_rows() if row.get("peer_id") == reply.get("peerID")), {})
+                check(f"OpenCode's plugin registers through the {'moved' if program == moved else 'fresh'} Chinese executable",
+                      code == 0 and bool(calls) and all(same_file(call, program) for call in calls)
+                      and peer.get("backend") == "opencode" and peer.get("session_id") == f"opencode:{session}"
+                      and bool(peer.get("path")) and same_file(peer["path"], work),
+                      f"exit {code}, reply {reply}, peer {peer}, {err[-300:]}")
+        code, _, err = run([moved, "uninstall", host, "--home", base, "--apply", "true"])
         check(f"uninstall {host} takes amesh's plugin out",
               code == 0 and not any(os.path.exists(path) for path in plugins), err[-300:])
         with open(foreign_file, encoding="utf-8") as f:
@@ -711,7 +784,7 @@ try:
     opencode = shutil.which("opencode")
     check("a real OpenCode is on PATH", opencode is not None)
     if opencode:
-        base = os.path.join(root, "opencode-paths")
+        base = os.path.join(root, "OpenCode 默认 目录")
         os.makedirs(base)
         moved_off = ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                      "HOME" if windows else "USERPROFILE")
@@ -748,11 +821,18 @@ try:
               f"shortening a file through a handle opened to append {(out or err).strip()[-120:]}")
     pi_cases = [("the default home", None, False), ("a log over its cap", None, True)]
     if windows:
-        pi_cases.append(("HOME at another Windows path", os.path.join(root, "home-elsewhere"), False))
+        pi_cases.append(("HOME at another Windows path", os.path.join(root, "另一 用户目录"), False))
     for label, other_home, long_log in pi_cases if node else []:
-        profile = os.path.join(root, f"pi-profile-{len(pi_binds)}")
+        profile = os.path.join(root, f"Pi 用户 {len(pi_binds)}")
         os.makedirs(profile)
         run([exe, "setup", "pi", "--home", profile])
+        program = exe
+        extension = os.path.join(profile, ".pi", "agent", "extensions", "amesh.ts")
+        if label == "the default home":
+            code, _, err = run([moved, "setup", "pi", "--home", profile, "--from", exe])
+            check("setup Pi --from moves the extension in the Chinese profile",
+                  code == 0 and plugin_program(extension) == moved, f"exit {code}, {err[-300:]}")
+            program = moved
         log = os.path.join(profile, ".amesh", "serve.log")
         if long_log:
             write(log, "x" * 1_000_001)
@@ -764,7 +844,7 @@ try:
             os.makedirs(other_home)
             pi_env["HOME"] = other_home
         pi_env["AMESH_BIND"] = address
-        starter = subprocess.Popen([node, driver, os.path.join(profile, ".pi", "agent", "extensions", "amesh.ts"), work],
+        starter = subprocess.Popen([node, driver, extension, work],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env=pi_env, cwd=work, start_new_session=not windows)
         pi_starters.append(starter)
@@ -774,7 +854,7 @@ try:
         hub = listening_pid(address)
         sessions = pi_sessions(address)
         check(f"Pi's extension starts a hub of this copy of amesh and registers the session ({label})",
-              returned and hub is not None and same_file(program_of(hub) or root, exe) and len(sessions) == 1,
+              returned and hub is not None and same_file(program_of(hub) or root, program) and len(sessions) == 1,
               f"hub {hub} runs {program_of(hub) if hub else None}, sessions {sessions}; the extension printed {printed[-5:]}")
         check(f"Pi's extension keeps amesh's state and log under Pi's own profile ({label})",
               os.path.exists(os.path.join(profile, ".amesh", "state.db"))
