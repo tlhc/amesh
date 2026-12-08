@@ -127,7 +127,7 @@ fn config_dirs(default: PathBuf, configured: Option<PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
-fn setting<T: serde::de::DeserializeOwned>(source: &str, prefix: &str) -> Option<T> {
+pub(super) fn setting<T: serde::de::DeserializeOwned>(source: &str, prefix: &str) -> Option<T> {
     source
         .lines()
         .find_map(|line| line.strip_prefix(prefix)?.strip_suffix(';'))

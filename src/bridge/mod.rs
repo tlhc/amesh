@@ -123,8 +123,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let name = parse_flag(args, "name").unwrap_or_else(|| peer_id.clone());
     let path = parse_flag(args, "path")
         .unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string());
-    let circle =
-        parse_flag(args, "circle").unwrap_or_else(|| crate::cli::project_circle(Path::new(&path)));
+    let circle = match parse_flag(args, "circle") {
+        Some(circle) => circle,
+        None => crate::cli::project_circle(Path::new(&path))?,
+    };
     /* the thread the bridge serves is the peer's session, so the drainer loop it hands off
     to trusts it as the owner and injects there */
     let registration = json!({

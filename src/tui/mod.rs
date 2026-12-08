@@ -2377,7 +2377,7 @@ fn parse(args: &[String]) -> Result<Opts> {
         }
     }
     if opts.circle.is_none() && !all {
-        opts.circle = Some(crate::cli::project_circle(&std::env::current_dir()?));
+        opts.circle = Some(crate::cli::project_circle(&std::env::current_dir()?)?);
     }
     /* the theme lives in the amesh directory beside the hub's config.toml */
     let saved = crate::cli::state_file().with_file_name("tui-theme.json");

@@ -658,7 +658,13 @@ fn bind_codex_peer(
 ) -> Option<String> {
     let mut slot = identity.lock().ok()?;
     if slot.is_none() {
-        *slot = announce_runtime_peer(Backend::Codex, cwd, claimed, thread);
+        *slot = match announce_runtime_peer(Backend::Codex, cwd, claimed, thread) {
+            Ok(peer) => peer,
+            Err(error) => {
+                eprintln!("amesh: {error}");
+                None
+            }
+        };
     }
     slot.clone()
 }
@@ -1045,21 +1051,67 @@ fn derived_peer_id(path: &Path, backend: &str) -> String {
     format!("{}-{backend}", folder_name(path))
 }
 
-fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let output = crate::sys::program("git")
+fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
+    let seconds = env_secs("AMESH_GIT_SECS", 3);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let timeout = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "git identity lookup for {} timed out after {seconds} seconds",
+                cwd.display()
+            ),
+        )
+    };
+    let Ok(mut child) = crate::sys::program("git")
         .current_dir(cwd)
         .args(["rev-parse", "--git-common-dir"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !remaining(deadline).is_zero() => {
+                std::thread::sleep(remaining(deadline).min(Duration::from_millis(1)));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timeout());
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
+    };
+    if !status.success() {
+        return Ok(None);
     }
-    let raw = String::from_utf8(output.stdout).ok()?;
+    let bytes = match rx.recv_timeout(remaining(deadline)) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout()),
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
     let raw = raw.trim();
     if raw.is_empty() {
-        return None;
+        return Ok(None);
     }
     let candidate = Path::new(raw);
     let abs = if candidate.is_absolute() {
@@ -1067,20 +1119,20 @@ fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(candidate)
     };
-    Some(crate::sys::canonical(&abs).unwrap_or(abs))
+    Ok(Some(crate::sys::canonical(&abs).unwrap_or(abs)))
 }
 
 /* the circle hashes the directory that holds .git, which is the directory itself before
 git init, so init keeps the circle and linked worktrees share the main checkout's. A common
 dir under another name (a bare repo, a submodule) is hashed as it is */
-pub(crate) fn project_circle(path: &Path) -> String {
-    let root = match git_common_dir(path) {
+pub(crate) fn project_circle(path: &Path) -> io::Result<String> {
+    let root = match git_common_dir(path)? {
         Some(dir) if dir.ends_with(".git") => dir.parent().unwrap_or(&dir).to_path_buf(),
         Some(dir) => dir,
         None => crate::sys::canonical(path).unwrap_or_else(|_| path.to_path_buf()),
     };
     let hex = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
-    format!("project-{}", &hex[..12])
+    Ok(format!("project-{}", &hex[..12]))
 }
 
 fn filter_peers(peers: Value, circle: &str) -> Result<Value> {
@@ -1139,7 +1191,7 @@ fn peer(raw: &[String]) -> Result<Value> {
             let circle = if let Some(name) = args.flags.get("circle") {
                 name.clone()
             } else if let Some(cwd) = args.flags.get("cwd") {
-                project_circle(&PathBuf::from(cwd))
+                project_circle(&PathBuf::from(cwd))?
             } else {
                 return Ok(peers);
             };
@@ -1149,7 +1201,11 @@ fn peer(raw: &[String]) -> Result<Value> {
             args.count(0, 0)?;
             let cwd = std::env::current_dir()?;
             let path = args.flags.get("path").map(PathBuf::from).unwrap_or(cwd);
-            let mut body = json!({"path": &path, "backend": "pi", "circle": project_circle(&path)});
+            let circle = match args.flags.get("circle") {
+                Some(circle) => circle.clone(),
+                None => project_circle(&path)?,
+            };
+            let mut body = json!({"path": &path, "backend": "pi", "circle": circle});
             args.copy(&mut body);
             request("POST", "/peers", Some(body))
         }
@@ -1861,7 +1917,8 @@ fn doctor(args: &Args) -> Result<Value> {
             opencode_dir(args, &root)?.join("plugins/amesh/server.js"),
         ),
     ] {
-        let installed = fs::read_to_string(&path).is_ok_and(|text| {
+        let source = fs::read_to_string(&path).ok();
+        let installed = source.as_deref().is_some_and(|text| {
             if backend == Backend::Pi {
                 return text.contains(AMESH_PI_HOOK_MARK);
             }
@@ -1870,7 +1927,7 @@ fn doctor(args: &Args) -> Result<Value> {
                     && fs::read_to_string(path.with_file_name("tui.js"))
                         .is_ok_and(|source| source.starts_with(AMESH_OPENCODE_HOOK_MARK));
             }
-            serde_json::from_str::<Value>(&text).is_ok_and(|config| {
+            serde_json::from_str::<Value>(text).is_ok_and(|config| {
                 AMESH_HOOK_EVENTS
                     .iter()
                     .filter(|(event, _)| {
@@ -1891,6 +1948,50 @@ fn doctor(args: &Args) -> Result<Value> {
         });
         let mut runtime =
             json!({"available": crate::sys::on_path(binary), "hooks_installed": installed});
+        if backend == Backend::Pi && installed {
+            let source = source.as_deref().unwrap_or_default();
+            let executable = setup_update::setting::<String>(source, "const executable = ");
+            let peer = setup_update::setting::<Option<String>>(source, "const peerId = ");
+            let build = setup_update::setting::<String>(source, "const build = ");
+            let stale = build
+                .as_deref()
+                .map(|build| build != crate::hub::pi_extension_build());
+            let mut extension = json!({"path": path, "executable": executable, "stale": stale});
+            let same = executable.as_deref().is_some_and(|name| {
+                Path::new(name).is_absolute()
+                    && crate::sys::canonical(name)
+                        .ok()
+                        .zip(
+                            std::env::current_exe()
+                                .ok()
+                                .and_then(|path| crate::sys::canonical(path).ok()),
+                        )
+                        .is_some_and(|(installed, current)| installed == current)
+            });
+            if same && stale == Some(true) {
+                if let Some(peer) = peer {
+                    let mut refresh = vec![
+                        executable.clone().unwrap(),
+                        "setup".to_string(),
+                        "pi".to_string(),
+                    ];
+                    if args.flags.contains_key("home") {
+                        refresh.extend([
+                            "--home".into(),
+                            crate::sys::unprefixed(root.clone())
+                                .to_string_lossy()
+                                .into_owned(),
+                        ]);
+                    }
+                    if let Some(peer) = peer {
+                        refresh.extend(["--peer-id".into(), peer]);
+                    }
+                    extension["refresh"] = json!(refresh);
+                    extension["restart"] = json!("start new Pi sessions after setup; running Pi sessions keep the old extension");
+                }
+            }
+            runtime["extension"] = extension;
+        }
         if backend == Backend::Codex {
             let mcp = read_optional(&codex.join("config.toml"))
                 .ok()
@@ -4168,7 +4269,7 @@ async fn hook_ws_once(
     if let Some(body) = registration {
         let _ = request("POST", "/peers", Some(body.clone()));
     } else {
-        let _ = announce_runtime_peer(target.backend(), &cwd, Some(peer_id), None);
+        let _ = announce_runtime_peer(target.backend(), &cwd, Some(peer_id), None)?;
     }
     let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
     let url = format!("ws://{bind}/ws");
@@ -4474,12 +4575,17 @@ fn announce_runtime_peer(
     cwd: &Path,
     claimed: Option<&str>,
     thread: Option<&str>,
-) -> Option<String> {
-    let path = crate::sys::canonical(cwd).ok()?;
-    let circle = std::env::var("AMESH_CIRCLE")
+) -> io::Result<Option<String>> {
+    let Ok(path) = crate::sys::canonical(cwd) else {
+        return Ok(None);
+    };
+    let circle = match std::env::var("AMESH_CIRCLE")
         .ok()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| project_circle(&path));
+    {
+        Some(circle) => circle,
+        None => project_circle(&path)?,
+    };
     let path = crate::sys::unprefixed(path);
     let mut body = json!({
         "path": path,
@@ -4495,8 +4601,9 @@ fn announce_runtime_peer(
         body["peer_id"] = json!(peer_id);
         body["name"] = json!(peer_id);
     }
-    let registered = request("POST", "/peers", Some(body)).ok()?;
-    registered["peer_id"].as_str().map(str::to_string)
+    Ok(request("POST", "/peers", Some(body))
+        .ok()
+        .and_then(|registered| registered["peer_id"].as_str().map(str::to_string)))
 }
 
 fn hook_ws_dir() -> Option<PathBuf> {
@@ -5021,10 +5128,19 @@ fn hook(raw: &[String]) -> Result<()> {
         .filter(|cwd| !cwd.is_empty())
         .ok_or("hook requires cwd")?;
     let path = crate::sys::canonical(path).map_err(|error| format!("cwd {path}: {error}"))?;
-    let circle = std::env::var("AMESH_CIRCLE")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| project_circle(&path));
+    let circle = match std::env::var("AMESH_CIRCLE").ok().filter(|v| !v.is_empty()) {
+        Some(circle) => circle,
+        None => match project_circle(&path) {
+            Ok(circle) => circle,
+            Err(error) => {
+                eprintln!("amesh: {error}");
+                if backend == Backend::Pi {
+                    println!("{{}}");
+                }
+                return Ok(());
+            }
+        },
+    };
     let path = crate::sys::unprefixed(path);
     let mut body =
         json!({"path": path, "backend": backend.as_str(), "circle": circle, "session_id": session});

@@ -39,11 +39,11 @@ async fn inject_claude_inbox_writes_user_frame() {
 
 #[test]
 fn project_circle_truncates_sha256() {
-    let circle = project_circle(Path::new("/tmp"));
+    let circle = project_circle(Path::new("/tmp")).unwrap();
     assert!(circle.starts_with("project-"));
     assert_eq!(circle.len(), "project-".len() + 12);
     assert!(circle.chars().skip(8).all(|ch| ch.is_ascii_hexdigit()));
-    assert_eq!(circle, project_circle(Path::new("/tmp")));
+    assert_eq!(circle, project_circle(Path::new("/tmp")).unwrap());
 }
 
 #[test]

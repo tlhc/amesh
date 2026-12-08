@@ -749,6 +749,35 @@ try:
             check(f"setup {host} {round_} leaves amesh's plugin naming this copy",
                   code == 0 and plugin_program(plugins[0]) == exe and all(amesh_plugin(path) for path in plugins),
                   f"exit {code} {err[-300:]} {plugin_program(plugins[0])} {[amesh_plugin(path) for path in plugins]}")
+        if host == "pi":
+            code, _, err = run([exe, "setup", "pi", "--home", base, "--peer-id", "native-pinned"])
+            with open(plugins[0], encoding="utf-8") as f:
+                original = f.read()
+            def doctor_pi():
+                result, out, error = run([exe, "doctor", "--home", base])
+                try:
+                    extension = json.loads(out).get("runtimes", {}).get("pi", {}).get("extension", {})
+                except ValueError:
+                    extension = {}
+                return result, extension, error
+            result, extension, error = doctor_pi()
+            with open(plugins[0], encoding="utf-8") as f:
+                unchanged = f.read() == original
+            check("doctor recognises the current Pi extension without writing it",
+                  code == 0 and result == 0 and extension.get("stale") is False and unchanged, error[-300:])
+            stale = re.sub(r'^const build = .*;$', 'const build = "stale";', original, count=1, flags=re.M)
+            write(plugins[0], stale)
+            result, extension, error = doctor_pi()
+            with open(plugins[0], encoding="utf-8") as f:
+                unchanged = f.read() == stale
+            refresh = extension.get("refresh") or []
+            check("doctor gives a pinned, profile-aware Pi refresh without writing it",
+                  result == 0 and extension.get("stale") is True and unchanged
+                  and len(refresh) == 7 and same_file(refresh[0], exe) and refresh[1:4] == ["setup", "pi", "--home"]
+                  and same_file(refresh[4], base) and refresh[5:] == ["--peer-id", "native-pinned"]
+                  and extension.get("restart") == "start new Pi sessions after setup; running Pi sessions keep the old extension",
+                  str(extension) + error[-300:])
+            write(plugins[0], original)
         for program in (exe, moved):
             if program == moved:
                 code, _, err = run([moved, "setup", host, "--home", base, "--from", exe])

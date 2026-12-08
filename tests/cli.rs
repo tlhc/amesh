@@ -2507,6 +2507,170 @@ fn doctor_reports_checks_when_the_daemon_is_down() {
     assert_eq!(report["runtimes"]["codex"]["mcp_installed"], false);
 }
 
+fn doctor_pi_case(case: &str) {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let home = sandbox.root.join("profile with spaces");
+    fs::create_dir_all(&home).unwrap();
+    let home_arg = home.to_str().unwrap();
+    let mut setup = vec!["setup", "pi", "--home", home_arg];
+    if case == "pinned" {
+        setup.extend(["--peer-id", "pinned-id"]);
+    }
+    assert!(sandbox.run(&setup, None).status.success());
+    let path = home.join(".pi/agent/extensions/amesh.ts");
+    let original = fs::read_to_string(&path).unwrap();
+    let source = match case {
+        "current" => original,
+        "unowned" => "export default function NotAmesh() {}\n".to_string(),
+        "missing" => original
+            .lines()
+            .filter(|line| !line.starts_with("const build = "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "invalid" => original
+            .lines()
+            .map(|line| {
+                if line.starts_with("const build = ") {
+                    "const build = broken;"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "foreign" => {
+            let foreign = sandbox.root.join("foreign amesh");
+            fs::copy(sandbox.amesh(), &foreign).unwrap();
+            original
+                .lines()
+                .map(|line| {
+                    if line.starts_with("const executable = ") {
+                        format!("const executable = {};", json!(foreign))
+                    } else if line.starts_with("const build = ") {
+                        "const build = \"stale\";".to_string()
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        "relative" => original
+            .lines()
+            .map(|line| {
+                if line.starts_with("const executable = ") {
+                    "const executable = \"./amesh\";"
+                } else if line.starts_with("const build = ") {
+                    "const build = \"stale\";"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => original
+            .lines()
+            .map(|line| {
+                if line.starts_with("const build = ") {
+                    "const build = \"stale\";"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    fs::write(&path, source.as_bytes()).unwrap();
+    let before = fs::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let result = sandbox.json(&["doctor", "--home", home_arg], None);
+    assert_eq!(fs::read(&path).unwrap(), before, "doctor must not write");
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        modified,
+        "doctor must not rewrite"
+    );
+    let extension = &result["runtimes"]["pi"]["extension"];
+    match case {
+        "unowned" => assert!(extension.is_null(), "{result}"),
+        "current" => assert_eq!(extension["stale"], false, "{result}"),
+        "missing" | "invalid" => {
+            assert!(extension["stale"].is_null(), "{result}");
+            assert_eq!(extension["executable"], json!(sandbox.amesh()), "{result}");
+            assert!(extension["refresh"].is_null(), "{result}");
+        }
+        "foreign" => {
+            assert_eq!(extension["stale"], true, "{result}");
+            assert_eq!(
+                extension["executable"],
+                json!(sandbox.root.join("foreign amesh"))
+            );
+            assert!(extension["refresh"].is_null(), "{result}");
+        }
+        "relative" => {
+            assert_eq!(extension["stale"], true, "{result}");
+            assert_eq!(extension["executable"], "./amesh", "{result}");
+            assert!(extension["refresh"].is_null(), "{result}");
+            assert!(extension["restart"].is_null(), "{result}");
+        }
+        _ => {
+            assert_eq!(extension["stale"], true, "{result}");
+            let exe = sandbox.amesh();
+            let canonical_home = fs::canonicalize(&home).unwrap();
+            let mut expected = vec![
+                exe.to_str().unwrap(),
+                "setup",
+                "pi",
+                "--home",
+                canonical_home.to_str().unwrap(),
+            ];
+            if case == "pinned" {
+                expected.extend(["--peer-id", "pinned-id"]);
+            }
+            assert_eq!(extension["refresh"], json!(expected), "{result}");
+            assert_eq!(
+                extension["restart"],
+                "start new Pi sessions after setup; running Pi sessions keep the old extension",
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_pi_current() {
+    doctor_pi_case("current");
+}
+#[test]
+fn doctor_pi_stale_pinned() {
+    doctor_pi_case("pinned");
+}
+#[test]
+fn doctor_pi_stale_unpinned() {
+    doctor_pi_case("unpinned");
+}
+#[test]
+fn doctor_pi_foreign() {
+    doctor_pi_case("foreign");
+}
+#[test]
+fn doctor_pi_relative_executable_has_no_refresh() {
+    doctor_pi_case("relative");
+}
+#[test]
+fn doctor_pi_unowned() {
+    doctor_pi_case("unowned");
+}
+#[test]
+fn doctor_pi_missing_build() {
+    doctor_pi_case("missing");
+}
+#[test]
+fn doctor_pi_invalid_build() {
+    doctor_pi_case("invalid");
+}
+
 #[test]
 fn configured_profiles_receive_setup() {
     let sandbox = Sandbox::new();
@@ -12765,4 +12929,410 @@ fn hub_on_its_own_state_leaves_the_pi_inbox_of_a_shared_home_alone() {
         inbox.join("old-pi.jsonl").exists() && inbox.join("old-pi.jsonl.owner").exists(),
         "a hub on AMESH_STATE outside HOME/.amesh must not sweep that home's pi inbox"
     );
+}
+
+fn slow_git_hook(grandchild: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let bin = sandbox.root.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    let script = if grandchild {
+        "#!/bin/sh\n/bin/sleep 4 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n"
+    } else {
+        "#!/bin/sh\nexec /bin/sleep 4\n"
+    };
+    fs::write(&git, script).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let pid_file = sandbox.root.join("git-child.pid");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let payload = json!({"session_id": "timeout-session", "cwd": sandbox.root}).to_string();
+    let start = Instant::now();
+    let output = sandbox.run_text(
+        &[
+            "hook",
+            "session",
+            "--backend",
+            "pi",
+            "--peer-id",
+            "timeout-peer",
+        ],
+        &payload,
+        &[
+            ("PATH", &path),
+            ("AMESH_GIT_SECS", "1"),
+            ("AMESH_TEST_GIT_PID", pid_file.to_str().unwrap()),
+        ],
+    );
+    let elapsed = start.elapsed();
+    if elapsed < Duration::from_secs(3) {
+        if let Ok(pid) = fs::read_to_string(pid_file) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "git lookup took {elapsed:?}"
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("1") && error.contains(sandbox.root.to_str().unwrap()),
+        "{error}"
+    );
+    let peers = sandbox.json(&["peer", "list"], None);
+    assert!(!peers
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["peer_id"] == "timeout-peer"));
+}
+
+#[test]
+fn git_timeout_does_not_register_hook() {
+    slow_git_hook(false);
+}
+#[test]
+fn git_stdout_held_by_grandchild_does_not_register_hook() {
+    slow_git_hook(true);
+}
+
+fn slow_git_command(case: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let bin = sandbox.root.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 4\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let root = sandbox.root.to_str().unwrap();
+    let args = match case {
+        "list" => vec!["peer", "list", "--cwd", root],
+        "register" => vec!["peer", "register", "--path", root],
+        "tui" => vec!["tui"],
+        "bridge" => vec![
+            "bridge",
+            "--peer-id",
+            "b",
+            "--thread-id",
+            "t",
+            "--path",
+            root,
+        ],
+        _ => unreachable!(),
+    };
+    let start = Instant::now();
+    let output = sandbox.run_text(&args, "", &[("PATH", &path), ("AMESH_GIT_SECS", "1")]);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{case} took {:?}",
+        start.elapsed()
+    );
+    assert!(!output.status.success(), "{case}: {output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("timed out") && error.contains(root),
+        "{case}: {error}"
+    );
+    assert_eq!(
+        sandbox
+            .json(&["peer", "list"], None)
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn git_timeout_peer_list_is_an_error() {
+    slow_git_command("list");
+}
+#[test]
+fn git_timeout_peer_register_is_an_error() {
+    slow_git_command("register");
+}
+#[test]
+fn git_timeout_tui_is_an_error() {
+    slow_git_command("tui");
+}
+#[test]
+fn git_timeout_bridge_is_an_error() {
+    slow_git_command("bridge");
+}
+
+#[test]
+fn explicit_circles_skip_git_for_hook_and_peer_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let bin = sandbox.root.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = sandbox.root.join("git-called");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mark = mark.to_str().unwrap();
+    let root = sandbox.root.to_str().unwrap();
+    let payload = json!({"session_id": "explicit-session", "cwd": root}).to_string();
+    let hook = sandbox.run_text(
+        &[
+            "hook",
+            "session",
+            "--backend",
+            "pi",
+            "--peer-id",
+            "explicit-hook",
+        ],
+        &payload,
+        &[
+            ("PATH", &path),
+            ("AMESH_CIRCLE", "explicit"),
+            ("AMESH_TEST_GIT_MARK", mark),
+        ],
+    );
+    assert!(hook.status.success(), "{hook:?}");
+    let register = sandbox.run_text(
+        &[
+            "peer",
+            "register",
+            "--peer-id",
+            "explicit-peer",
+            "--path",
+            root,
+            "--circle",
+            "explicit",
+        ],
+        "",
+        &[("PATH", &path), ("AMESH_TEST_GIT_MARK", mark)],
+    );
+    assert!(register.status.success(), "{register:?}");
+    let list = sandbox.run_text(
+        &["peer", "list", "--cwd", root, "--circle", "explicit"],
+        "",
+        &[("PATH", &path), ("AMESH_TEST_GIT_MARK", mark)],
+    );
+    assert!(list.status.success(), "{list:?}");
+    assert!(
+        !Path::new(mark).exists(),
+        "explicit circles must bypass git"
+    );
+}
+
+#[test]
+fn missing_git_retains_non_repository_path_circle() {
+    use sha2::{Digest, Sha256};
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let empty = sandbox.root.join("empty-bin");
+    fs::create_dir(&empty).unwrap();
+    let output = sandbox.run_text(
+        &["peer", "register", "--peer-id", "path-peer"],
+        "",
+        &[("PATH", empty.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let peer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let canonical = fs::canonicalize(&sandbox.root).unwrap();
+    let hex = format!(
+        "{:x}",
+        Sha256::digest(canonical.to_string_lossy().as_bytes())
+    );
+    assert_eq!(peer["circle"], format!("project-{}", &hex[..12]));
+}
+
+#[test]
+fn doctor_pi_configured_profile_keeps_pin_without_home_flag() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let profile = sandbox.root.join("pi profile with spaces");
+    fs::create_dir_all(&profile).unwrap();
+    let profile = profile.to_str().unwrap();
+    let setup = sandbox.run_text(
+        &["setup", "pi", "--peer-id", "pinned-id"],
+        "",
+        &[("PI_CODING_AGENT_DIR", profile)],
+    );
+    assert!(setup.status.success(), "{setup:?}");
+    let file = Path::new(profile).join("extensions/amesh.ts");
+    let source = fs::read_to_string(&file).unwrap();
+    let stale = source
+        .lines()
+        .map(|line| {
+            if line.starts_with("const build = ") {
+                "const build = \"stale\";"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&file, stale.as_bytes()).unwrap();
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    let out = sandbox.run_text(&["doctor"], "", &[("PI_CODING_AGENT_DIR", profile)]);
+    assert!(out.status.success(), "{out:?}");
+    let doctor: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doctor["runtimes"]["pi"]["extension"]["refresh"],
+        json!([sandbox.amesh(), "setup", "pi", "--peer-id", "pinned-id"])
+    );
+    assert_eq!(fs::read(&file).unwrap(), stale.as_bytes());
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn doctor_pi_refresh_argv_keeps_executable_with_spaces() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let executable = sandbox.root.join("tool with spaces/amesh");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::copy(sandbox.amesh(), &executable).unwrap();
+    let out = sandbox
+        .command_for(&executable)
+        .args(["setup", "pi", "--peer-id", "pinned"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let file = sandbox.root.join(".pi/agent/extensions/amesh.ts");
+    let source = fs::read_to_string(&file).unwrap();
+    let stale = source
+        .lines()
+        .map(|line| {
+            if line.starts_with("const build = ") {
+                "const build = \"stale\";"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&file, stale.as_bytes()).unwrap();
+    let out = sandbox
+        .command_for(&executable)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["runtimes"]["pi"]["extension"]["refresh"],
+        json!([executable, "setup", "pi", "--peer-id", "pinned"])
+    );
+    assert_eq!(fs::read(&file).unwrap(), stale.as_bytes());
+}
+
+#[test]
+fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let worker = sandbox.id("worker");
+    register_drain_peer(&sandbox, "codex");
+    sandbox.json(&["jobs", "create", "snapshot", "--from-peer", worker], None);
+    assert_ne!(snapshot_row(&sandbox, worker)["push"], true);
+    let bin = sandbox.root.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\necho started > \"$AMESH_TEST_GIT_MARK\"\n/bin/sleep 1.8\nprintf '.git\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = sandbox.root.join("git-called");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _drainer = KillChild(Some(
+        sandbox
+            .command()
+            .args(["hook", "ws", "--backend", "codex", "--peer-id", worker])
+            .env("PATH", path)
+            .env("AMESH_GIT_SECS", "1")
+            .env("AMESH_TEST_GIT_MARK", &mark)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !mark.exists() {
+        assert!(Instant::now() < deadline, "drainer did not try git");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(2300));
+    let row = snapshot_row(&sandbox, worker);
+    assert_ne!(
+        row["push"], true,
+        "timed-out identity must not attach: {row}"
+    );
+}
+
+#[test]
+fn git_timeout_keeps_codex_mcp_unbound() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let worker = sandbox.id("worker");
+    register_drain_peer(&sandbox, "codex");
+    let bin = sandbox.root.join("fake-bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 4\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"amesh_job_list","arguments":{},"_meta":{"threadId":"thread-1"}}});
+    let output = sandbox.run_text(
+        &["mcp", "--peer-id", worker],
+        &format!("{request}\n"),
+        &[
+            ("PATH", &path),
+            ("AMESH_GIT_SECS", "1"),
+            ("AMESH_BACKEND", "codex"),
+            ("CODEX_THREAD_ID", "thread-1"),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], -32000, "{response}");
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not bound"));
+    let peers = sandbox.json(&["peer", "list"], None);
+    let row = peers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["peer_id"] == worker)
+        .unwrap();
+    assert_eq!(row["session_id"], "thread-1", "{row}");
 }
