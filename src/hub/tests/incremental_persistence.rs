@@ -345,3 +345,93 @@ fn a_write_runs_statements_only_for_the_rows_a_request_changed() {
     assert_eq!(ran, ["asks"], "one changed ask ran statements for {ran:?}");
     assert!(!read_snapshot(&hub.db).unwrap().asks["ask-7"].open);
 }
+
+fn recv_index_fixture() -> TempState {
+    let path = temp_state("recv-index");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE inbox(peer_id TEXT NOT NULL,seq INTEGER NOT NULL,payload TEXT NOT NULL,
+          queued_at INTEGER,PRIMARY KEY(peer_id,seq));
+         INSERT INTO inbox VALUES
+          ('p',0,'not json',100),
+          ('p',1,'{}',101),
+          ('p',2,'{\"id\":\"target\"}',102),
+          ('p',3,'{\"id\":\"target\"}',103),
+          ('p',4,'{\"id\":\"other\"}',104),
+          ('q',0,'{\"id\":\"target\"}',105);",
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn opening_a_legacy_inbox_builds_the_recv_index() {
+    let path = recv_index_fixture();
+    let db = open_db(&path, 100).unwrap();
+    let index: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='inbox_record_id')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(index, "legacy inbox did not gain inbox_record_id");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM inbox", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+}
+
+#[test]
+fn recv_delete_uses_the_expression_index() {
+    let path = recv_index_fixture();
+    let db = open_db(&path, 100).unwrap();
+    let mut plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {INBOX_RECV_DELETE}"))
+        .unwrap();
+    let details = plan
+        .query_map(params!["p", "target"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("inbox_record_id (peer_id=? AND <expr>=?)")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn recv_delete_matches_only_the_named_records_of_that_peer() {
+    let path = recv_index_fixture();
+    let db = open_db(&path, 100).unwrap();
+    assert_eq!(
+        db.execute(INBOX_RECV_DELETE, params!["p", "target"])
+            .unwrap(),
+        2
+    );
+    let remaining = db
+        .prepare("SELECT peer_id,seq,payload FROM inbox ORDER BY peer_id,seq")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        remaining,
+        vec![
+            ("p".into(), 0, "not json".into()),
+            ("p".into(), 1, "{}".into()),
+            ("p".into(), 4, "{\"id\":\"other\"}".into()),
+            ("q".into(), 0, "{\"id\":\"target\"}".into()),
+        ]
+    );
+}

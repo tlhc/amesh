@@ -3072,3 +3072,71 @@ async fn a_hooks_settle_of_the_last_owed_ask_stops_the_transit_clock() {
         "nothing asked is owed any more"
     );
 }
+
+#[tokio::test]
+async fn a_claude_pending_read_matches_any_unexpired_copy_but_not_shown_asks() {
+    let (app, inner, _state) = test_app_with_hub();
+    register(app.clone(), "boss", "pi", "default").await;
+    let _claude = recv_peer(&mut *inner.lock().await, "worker");
+    {
+        let mut hub = inner.lock().await;
+        let worker = hub.peers.get_mut("worker").unwrap();
+        worker.backend = "claude-code".into();
+        worker.session_id = "s1".into();
+    }
+    let mut ids = HashMap::new();
+    for label in ["duplicate", "expired", "shown", "notify", "held"] {
+        let (status, ask) = json_req(
+            app.clone(),
+            "POST",
+            "/ask",
+            json!({"from_peer":"boss","to_peer":"worker","text":label,"watch":false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        ids.insert(label, ask["correlation_id"].as_str().unwrap().to_string());
+    }
+    {
+        let mut hub = inner.lock().await;
+        let now = now_unix();
+        let old = now.saturating_sub(HELD_SECS + 60);
+        hub.live_since.insert("worker".into(), old);
+        let record = |kind, label, at| {
+            QueuedRecord::new(json!({"type":kind,"correlation_id":ids[label]}), at)
+        };
+        hub.inbox.put(
+            "worker",
+            vec![
+                record("ask", "duplicate", old),
+                record("ask", "duplicate", now),
+                record("ask", "expired", old),
+                record("ask", "shown", now),
+                record("notify", "notify", now),
+            ],
+        );
+        hub.shown.insert(ids["shown"].clone(), "s1".into());
+        hub.held_by_claude
+            .entry("worker".into())
+            .or_default()
+            .insert(ids["held"].clone(), Instant::now());
+        persist(&mut hub).unwrap();
+    }
+    let (status, body) = json_req(app, "GET", "/asks/pending?peer_id=worker", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    for (label, expected) in [
+        ("duplicate", true),
+        ("expired", false),
+        ("shown", false),
+        ("notify", false),
+        ("held", true),
+    ] {
+        let row = body["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["correlation_id"] == ids[label])
+            .unwrap();
+        assert_eq!(row["in_transit"], expected, "{label}");
+    }
+    assert_eq!(body["inbox"], json!([]));
+}

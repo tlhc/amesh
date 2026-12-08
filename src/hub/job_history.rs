@@ -1,6 +1,6 @@
 use super::{
-    check_job_circle, database_error, params, Ask, Connection, DiskState, Job, Json, Peer,
-    StatusCode, Value,
+    check_job_circle, database_error, params, unknown_job, Ask, Connection, DiskState, Job, Json,
+    Peer, StatusCode, Value,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::json;
@@ -158,7 +158,7 @@ pub(super) fn read(
         })
         .optional()
         .map_err(database_error)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))))?;
+        .ok_or_else(|| unknown_job(id))?;
     check_job_circle(circle, &job_circle)?;
     let mut attempts = db
         .prepare_cached(

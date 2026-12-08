@@ -328,3 +328,34 @@ fn inboxes_with_the_same_queues_are_equal_whatever_readers_were_told() {
     told.acknowledge("p", "p1");
     assert_ne!(told, untold);
 }
+
+#[test]
+fn a_lease_settles_only_its_ids_and_keeps_queue_order() {
+    let mut inbox = Inbox::default();
+    let now = Instant::now();
+    let records: Vec<_> = (0..1000)
+        .map(|i| QueuedRecord::new(json!({"id": format!("id-{i}")}), i))
+        .chain([QueuedRecord::new(json!({"message": "no id"}), 1000)])
+        .collect();
+    inbox.put("p", records.clone());
+    inbox.put("q", records.clone());
+    let ids = (0..1000)
+        .step_by(2)
+        .map(|i| format!("id-{i}"))
+        .chain(["id-0".into(), "absent".into()])
+        .collect();
+    inbox.lease("p", "lease", ids, now + Duration::from_secs(60));
+    assert!(!inbox.settle("q", "lease", now));
+    assert!(inbox.settle("p", "lease", now));
+    let expected: Vec<_> = records
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .cloned()
+        .chain([records.last().unwrap().clone()])
+        .collect();
+    assert_eq!(inbox.records("p"), expected);
+    assert_eq!(inbox.records("q"), records);
+    assert_eq!(inbox.lease_end("p", now), None);
+    assert!(!inbox.settle("p", "lease", now));
+}

@@ -497,10 +497,10 @@ async fn mcp_job_list_defaults_to_caller_circle() {
     assert_eq!(st, StatusCode::OK);
     let (st, body) = mcp_tool(app.clone(), "amesh_job_status", json!({"job_id": here_id})).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"], "unknown job");
+    assert_eq!(body["error"], format!("unknown job {here_id:?}"));
     let (st, body) = mcp_tool(app, "amesh_job_delete", json!({"job_id": here_id})).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"], "unknown job");
+    assert_eq!(body["error"], format!("unknown job {here_id:?}"));
 }
 
 #[tokio::test]
@@ -1070,4 +1070,33 @@ async fn a_due_schedule_waits_for_an_absent_target() {
         "the delivery has to be on disk, not only in memory"
     );
     let _ = fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn unknown_job_errors_name_the_requested_id() {
+    let (app, _state) = test_app();
+    let id = " job-missing ";
+    let expected = format!("unknown job {id:?}");
+    let uri = "/jobs/%20job-missing%20";
+    let history = format!("{uri}/history");
+    let mut failed = Vec::new();
+    for (name, method, uri, body) in [
+        ("show", "GET", uri, json!({})),
+        ("update", "PATCH", uri, json!({"state":"queued"})),
+        ("coordinator", "PATCH", uri, json!({"coordinator":"worker"})),
+        ("delete", "DELETE", uri, json!({})),
+        ("history", "GET", history.as_str(), json!({})),
+        (
+            "mcp status",
+            "POST",
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"amesh_job_status","arguments":{"job_id":id}}}),
+        ),
+    ] {
+        let (status, result) = json_req(app.clone(), method, uri, body).await;
+        if status != StatusCode::NOT_FOUND || result["error"] != expected {
+            failed.push(format!("{name}: {status} {result}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -427,6 +427,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   queued_at INTEGER,
   PRIMARY KEY (peer_id, seq)
 );
+CREATE INDEX IF NOT EXISTS inbox_record_id ON inbox(peer_id, CASE WHEN json_valid(payload) THEN json_extract(payload,'$.id') END);
 CREATE TABLE IF NOT EXISTS recv_peers (
   peer_id TEXT PRIMARY KEY,
   pruned_at INTEGER NOT NULL DEFAULT 0,
@@ -3443,17 +3444,25 @@ async fn pending_asks(
     let held_for = Duration::from_secs(crate::cli::env_secs("AMESH_HELD_SECS", HELD_SECS));
     let live_since = hub.live_since.get(&peer_id).copied().unwrap_or(0);
     let shown = |cid: &str| ask_was_shown(&hub, &peer_id, cid);
+    let in_flight: HashSet<&str> = if claude && hub.recv_live.contains(&peer_id) {
+        let now = now_unix();
+        hub.inbox
+            .records(&peer_id)
+            .iter()
+            .filter(|record| {
+                record.event()["type"] == "ask"
+                    && now.saturating_sub(record.queued_at().max(live_since)) < held_for.as_secs()
+            })
+            .filter_map(|record| record.event()["correlation_id"].as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let in_transit = |ask: &Ask| {
         let cid = ask.correlation_id.as_str();
         claude
             && !shown(cid)
-            && ((hub.recv_live.contains(&peer_id)
-                && hub.inbox.records(&peer_id).iter().any(|record| {
-                    record.event()["type"] == "ask"
-                        && record.event()["correlation_id"] == cid
-                        && now_unix().saturating_sub(record.queued_at().max(live_since))
-                            < held_for.as_secs()
-                }))
+            && (in_flight.contains(cid)
                 || hub
                     .held_by_claude
                     .get(&peer_id)
@@ -5100,6 +5109,13 @@ async fn list_jobs(
     Ok(Json(json!(hub.jobs.values().cloned().collect::<Vec<_>>())))
 }
 
+fn unknown_job(id: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": format!("unknown job {id:?}")})),
+    )
+}
+
 async fn show_job(
     State(app): State<App>,
     headers: HeaderMap,
@@ -5111,7 +5127,7 @@ async fn show_job(
         .get(&id)
         .cloned()
         .map(|j| Json(json!(j)))
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))))
+        .ok_or_else(|| unknown_job(&id))
 }
 
 async fn update_job(
@@ -5160,7 +5176,7 @@ async fn update_job(
     let mut hub = app.inner.lock().await;
     let now = now_unix();
     let Some(mut job) = hub.jobs.get(&id).cloned() else {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))));
+        return Err(unknown_job(&id));
     };
     settle_job_from_ask(&mut job, &hub.asks);
     /* running means the hub holds an ask for the job; set by hand, the loop would neither
@@ -5274,7 +5290,7 @@ fn hand_off(
     now: u64,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let Some(circle) = hub.jobs.get(id).map(|job| job.circle.clone()) else {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))));
+        return Err(unknown_job(id));
     };
     let Some(peer) = resolve(hub, to) else {
         return Err((
@@ -5383,7 +5399,7 @@ async fn delete_job(
     let mut hub = app.inner.lock().await;
     let now = now_unix();
     let Some(job) = hub.jobs.get(&id).cloned() else {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))));
+        return Err(unknown_job(&id));
     };
     /* a dependent that is still waiting would wait forever on a job that is gone */
     let mut dependents: Vec<String> = hub
@@ -7122,10 +7138,7 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                 .to_string();
             let hub = app.inner.lock().await;
             let scope = mcp_job_circle(&hub, &args)?;
-            let job = hub
-                .jobs
-                .get(&id)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "unknown job"}))))?;
+            let job = hub.jobs.get(&id).ok_or_else(|| unknown_job(&id))?;
             let caller = args
                 .get("from_peer")
                 .and_then(Value::as_str)
@@ -7709,6 +7722,9 @@ fn acknowledge_event(hub: &mut Hub, peer_id: &str, id: &str) -> bool {
     hub.inbox.acknowledge(peer_id, id)
 }
 
+const INBOX_RECV_DELETE: &str = "DELETE FROM inbox WHERE peer_id=?1
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.id') END=?2";
+
 fn persist_received(
     hub: &mut Hub,
     peer_id: &str,
@@ -7750,11 +7766,7 @@ fn persist_received(
             .insert(cid, Instant::now());
     }
     let committed = write_inbox_change(hub, |tx| {
-        Ok(tx.execute(
-            "DELETE FROM inbox WHERE peer_id=?1
-             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.id') END=?2",
-            params![peer_id, id],
-        )? == expected)
+        Ok(tx.execute(INBOX_RECV_DELETE, params![peer_id, id])? == expected)
     })?;
     acknowledge_event(hub, peer_id, id);
     if !committed {

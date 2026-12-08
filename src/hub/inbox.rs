@@ -65,7 +65,7 @@ impl QueuedRecord {
 struct Lease {
     peer: String,
     until: Instant,
-    ids: Vec<String>,
+    ids: HashSet<String>,
 }
 
 /* what a reader is told of the queues: each record's id and when it was queued, by peer */
@@ -262,8 +262,14 @@ impl Inbox {
 
     pub(super) fn lease(&mut self, peer: &str, id: &str, ids: Vec<String>, until: Instant) {
         let peer = peer.to_string();
-        self.leases
-            .insert(id.to_string(), Lease { peer, until, ids });
+        self.leases.insert(
+            id.to_string(),
+            Lease {
+                peer,
+                until,
+                ids: ids.into_iter().collect(),
+            },
+        );
     }
 
     /* the reader holds what the lease handed it, so those records go; the lease stays until
@@ -276,7 +282,9 @@ impl Inbox {
         let ids = lease.ids.clone();
         let before = self.count(peer);
         self.retain(peer, |held| {
-            !ids.iter().any(|id| held.event()["id"] == id.as_str())
+            !held.event()["id"]
+                .as_str()
+                .is_some_and(|id| ids.contains(id))
         });
         before != self.count(peer)
     }
@@ -303,7 +311,7 @@ impl Inbox {
             lease.until > now
                 && queued
                     .filter_map(|held| held.event()["id"].as_str())
-                    .any(|id| lease.ids.iter().any(|leased| leased == id))
+                    .any(|id| lease.ids.contains(id))
         });
     }
 
