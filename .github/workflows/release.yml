@@ -14,6 +14,9 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      run: ${{ steps.release.outputs.run }}
+      artifacts: ${{ steps.release.outputs.artifacts }}
+      started: ${{ steps.release.outputs.started }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,31 +28,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release/publish.py --plan "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
-  targets:
-    needs: plan
-    if: needs.plan.outputs.tag != ''
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: ubuntu-22.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, opencode_arch: x64, extension: tar.gz }
-          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, target: aarch64-unknown-linux-gnu, opencode_arch: arm64, extension: tar.gz }
-          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin, opencode_arch: x64, extension: zip }
-          - { runner: macos-15, os: macos, arch: arm64, target: aarch64-apple-darwin, opencode_arch: arm64, extension: zip }
-          - { runner: windows-2022, os: windows, arch: x86_64, target: x86_64-pc-windows-msvc }
-    uses: ./.github/workflows/release-target.yml
-    with:
-      runner: ${{ matrix.runner }}
-      os: ${{ matrix.os }}
-      arch: ${{ matrix.arch }}
-      target: ${{ matrix.target }}
-      opencode_arch: ${{ matrix.opencode_arch || '' }}
-      extension: ${{ matrix.extension || '' }}
-      release_tag: ${{ needs.plan.outputs.tag }}
-
   publish:
-    needs: [plan, targets]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.targets.result == 'success' && needs.plan.outputs.tag != '' }}
+    needs: plan
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -63,14 +43,58 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
+          artifact-ids: ${{ needs.plan.outputs.artifacts }}
+          run-id: ${{ needs.plan.outputs.run }}
+          github-token: ${{ github.token }}
           path: dist
-          pattern: '{linux,macos,windows}-*'
           merge-multiple: true
+      - run: python3 scripts/release/publish.py "$RELEASE_TAG" "$GITHUB_SHA" dist "$CI_STARTED"
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          CI_STARTED: ${{ needs.plan.outputs.started }}
+          GH_TOKEN: ${{ github.token }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+
+  smoke:
+    needs: [plan, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/install.sh" | sh
+          test "$("$HOME/.local/bin/amesh" --version)" = "amesh ${RELEASE_TAG#v}"
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/install.ps1 | iex"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = & "$env:LOCALAPPDATA\Programs\amesh\amesh.exe" --version
+          if ($version -ne "amesh $($env:RELEASE_TAG.Substring(1))") { throw "installed amesh reports $version" }
+
+  # Keep promote last: --check-jobs requires every other job of the run to have succeeded.
+  promote:
+    needs: [plan, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: publish-amesh
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
       - run: python3 scripts/release/publish.py --check-jobs
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: python3 scripts/release/publish.py "$RELEASE_TAG" "$GITHUB_SHA" dist
+      - run: python3 scripts/release/publish.py --promote "$RELEASE_TAG" "$GITHUB_SHA"
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

@@ -4,10 +4,12 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, call, patch
 
 path = pathlib.Path(__file__).resolve().parents[1] / "scripts/release/publish.py"
 spec = importlib.util.spec_from_file_location("release", path)
@@ -31,10 +33,11 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Build and test 26 on macos-26.*cancelled.*completed"):
             self.check_jobs([{"jobs": jobs}])
 
-    def test_success_and_skipped_jobs_allow_publication(self):
-        self.check_jobs([{"jobs": [{"name": "build", "status": "completed", "conclusion": "success"},
-                                  {"name": "other platform", "status": "completed", "conclusion": "skipped"},
-                                  {"name": "publish", "status": "in_progress", "conclusion": None}]}])
+    def test_a_skipped_release_job_blocks_promotion(self):
+        jobs = [{"name": "smoke (macos-15)", "status": "completed", "conclusion": "skipped"},
+                {"name": "publish", "status": "in_progress", "conclusion": None}]
+        with self.assertRaisesRegex(ValueError, r"smoke \(macos-15\): skipped"):
+            self.check_jobs([{"jobs": jobs}])
 
     def test_the_current_publish_job_is_excluded(self):
         self.check_jobs([{"jobs": [{"name": "build", "status": "completed", "conclusion": "success"},
@@ -67,9 +70,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("queued test: None (queued)", str(raised.exception))
         self.assertNotIn("publish: ", str(raised.exception))
 
-    def plan(self, tag="v0.1.10", cargo="0.1.10", on_main=True, runs=None):
+    def plan(self, tag="v0.1.10", cargo="0.1.10", on_main=True, runs=None, jobs=None, artifacts=None, current=None):
         if runs is None:
-            runs = [{"path": workflow, "status": "completed", "conclusion": "success"} for workflow in release.CI]
+            runs = green_runs()
+        if jobs is None:
+            jobs = green_jobs()
+        if artifacts is None:
+            artifacts = live_archives()
         with tempfile.TemporaryDirectory() as directory:
             git = ["git", "-C", directory]
             subprocess.run([*git, "init", "-q"], check=True)
@@ -91,6 +98,12 @@ class ReleaseTests(unittest.TestCase):
                 if args[0] != "gh":
                     return real_run(*args)
                 self.gh_calls.append(args)
+                if "/attempts/" in args[-1]:
+                    return json.dumps([{"jobs": jobs}])
+                if "/artifacts?" in args[-1]:
+                    return json.dumps([{"artifacts": artifacts}])
+                if args[-1].endswith("/actions/runs/41"):
+                    return json.dumps(current or runs[0])
                 return json.dumps([{"total_count": len(runs), "workflow_runs": runs}])
 
             previous_directory = pathlib.Path.cwd()
@@ -102,13 +115,142 @@ class ReleaseTests(unittest.TestCase):
                 os.chdir(previous_directory)
 
     def test_matching_tag_on_main_with_green_ci_plans(self):
-        self.assertEqual(self.plan(), "v0.1.10")
-        self.assertEqual(self.gh_calls, [("gh", "api", "--paginate", "--slurp",
-                                          f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={self.sha}"
-                                          "&branch=main&event=push&per_page=100")])
-        green = [{"path": workflow, "status": "completed", "conclusion": "success"} for workflow in release.CI]
+        self.assertEqual(self.plan(), ("v0.1.10", 41, "900,901,902,903,904", CI_START))
+        slurp = ("gh", "api", "--paginate", "--slurp")
+        self.assertEqual(self.gh_calls, [
+            (*slurp, f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={self.sha}&branch=main&event=push&per_page=100"),
+            (*slurp, "repos/{owner}/{repo}/actions/runs/41/attempts/2/jobs?per_page=100"),
+            (*slurp, "repos/{owner}/{repo}/actions/runs/41/artifacts?per_page=100"),
+            ("gh", "api", "--method", "GET", "repos/{owner}/{repo}/actions/runs/41")])
         other = {"path": ".github/workflows/release-notes.yml", "status": "completed", "conclusion": "failure"}
-        self.assertEqual(self.plan(runs=[*green, other]), "v0.1.10")
+        self.assertEqual(self.plan(runs=[*green_runs(), other])[0], "v0.1.10")
+
+    def test_plan_takes_the_live_archive_of_each_target(self):
+        replaced = {"id": 800, "name": "linux-x86_64", "expired": True}
+        logs = {"id": 950, "name": "native-hosts-run-hosts", "expired": False}
+        self.assertEqual(self.plan(artifacts=[replaced, *live_archives(), logs])[2], "900,901,902,903,904")
+
+    def test_each_target_needs_one_live_archive(self):
+        for label, artifacts in (
+                ("missing", live_archives()[:-1]),
+                ("expired", [dict(entry, expired=entry["name"] == "macos-arm64") for entry in live_archives()]),
+                ("duplicate", [*live_archives(), {"id": 960, "name": "linux-arm64", "expired": False}])):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "unexpired .* artifact in CI run 41"):
+                self.plan(artifacts=artifacts)
+
+    def test_plan_needs_one_ci_run(self):
+        with self.assertRaisesRegex(ValueError, "Expected one ci.yml run"):
+            self.plan(runs=[*green_runs(), dict(green_runs()[0], id=99)])
+
+    def test_unsuccessful_ci_job_blocks_the_plan(self):
+        for conclusion, status in (("cancelled", "completed"), ("failure", "completed"), (None, "in_progress")):
+            jobs = [{"name": "test", "status": "completed", "conclusion": "success", "started_at": CI_START},
+                    {"name": "targets (macos-15-intel) / build", "status": status, "conclusion": conclusion,
+                     "started_at": CI_START}]
+            with self.subTest(conclusion=conclusion), \
+                 self.assertRaisesRegex(ValueError, r"targets \(macos-15-intel\) / build: " + str(conclusion)):
+                self.plan(jobs=jobs)
+
+    def test_plan_needs_a_successful_required_gate_per_target(self):
+        def changed(gate, **fields):
+            return [dict(job, **fields) if job["name"] == gate else job for job in green_jobs()]
+
+        for label, jobs in (
+                ("skipped target gate", changed(f"{target('macos-arm64')} / required", conclusion="skipped")),
+                ("missing target gate", [job for job in green_jobs() if job["name"] != f"{target('windows-x86_64')} / required"]),
+                ("gate of one target in place of another",
+                 changed(f"{target('windows-x86_64')} / required", name=f"{target('linux-arm64')} / required")),
+                ("skipped top gate", changed("required", conclusion="skipped"))):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "lacks a successful required gate"):
+                self.plan(jobs=jobs)
+
+    def test_ci_run_changed_while_planning_blocks_the_plan(self):
+        for label, change in (("new attempt", {"run_attempt": 3, "status": "in_progress", "conclusion": None}),
+                              ("failed", {"conclusion": "failure"})):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "changed while planning"):
+                self.plan(current=dict(green_runs()[0], **change))
+
+    def test_plan_reports_the_earliest_job_start(self):
+        rerun = [dict(job, started_at="2026-12-09T06:00:00Z") for job in green_jobs()]
+        self.assertEqual(self.plan(jobs=rerun)[3], "2026-12-09T06:00:00Z")
+        self.assertEqual(self.plan(jobs=[*rerun[1:], dict(rerun[0], started_at=CI_START)])[3], CI_START)
+
+    def test_lower_releases_published_after_ci_started_are_stale(self):
+        later = "2026-12-09T05:30:00Z"
+        entries = [{"tag_name": "v0.1.10-rc.3", "draft": False, "published_at": later},
+                   {"tag_name": "v0.1.9", "draft": False, "published_at": later},
+                   {"tag_name": "v0.1.8", "draft": False, "published_at": "2026-12-09T04:59:59Z"},
+                   {"tag_name": "v0.1.10-rc.4", "draft": True, "published_at": None},
+                   {"tag_name": "v0.1.11", "draft": False, "published_at": later},
+                   {"tag_name": "v0.1.10", "draft": False, "published_at": later},
+                   {"tag_name": "nightly", "draft": False, "published_at": later}]
+        self.assertEqual(release.stale(entries, "v0.1.10", CI_START), ["v0.1.10-rc.3", "v0.1.9"])
+
+    def test_release_published_after_ci_started_blocks_publication(self):
+        sha = "a" * 40
+        lower = {"tag_name": "v0.1.98", "draft": False, "prerelease": False, "published_at": "2026-12-09T05:30:00Z"}
+        with patch.multiple(release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
+                            asset_files=DEFAULT) as github:
+            github["run"].return_value = sha
+            github["tag_target"].return_value = sha
+            github["releases"].return_value = [lower]
+            github["asset_files"].side_effect = AssertionError("unexpected asset preparation")
+            with self.assertRaisesRegex(ValueError, "v0.1.98 was published after the CI run started"):
+                release.publish("v0.1.99", sha, pathlib.Path("."), CI_START)
+            github["api"].assert_not_called()
+
+    def test_rerun_of_a_published_release_checks_its_assets(self):
+        sha, tag = "a" * 40, "v0.1.99"
+        with tempfile.TemporaryDirectory() as output:
+            directory = pathlib.Path(output)
+            write_archives(directory, tag)
+            assets = [{"name": name, "state": "uploaded", "digest": digest}
+                      for name, digest in release.digests(release.asset_files(tag, directory)).items()]
+            for label, published, error in (
+                    ("same assets", assets, None),
+                    ("missing asset", assets[1:], "differ from the CI archives"),
+                    ("replaced asset", [dict(assets[0], digest="sha256:" + "0" * 64), *assets[1:]],
+                     "differ from the CI archives")):
+                entry = {"id": 7, "tag_name": tag, "draft": False, "prerelease": False, "assets": published}
+                with self.subTest(case=label), patch.multiple(
+                        release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT) as github:
+                    github["run"].return_value = sha
+                    github["tag_target"].return_value = sha
+                    github["releases"].return_value = [entry]
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            release.publish(tag, sha, directory, CI_START)
+                    else:
+                        release.publish(tag, sha, directory, CI_START)
+                    github["api"].assert_not_called()
+
+    def test_command_line_wires_plan_outputs_publish_and_promote(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory, "output")
+            output.write_text("before=1\n")
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), \
+                 patch.object(release, "plan_release", return_value=("v0.1.10", 41, "900,901", CI_START)) as plan:
+                release.main(["--plan", "v0.1.10", sha])
+            plan.assert_called_once_with("v0.1.10", sha)
+            self.assertEqual(output.read_text(),
+                             f"before=1\ntag=v0.1.10\nrun=41\nartifacts=900,901\nstarted={CI_START}\n")
+        with patch.object(release, "promote") as promote:
+            release.main(["--promote", "v0.1.13", sha])
+        promote.assert_called_once_with("v0.1.13", sha)
+        with patch.object(release, "publish") as publish:
+            release.main(["v0.1.13", sha, "dist", CI_START])
+        publish.assert_called_once_with("v0.1.13", sha, pathlib.Path("dist"), CI_START)
+
+    def test_the_script_entry_runs_the_command_line(self):
+        result = subprocess.run([sys.executable, str(path), "--plan"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not enough values to unpack", result.stderr)
+
+    def test_archives_match_the_ci_release_targets(self):
+        ci = (pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        targets = [f"{os_name}-{arch}" for os_name, arch in re.findall(r"\bos: (\w+), arch: (\w+)", ci)]
+        self.assertEqual(sorted(targets), sorted(release.ARCHIVES))
 
     def test_tag_must_match_cargo_version(self):
         for tag, cargo in (("v0.1.11", "0.1.10"), ("v0.1.10", "0.1.10-rc.1"), ("v0.1.10-rc.1", "0.1.10")):
@@ -344,7 +486,7 @@ class ReleaseTests(unittest.TestCase):
             github["tag_target"].return_value = sha
             github["releases"].return_value = []
             with self.assertRaisesRegex(ValueError, "Missing build artifact"):
-                release.publish("v0.1.99", sha, pathlib.Path(output))
+                release.publish("v0.1.99", sha, pathlib.Path(output), CI_START)
             github["api"].assert_not_called()
 
     def test_lower_number_on_a_different_history_cannot_publish(self):
@@ -361,7 +503,7 @@ class ReleaseTests(unittest.TestCase):
                               side_effect=AssertionError("unexpected asset preparation")) as assets:
                 git.return_value.returncode = 1
                 with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
-                    release.publish(tag, sha, pathlib.Path("."))
+                    release.publish(tag, sha, pathlib.Path("."), CI_START)
                 git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha, previous])
                 assets.assert_not_called()
 
@@ -376,7 +518,7 @@ class ReleaseTests(unittest.TestCase):
                 github["releases"].return_value = []
                 github["asset_files"].side_effect = AssertionError("unexpected asset preparation")
                 with self.assertRaisesRegex(ValueError, f"must point to {sha}"):
-                    release.publish("v0.1.99", sha, pathlib.Path("."))
+                    release.publish("v0.1.99", sha, pathlib.Path("."), CI_START)
                 github["api"].assert_not_called()
 
     def test_tag_removed_during_upload_blocks_publication(self):
@@ -396,10 +538,10 @@ class ReleaseTests(unittest.TestCase):
                  "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()})
             github["api"].return_value = draft
             with self.assertRaisesRegex(ValueError, "changed while preparing the draft"):
-                release.publish(tag, sha, pathlib.Path(output))
+                release.publish(tag, sha, pathlib.Path(output), CI_START)
             self.assertFalse([call for call in github["api"].call_args_list if call.args[1:2] == ("PATCH",)])
 
-    def test_publish_resumes_draft_by_id_and_keeps_newer_latest(self):
+    def test_publish_resumes_draft_by_id(self):
         sha = "a" * 40
         tag = "v0.1.99"
         draft = {"id": 7, "tag_name": tag, "draft": True, "prerelease": False,
@@ -428,7 +570,7 @@ class ReleaseTests(unittest.TestCase):
             github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(asset(path))
             with patch.object(release.subprocess, "run") as git:
                 git.return_value.returncode = 0
-                release.publish(tag, sha, directory)
+                release.publish(tag, sha, directory, CI_START)
             self.assertEqual(github["upload_asset"].call_count, 7)
             github["api"].assert_called_with("releases/7", "PATCH", draft=False, prerelease=False,
                                              make_latest="false")
@@ -451,11 +593,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(digest, "sha256:" + hashlib.sha256(b"archive").hexdigest())
         self.assertTrue(download.call_args.args[0][-1].endswith("/assets/42"))
 
-    def test_a_prerelease_is_published_as_a_prerelease_and_never_latest(self):
+    def test_publication_sets_the_prerelease_flag_and_leaves_latest_to_promotion(self):
         sha = "a" * 40
         for tag, earlier, prerelease, latest in (
             ("v0.1.12-rc.1", [], True, "false"),
-            ("v0.1.12", [{"tag_name": "v0.1.13-rc.1", "draft": False, "prerelease": True}], False, "true"),
+            ("v0.1.12", [{"tag_name": "v0.1.13-rc.1", "draft": False, "prerelease": True}], False, "false"),
         ):
             draft = {"id": 9, "tag_name": tag, "draft": True, "prerelease": prerelease,
                      "target_commitish": sha, "assets": []}
@@ -481,11 +623,48 @@ class ReleaseTests(unittest.TestCase):
                 github["api"].side_effect = api
                 github["release_body"].return_value = "notes"
                 github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(asset(path))
-                release.publish(tag, sha, pathlib.Path(output))
+                release.publish(tag, sha, pathlib.Path(output), CI_START)
                 created = [call for call in github["api"].call_args_list if call.args[1:2] == ("POST",)]
                 self.assertEqual(created[0].kwargs["prerelease"], prerelease)
                 github["api"].assert_called_with("releases/9", "PATCH", draft=False,
                                                  prerelease=prerelease, make_latest=latest)
+
+    def promote(self, tag, entries, latest="v0.1.12", target="a" * 40):
+        def api(path, method="GET", **data):
+            if path != "releases/latest":
+                return None
+            if latest is None:
+                raise subprocess.CalledProcessError(1, "gh api releases/latest")
+            return {"tag_name": latest}
+
+        with patch.object(release, "releases", return_value=entries), \
+             patch.object(release, "tag_target", return_value=target), \
+             patch.object(release, "api", side_effect=api) as github:
+            release.promote(tag, "a" * 40)
+        return [entry for entry in github.call_args_list if entry.args[1:2] == ("PATCH",)]
+
+    def test_promotion_moves_latest_to_a_newer_healthy_final(self):
+        entries = [{"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False},
+                   {"id": 8, "tag_name": "v0.1.14", "draft": False, "prerelease": False},
+                   {"id": 6, "tag_name": "v0.1.14-rc.1", "draft": False, "prerelease": True}]
+        self.assertEqual(self.promote("v0.1.13", entries, latest="v0.1.12"),
+                         [call("releases/7", "PATCH", make_latest="true")])
+
+    def test_promotion_never_moves_latest_back_or_to_a_prerelease(self):
+        entries = [{"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False},
+                   {"id": 10, "tag_name": "v0.1.15-rc.1", "draft": False, "prerelease": True}]
+        for tag, latest in (("v0.1.13", "v0.1.14"), ("v0.1.13", "v0.1.13"), ("v0.1.15-rc.1", None)):
+            with self.subTest(tag=tag, latest=latest):
+                self.assertEqual(self.promote(tag, entries, latest=latest), [])
+
+    def test_promotion_needs_the_published_release_at_the_tag(self):
+        final = {"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False}
+        for label, entries, target in (("missing", [], "a" * 40),
+                                       ("draft", [dict(final, draft=True)], "a" * 40),
+                                       ("prerelease flag", [dict(final, prerelease=True)], "a" * 40),
+                                       ("moved tag", [final], "c" * 40)):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "one published release for v0.1.13"):
+                self.promote("v0.1.13", entries, target=target)
 
     def test_the_prerelease_flag_must_match_an_existing_release(self):
         sha = "a" * 40
@@ -502,7 +681,7 @@ class ReleaseTests(unittest.TestCase):
                     github["releases"].return_value = [entry]
                     github["asset_files"].side_effect = AssertionError("unexpected asset preparation")
                     with self.assertRaisesRegex(ValueError, "prerelease"):
-                        release.publish(tag, sha, pathlib.Path("."))
+                        release.publish(tag, sha, pathlib.Path("."), CI_START)
                     github["api"].assert_not_called()
 
     def test_every_release_installs_the_latest_installer(self):
@@ -527,6 +706,32 @@ class ReleaseTests(unittest.TestCase):
             release.backfill("v0.1.12-rc.1")
         body.assert_called_once_with([entry], "v0.1.12-rc.1", sha, require_summary=True, windows=False)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
+
+
+CI_START = "2026-12-09T05:00:00Z"
+
+
+def green_runs():
+    return [{"path": workflow, "status": "completed", "conclusion": "success", "id": 41 + index, "run_attempt": 2}
+            for index, workflow in enumerate(release.CI)]
+
+
+def green_jobs():
+    def job(name, conclusion="success", started_at="2026-12-09T05:20:00Z"):
+        return {"name": name, "status": "completed", "conclusion": conclusion, "started_at": started_at}
+
+    return [job("test", started_at=CI_START), job(f"{target('windows-x86_64')} / install", "skipped"), job("required"),
+            *(job(f"{target(name)} / required") for name in release.ARCHIVES),
+            job(f"{target('linux-x86_64')} / unix-acceptance / required")]
+
+
+def target(name):
+    os_name, arch = name.split("-")
+    return f"targets (runner-{name}, {os_name}, {arch}, {arch}-triple, x64, tar.gz)"
+
+
+def live_archives():
+    return [{"id": 900 + index, "name": name, "expired": False} for index, name in enumerate(release.ARCHIVES)]
 
 
 def write_archives(directory, tag):

@@ -1,4 +1,4 @@
-"""Publish one fully built tag, or regenerate notes for a published release."""
+"""Publish the CI-built archives of one tag, promote it to Latest, or regenerate release notes."""
 import hashlib
 from http.client import HTTPException
 import json
@@ -15,6 +15,7 @@ import urllib.request
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 STAGES = ("alpha", "beta", "rc")
 CI = (".github/workflows/ci.yml", ".github/workflows/unix-native.yml", ".github/workflows/windows.yml")
+ARCHIVES = ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64")
 
 
 def run(*args):
@@ -35,16 +36,23 @@ def releases():
     return [entry for page in pages for entry in page]
 
 
+def jobs(run_id, attempt):
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    return [job for page in json.loads(run("gh", "api", "--paginate", "--slurp", path)) for job in page["jobs"]]
+
+
+def unsuccessful(listed, allowed):
+    return [f"{job['name']}: {job['conclusion']} ({job['status']})" for job in listed
+            if job["conclusion"] not in allowed]
+
+
 def check_jobs():
     run_id, attempt, current = (os.environ[name] for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
-    path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
-    pages = json.loads(run("gh", "api", "--paginate", "--slurp", path))
-    jobs = [job for page in pages for job in page["jobs"]]
-    running = [job for job in jobs if job["name"] == current and job["status"] == "in_progress"]
+    listed = jobs(run_id, attempt)
+    running = [job for job in listed if job["name"] == current and job["status"] == "in_progress"]
     if len(running) != 1:
         raise ValueError(f"Expected exactly one in-progress job named {current}, found {len(running)}")
-    bad = [f"{job['name']}: {job['conclusion']} ({job['status']})" for job in jobs
-           if job is not running[0] and job["conclusion"] not in ("success", "skipped")]
+    bad = unsuccessful((job for job in listed if job is not running[0]), ("success",))
     if bad:
         raise ValueError("Release job results are not successful:\n" + "\n".join(bad))
 
@@ -91,7 +99,38 @@ def plan_release(tag, sha):
             bad.append(f"{workflow}: {', '.join(results) or 'no run'}")
     if bad:
         raise ValueError(f"CI on main is not green for {sha}; rerun this workflow once it is:\n" + "\n".join(bad))
-    return tag
+    producers = [entry for entry in runs if entry["path"] == CI[0]]
+    if len(producers) != 1:
+        raise ValueError(f"Expected one ci.yml run for {sha}, found {len(producers)}")
+    producer, attempt = producers[0]["id"], producers[0]["run_attempt"]
+    listed = jobs(producer, attempt)
+    bad = unsuccessful(listed, ("success", "skipped"))
+    if bad:
+        raise ValueError(f"CI run {producer} has unsuccessful jobs:\n" + "\n".join(bad))
+    gates = [job["name"] for job in listed if job["conclusion"] == "success"]
+    targets = sorted("-".join(found.groups()) for name in gates
+                     if (found := re.fullmatch(r"targets \([^,]+, (\w+), (\w+), [^)]*\) / required", name)))
+    if gates.count("required") != 1 or targets != sorted(ARCHIVES):
+        raise ValueError(f"CI run {producer} lacks a successful required gate for each target")
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{producer}/artifacts?per_page=100"
+    artifacts = [entry for page in json.loads(run("gh", "api", "--paginate", "--slurp", path))
+                 for entry in page["artifacts"]]
+    ids = []
+    for name in ARCHIVES:
+        found = [str(entry["id"]) for entry in artifacts if entry["name"] == name and not entry["expired"]]
+        if len(found) != 1:
+            raise ValueError(f"Expected one unexpired {name} artifact in CI run {producer}, found {len(found)}")
+        ids += found
+    current = api(f"actions/runs/{producer}")
+    if (current["run_attempt"], current["conclusion"]) != (attempt, "success"):
+        raise ValueError(f"CI run {producer} changed while planning; rerun this workflow once it is green")
+    return tag, producer, ",".join(ids), min(job["started_at"] for job in listed)
+
+
+def stale(entries, tag, started):
+    # Upgrade tests start from the newest earlier release that exists when each CI job starts.
+    return [entry["tag_name"] for entry in entries if not entry["draft"] and TAG.fullmatch(entry["tag_name"])
+            and version(entry["tag_name"]) < version(tag) and entry["published_at"] > started]
 
 
 def deepseek(prompt):
@@ -263,6 +302,14 @@ def asset_digest(asset):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def digests(files):
+    return {path.name: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
+
+def uploaded(entry):
+    return {asset["name"]: asset_digest(asset) for asset in entry["assets"] if asset["state"] == "uploaded"}
+
+
 def asset_files(tag, directory):
     names = [f"amesh-{tag}-{platform}-{arch}.tar.gz"
              for platform in ("linux", "macos") for arch in ("x86_64", "arm64")]
@@ -281,7 +328,7 @@ def asset_files(tag, directory):
     return [*archives, *scripts, checksum]
 
 
-def publish(tag, sha, directory):
+def publish(tag, sha, directory, started):
     version(tag)
     if run("git", "rev-parse", "HEAD") != sha:
         raise ValueError("The checkout must match the original push")
@@ -295,7 +342,13 @@ def publish(tag, sha, directory):
     if target != sha:
         raise ValueError(f"{tag} must point to {sha} on origin, found {target}")
     if matches and not matches[0]["draft"]:
+        if uploaded(matches[0]) != digests(asset_files(tag, directory)):
+            raise ValueError(f"Published {tag} assets differ from the CI archives; they were left unchanged")
         return
+    newer = stale(entries, tag, started)
+    if newer:
+        raise ValueError(f"{', '.join(newer)} was published after the CI run started; "
+                         "re-run all of its jobs, then rerun this workflow")
     published = [entry for entry in entries if not entry["draft"] and TAG.fullmatch(entry["tag_name"])]
     for previous in (entry["tag_name"] for entry in published):
         if version(previous) <= version(tag):
@@ -304,6 +357,7 @@ def publish(tag, sha, directory):
         if base == sha or not is_ancestor(sha, base):
             raise ValueError(f"{tag} is older than {previous}; bump the version in Cargo.toml")
     files = asset_files(tag, directory)
+    expected = digests(files)
     if matches:
         draft = matches[0]
     else:
@@ -311,26 +365,31 @@ def publish(tag, sha, directory):
                     name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True,
                     prerelease=prerelease(tag))
     for path in files:
-        digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
         matching = [asset for asset in draft["assets"] if asset["name"] == path.name]
-        if matching and matching[0]["state"] == "uploaded" and asset_digest(matching[0]) == digest:
+        if matching and matching[0]["state"] == "uploaded" and asset_digest(matching[0]) == expected[path.name]:
             continue
         for asset in matching:
             api(f"releases/assets/{asset['id']}", "DELETE")
         upload_asset(draft, path)
     ready = api(f"releases/{draft['id']}")
-    expected = {path.name: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
-    actual = {asset["name"]: asset_digest(asset) for asset in ready["assets"]
-              if asset["state"] == "uploaded"}
-    if actual != expected or not ready["draft"]:
+    if uploaded(ready) != expected or not ready["draft"]:
         raise ValueError(f"{tag}: draft assets do not match verified build files")
-    latest = max((entry["tag_name"] for entry in published if not entry["prerelease"]), key=version, default=None)
     if tag_target(tag) != sha:
         raise ValueError(f"{tag} changed while preparing the draft")
-    api(f"releases/{draft['id']}", "PATCH", draft=False, prerelease=prerelease(tag),
-        make_latest="true" if new_latest(tag, latest) else "false")
+    api(f"releases/{draft['id']}", "PATCH", draft=False, prerelease=prerelease(tag), make_latest="false")
     if tag_target(tag) != sha:
         raise ValueError(f"Published {tag} does not point to {sha}")
+
+
+def promote(tag, sha):
+    matches = [entry for entry in releases() if entry["tag_name"] == tag and not entry["draft"]
+               and entry["prerelease"] == prerelease(tag)]
+    if len(matches) != 1 or tag_target(tag) != sha:
+        raise ValueError(f"Expected one published release for {tag} at {sha}")
+    if prerelease(tag):
+        return
+    if new_latest(tag, api("releases/latest")["tag_name"]):
+        api(f"releases/{matches[0]['id']}", "PATCH", make_latest="true")
 
 
 def backfill(tag):
@@ -350,16 +409,23 @@ def backfill(tag):
     api(path, "PATCH", body=body)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-jobs"]:
+def main(args):
+    if args == ["--check-jobs"]:
         check_jobs()
-    elif sys.argv[1:2] == ["--backfill"]:
-        backfill(*sys.argv[2:])
-    elif sys.argv[1:2] == ["--plan"]:
-        _, tag, sha = sys.argv[1:]
-        tag = plan_release(tag, sha)
+    elif args[:1] == ["--backfill"]:
+        backfill(*args[1:])
+    elif args[:1] == ["--plan"]:
+        _, tag, sha = args
+        tag, producer, artifacts, started = plan_release(tag, sha)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print(f"tag={tag}", file=output)
+            print(f"tag={tag}\nrun={producer}\nartifacts={artifacts}\nstarted={started}", file=output)
+    elif args[:1] == ["--promote"]:
+        _, tag, sha = args
+        promote(tag, sha)
     else:
-        tag, sha, output = sys.argv[1:]
-        publish(tag, sha, Path(output))
+        tag, sha, output, started = args
+        publish(tag, sha, Path(output), started)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
