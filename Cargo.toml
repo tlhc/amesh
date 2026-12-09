@@ -24,7 +24,7 @@ sha2 = "0.10"
 toml_edit = "0.22"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 uuid = { version = "1", features = ["v4"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
