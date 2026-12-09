@@ -1,4 +1,4 @@
-"""Publish one fully built push, or regenerate notes for a published release."""
+"""Publish one fully built tag, or regenerate notes for a published release."""
 import hashlib
 from http.client import HTTPException
 import json
@@ -14,6 +14,7 @@ import urllib.request
 
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 STAGES = ("alpha", "beta", "rc")
+CI = (".github/workflows/ci.yml", ".github/workflows/unix-native.yml", ".github/workflows/windows.yml")
 
 
 def run(*args):
@@ -73,23 +74,23 @@ def is_ancestor(base, end):
     return True
 
 
-def plan_release(before, sha):
-    if subprocess.run(["git", "cat-file", "-e", f"{before}^{{commit}}"]).returncode:
-        raise ValueError("Previous main commit is unavailable; cannot plan the release")
-    if not is_ancestor(before, sha):
-        raise ValueError("This is not a fast-forward push to main; cannot plan the release")
-    paths = run("git", "diff", "--name-only", "--no-renames", "-z", before, sha, "--").split("\0")
-    product_changed = any(
-        path in {"Cargo.toml", "Cargo.lock", "build.rs", "scripts/release/install.sh", "scripts/release/install.ps1"}
-        or (path.startswith("src/") and "tests" not in path.split("/") and not path.endswith("/tests.rs"))
-        for path in paths
-    )
-    if not product_changed:
-        return None
-    old_tag = "v" + tomllib.loads(run("git", "show", f"{before}:Cargo.toml"))["package"]["version"]
-    tag = "v" + tomllib.loads(run("git", "show", f"{sha}:Cargo.toml"))["package"]["version"]
-    if version(tag) <= version(old_tag):
-        raise ValueError(f"Product changes require a release: bump the version in Cargo.toml above {old_tag[1:]}")
+def plan_release(tag, sha):
+    manifest = "v" + tomllib.loads(run("git", "show", f"{sha}:Cargo.toml"))["package"]["version"]
+    if tag != manifest:
+        raise ValueError(f"{tag} does not match Cargo.toml version {manifest[1:]}")
+    version(tag)
+    if not is_ancestor(sha, "origin/main"):
+        raise ValueError(f"{tag} points to {sha}, which is not on main")
+    path = f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={sha}&branch=main&event=push&per_page=100"
+    runs = [entry for page in json.loads(run("gh", "api", "--paginate", "--slurp", path))
+            for entry in page["workflow_runs"]]
+    bad = []
+    for workflow in CI:
+        results = [entry["conclusion"] or entry["status"] for entry in runs if entry["path"] == workflow]
+        if not results or set(results) != {"success"}:
+            bad.append(f"{workflow}: {', '.join(results) or 'no run'}")
+    if bad:
+        raise ValueError(f"CI on main is not green for {sha}; rerun this workflow once it is:\n" + "\n".join(bad))
     return tag
 
 
@@ -291,11 +292,9 @@ def publish(tag, sha, directory):
     if matches and matches[0]["prerelease"] != prerelease(tag):
         raise ValueError(f"Existing {tag} release has the wrong prerelease flag")
     target = tag_target(tag)
-    if target and target != sha:
-        raise ValueError(f"{tag} already points to {target}")
+    if target != sha:
+        raise ValueError(f"{tag} must point to {sha} on origin, found {target}")
     if matches and not matches[0]["draft"]:
-        if target != sha:
-            raise ValueError(f"Published {tag} has no matching tag")
         return
     published = [entry for entry in entries if not entry["draft"] and TAG.fullmatch(entry["tag_name"])]
     for previous in (entry["tag_name"] for entry in published):
@@ -307,8 +306,6 @@ def publish(tag, sha, directory):
     files = asset_files(tag, directory)
     if matches:
         draft = matches[0]
-        if draft["target_commitish"] != sha:
-            raise ValueError(f"Draft {tag} points to another commit")
     else:
         draft = api("releases", "POST", tag_name=tag, target_commitish=sha,
                     name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True,
@@ -328,7 +325,7 @@ def publish(tag, sha, directory):
     if actual != expected or not ready["draft"]:
         raise ValueError(f"{tag}: draft assets do not match verified build files")
     latest = max((entry["tag_name"] for entry in published if not entry["prerelease"]), key=version, default=None)
-    if tag_target(tag) not in (None, sha):
+    if tag_target(tag) != sha:
         raise ValueError(f"{tag} changed while preparing the draft")
     api(f"releases/{draft['id']}", "PATCH", draft=False, prerelease=prerelease(tag),
         make_latest="true" if new_latest(tag, latest) else "false")
@@ -359,10 +356,10 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["--backfill"]:
         backfill(*sys.argv[2:])
     elif sys.argv[1:2] == ["--plan"]:
-        _, before, sha = sys.argv[1:]
-        tag = plan_release(before, sha)
+        _, tag, sha = sys.argv[1:]
+        tag = plan_release(tag, sha)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print(f"tag={tag or ''}", file=output)
+            print(f"tag={tag}", file=output)
     else:
         tag, sha, output = sys.argv[1:]
         publish(tag, sha, Path(output))

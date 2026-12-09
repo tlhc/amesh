@@ -1,7 +1,7 @@
 name: Release
 on:
   push:
-    branches: [main]
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -9,6 +9,9 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
@@ -19,8 +22,8 @@ jobs:
       - run: python3 tests/native_oracles.py
       - id: release
         env:
-          BEFORE: ${{ github.event.before }}
-        run: python3 scripts/release/publish.py --plan "$BEFORE" "$GITHUB_SHA"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/publish.py --plan "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
   targets:
     needs: plan

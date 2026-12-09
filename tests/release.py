@@ -67,65 +67,74 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("queued test: None (queued)", str(raised.exception))
         self.assertNotIn("publish: ", str(raised.exception))
 
-    def plan(self, paths, bump=False, diverge=False, start="0.1.9", to="0.1.10"):
+    def plan(self, tag="v0.1.10", cargo="0.1.10", on_main=True, runs=None):
+        if runs is None:
+            runs = [{"path": workflow, "status": "completed", "conclusion": "success"} for workflow in release.CI]
         with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
             git = ["git", "-C", directory]
             subprocess.run([*git, "init", "-q"], check=True)
 
             def commit():
                 subprocess.run([*git, "add", "."], check=True)
-                subprocess.run([*git, "-c", "user.name=Release Test", "-c",
-                                "user.email=release@example.invalid", "commit", "-qm", "test"], check=True)
+                subprocess.run([*git, "-c", "user.name=Release Test", "-c", "user.email=release@example.invalid",
+                                "commit", "--allow-empty", "-qm", "test"], check=True)
                 return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
-            manifest = root / "Cargo.toml"
-            manifest.write_text(f'[package]\nname = "amesh"\nversion = "{start}"\n')
-            initial = commit()
-            before = initial
-            if diverge:
-                (root / "base").touch()
-                before = commit()
-                subprocess.run([*git, "checkout", "--detach", "-q", initial], check=True)
-            for path in paths:
-                file = root / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.touch()
-                commit()
-            if bump:
-                manifest.write_text(f'[package]\nname = "amesh"\nversion = "{to}"\n')
-                commit()
-            sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            pathlib.Path(directory, "Cargo.toml").write_text(f'[package]\nname = "amesh"\nversion = "{cargo}"\n')
+            main = commit()
+            self.sha = main if on_main else commit()
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", main], check=True)
+            self.gh_calls = []
+            real_run = release.run
+
+            def run(*args):
+                if args[0] != "gh":
+                    return real_run(*args)
+                self.gh_calls.append(args)
+                return json.dumps([{"total_count": len(runs), "workflow_runs": runs}])
+
             previous_directory = pathlib.Path.cwd()
             try:
-                os.chdir(root)
-                return release.plan_release(before, sha)
+                os.chdir(directory)
+                with patch.object(release, "run", side_effect=run):
+                    return release.plan_release(tag, self.sha)
             finally:
                 os.chdir(previous_directory)
 
-    def test_non_product_push_does_not_release(self):
-        for path in ("README.md", "docs/demo.svg", "tests/cli.rs", "src/cli/tests.rs",
-                     "src/hub/tests/delivery.rs", ".github/workflows/release.yml",
-                     "scripts/release/publish.py"):
-            with self.subTest(path=path):
-                self.assertIsNone(self.plan([path]))
+    def test_matching_tag_on_main_with_green_ci_plans(self):
+        self.assertEqual(self.plan(), "v0.1.10")
+        self.assertEqual(self.gh_calls, [("gh", "api", "--paginate", "--slurp",
+                                          f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={self.sha}"
+                                          "&branch=main&event=push&per_page=100")])
+        green = [{"path": workflow, "status": "completed", "conclusion": "success"} for workflow in release.CI]
+        other = {"path": ".github/workflows/release-notes.yml", "status": "completed", "conclusion": "failure"}
+        self.assertEqual(self.plan(runs=[*green, other]), "v0.1.10")
 
-    def test_product_push_requires_version_bump(self):
-        for path in ("src/cli/pi_hook.js", "scripts/release/install.sh", "scripts/release/install.ps1",
-                     "Cargo.lock", "build.rs"):
-            with self.subTest(path=path):
-                with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
-                    self.plan([path])
+    def test_tag_must_match_cargo_version(self):
+        for tag, cargo in (("v0.1.11", "0.1.10"), ("v0.1.10", "0.1.10-rc.1"), ("v0.1.10-rc.1", "0.1.10")):
+            with self.subTest(tag=tag, cargo=cargo), self.assertRaisesRegex(ValueError, "does not match Cargo.toml"):
+                self.plan(tag, cargo)
+        with self.subTest(tag="v0.1.10-dev"), self.assertRaisesRegex(ValueError, "Invalid amesh tag"):
+            self.plan("v0.1.10-dev", "0.1.10-dev")
 
-    def test_mixed_push_uses_final_version(self):
-        self.assertEqual(self.plan(["src/main.rs", "README.md"], bump=True), "v0.1.10")
+    def test_tag_must_point_to_main(self):
+        with self.assertRaisesRegex(ValueError, "not on main"):
+            self.plan(on_main=False)
 
-    def test_version_only_push_publishes(self):
-        self.assertEqual(self.plan([], bump=True), "v0.1.10")
-
-    def test_non_fast_forward_push_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "not a fast-forward push"):
-            self.plan(["src/main.rs"], bump=True, diverge=True)
+    def test_ci_on_main_must_be_green(self):
+        green = {"status": "completed", "conclusion": "success"}
+        ci, unix, windows = release.CI
+        for label, runs in (
+                ("failed", [{"path": ci, **green}, {"path": unix, "status": "completed", "conclusion": "failure"},
+                            {"path": windows, **green}]),
+                ("running", [{"path": ci, **green}, {"path": unix, **green},
+                             {"path": windows, "status": "in_progress", "conclusion": None}]),
+                ("missing", [{"path": ci, **green}, {"path": unix, **green}]),
+                ("one of two runs cancelled", [{"path": ci, **green}, {"path": ci, "status": "completed",
+                                                                        "conclusion": "cancelled"},
+                                               {"path": unix, **green}, {"path": windows, **green}])):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "CI on main is not green"):
+                self.plan(runs=runs)
 
     def test_versions_follow_the_shared_order(self):
         vectors = json.loads((pathlib.Path(__file__).parent / "fixtures/release_versions.json").read_text())
@@ -140,19 +149,6 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(invalid=value):
                 with self.assertRaisesRegex(ValueError, "Invalid amesh tag"):
                     release.version(f"v{value}")
-
-    def test_prerelease_pushes_plan_in_release_order(self):
-        for start, to in (("0.1.11", "0.1.12-rc.1"), ("0.1.12-rc.1", "0.1.12-rc.2"),
-                          ("0.1.12-rc.9", "0.1.12-rc.10"), ("0.1.12-alpha.3", "0.1.12-beta.1"),
-                          ("0.1.12-beta.1", "0.1.12-rc.1"), ("0.1.12-rc.2", "0.1.12"),
-                          ("0.1.12", "0.1.13-rc.1")):
-            with self.subTest(start=start, to=to):
-                self.assertEqual(self.plan(["src/main.rs"], bump=True, start=start, to=to), f"v{to}")
-        for start, to in (("0.1.12", "0.1.12-rc.1"), ("0.1.12-rc.2", "0.1.12-rc.1"),
-                          ("0.1.12-beta.1", "0.1.12-alpha.9"), ("0.1.12-rc.1", "0.1.12-rc.1")):
-            with self.subTest(start=start, to=to):
-                with self.assertRaisesRegex(ValueError, "bump the version in Cargo.toml"):
-                    self.plan(["src/main.rs"], bump=start != to, start=start, to=to)
 
     def test_a_prerelease_never_takes_latest(self):
         self.assertFalse(release.new_latest("v0.1.12-rc.1", "v0.1.11"))
@@ -345,7 +341,7 @@ class ReleaseTests(unittest.TestCase):
             release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT
         ) as github:
             github["run"].return_value = sha
-            github["tag_target"].return_value = None
+            github["tag_target"].return_value = sha
             github["releases"].return_value = []
             with self.assertRaisesRegex(ValueError, "Missing build artifact"):
                 release.publish("v0.1.99", sha, pathlib.Path(output))
@@ -358,7 +354,7 @@ class ReleaseTests(unittest.TestCase):
             published = {"tag_name": newer, "draft": False, "prerelease": prerelease}
             with self.subTest(newer=newer, tag=tag), \
                  patch.object(release, "run", side_effect=[sha, previous]), \
-                 patch.object(release, "tag_target", return_value=None), \
+                 patch.object(release, "tag_target", return_value=sha), \
                  patch.object(release, "releases", return_value=[published]), \
                  patch.object(release.subprocess, "run") as git, \
                  patch.object(release, "asset_files",
@@ -369,11 +365,45 @@ class ReleaseTests(unittest.TestCase):
                 git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha, previous])
                 assets.assert_not_called()
 
+    def test_publish_requires_the_pushed_tag(self):
+        sha = "a" * 40
+        for target in (None, "c" * 40):
+            with self.subTest(target=target), patch.multiple(
+                release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT, asset_files=DEFAULT
+            ) as github:
+                github["run"].return_value = sha
+                github["tag_target"].return_value = target
+                github["releases"].return_value = []
+                github["asset_files"].side_effect = AssertionError("unexpected asset preparation")
+                with self.assertRaisesRegex(ValueError, f"must point to {sha}"):
+                    release.publish("v0.1.99", sha, pathlib.Path("."))
+                github["api"].assert_not_called()
+
+    def test_tag_removed_during_upload_blocks_publication(self):
+        sha, tag = "a" * 40, "v0.1.99"
+        draft = {"id": 7, "tag_name": tag, "draft": True, "prerelease": False, "assets": []}
+        with tempfile.TemporaryDirectory() as output, patch.multiple(
+            release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
+            upload_asset=DEFAULT, release_body=DEFAULT
+        ) as github:
+            write_archives(pathlib.Path(output), tag)
+            github["run"].return_value = sha
+            github["tag_target"].side_effect = [sha, None, None]
+            github["releases"].return_value = []
+            github["release_body"].return_value = "notes"
+            github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(
+                {"name": path.name, "state": "uploaded",
+                 "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()})
+            github["api"].return_value = draft
+            with self.assertRaisesRegex(ValueError, "changed while preparing the draft"):
+                release.publish(tag, sha, pathlib.Path(output))
+            self.assertFalse([call for call in github["api"].call_args_list if call.args[1:2] == ("PATCH",)])
+
     def test_publish_resumes_draft_by_id_and_keeps_newer_latest(self):
         sha = "a" * 40
         tag = "v0.1.99"
         draft = {"id": 7, "tag_name": tag, "draft": True, "prerelease": False,
-                 "target_commitish": sha, "assets": []}
+                 "target_commitish": "main", "assets": []}
         newer = {"tag_name": "v0.1.100", "draft": False, "prerelease": False}
         with tempfile.TemporaryDirectory() as output, patch.multiple(
             release, run=DEFAULT, tag_target=DEFAULT, releases=DEFAULT, api=DEFAULT,
@@ -392,7 +422,7 @@ class ReleaseTests(unittest.TestCase):
 
             draft["assets"].append(asset(archive))
             github["run"].side_effect = [sha, "b" * 40]
-            github["tag_target"].side_effect = [None, None, sha]
+            github["tag_target"].return_value = sha
             github["releases"].return_value = [draft, newer]
             github["api"].return_value = draft
             github["upload_asset"].side_effect = lambda entry, path: entry["assets"].append(asset(path))
@@ -446,7 +476,7 @@ class ReleaseTests(unittest.TestCase):
                 write_archives(pathlib.Path(output), tag)
                 git.return_value.returncode = 0
                 github["run"].side_effect = [sha, "c" * 40]
-                github["tag_target"].side_effect = [None, None, sha]
+                github["tag_target"].return_value = sha
                 github["releases"].return_value = earlier
                 github["api"].side_effect = api
                 github["release_body"].return_value = "notes"
