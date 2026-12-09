@@ -224,11 +224,12 @@ def notes(base, end, *, require_summary=False):
     return titles, ""
 
 
-def release_body(entries, tag, sha, *, require_summary=False, windows=False):
+def release_body(entries, tag, sha, *, latest=None, require_summary=False, windows=False):
     older = sorted(
         (entry["tag_name"] for entry in entries
          if not entry["draft"] and not entry["prerelease"] and TAG.fullmatch(entry["tag_name"])
-         and version(entry["tag_name"]) < version(tag)),
+         and version(entry["tag_name"]) < version(tag)
+         and (latest is None or version(entry["tag_name"]) <= version(latest))),
         key=version, reverse=True,
     )
     releases = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download"
@@ -273,6 +274,10 @@ def release_body(entries, tag, sha, *, require_summary=False, windows=False):
         english += f"\n\n[Compare](https://github.com/{os.environ['GITHUB_REPOSITORY']}/compare/{base}...{sha})"
     chinese = f"{chinese}\n\n**安装**\n\n{chinese_install}"
     return f"{english.lstrip()}\n\n---\n\n{chinese.lstrip()}"
+
+
+def latest_release():
+    return api("releases/latest")["tag_name"]
 
 
 def tag_target(tag):
@@ -365,9 +370,9 @@ def publish(tag, sha, directory, started):
     if matches:
         draft = matches[0]
     else:
-        draft = api("releases", "POST", tag_name=tag, target_commitish=sha,
-                    name=f"amesh {tag}", body=release_body(entries, tag, sha, windows=True), draft=True,
-                    prerelease=prerelease(tag))
+        body = release_body(entries, tag, sha, latest=latest_release(), windows=True)
+        draft = api("releases", "POST", tag_name=tag, target_commitish=sha, name=f"amesh {tag}", body=body,
+                    draft=True, prerelease=prerelease(tag))
     for path in files:
         matching = [asset for asset in draft["assets"] if asset["name"] == path.name]
         if matching and matching[0]["state"] == "uploaded" and asset_digest(matching[0]) == expected[path.name]:
@@ -392,7 +397,7 @@ def promote(tag, sha):
         raise ValueError(f"Expected one published release for {tag} at {sha}")
     if prerelease(tag):
         return
-    if new_latest(tag, api("releases/latest")["tag_name"]):
+    if new_latest(tag, latest_release()):
         api(f"releases/{matches[0]['id']}", "PATCH", make_latest="true")
 
 
@@ -407,7 +412,7 @@ def backfill(tag):
     entry = matches[0]
     path = f"releases/{entry['id']}"
     windows = any(asset["name"] == f"amesh-{tag}-windows-x86_64.zip" for asset in entry.get("assets", []))
-    body = release_body(entries, tag, sha, require_summary=True, windows=windows)
+    body = release_body(entries, tag, sha, latest=latest_release(), require_summary=True, windows=windows)
     if api(path)["body"] != entry["body"]:
         raise ValueError(f"Release body changed during generation for {tag}")
     api(path, "PATCH", body=body)

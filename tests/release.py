@@ -483,9 +483,10 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "releases", return_value=[first]), \
              patch.object(release, "tag_target", return_value=sha), \
              patch.object(release, "release_body", return_value="New notes") as body, \
+             patch.object(release, "latest_release", return_value="v0.1.0"), \
              patch.object(release, "api", return_value=first) as api:
             release.backfill("v0.1.1")
-        body.assert_called_once_with([first], "v0.1.1", sha, require_summary=True, windows=False)
+        body.assert_called_once_with([first], "v0.1.1", sha, latest="v0.1.0", require_summary=True, windows=False)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
 
     def test_release_notes_offer_the_windows_installer_only_when_the_release_has_it(self):
@@ -514,9 +515,10 @@ class ReleaseTests(unittest.TestCase):
                  patch.object(release, "releases", return_value=[entry]), \
                  patch.object(release, "tag_target", return_value=sha), \
                  patch.object(release, "release_body", return_value="New notes") as body, \
+                 patch.object(release, "latest_release", return_value="v0.1.10"), \
                  patch.object(release, "api", return_value=entry):
                 release.backfill("v0.1.11")
-                body.assert_called_once_with([entry], "v0.1.11", sha, require_summary=True,
+                body.assert_called_once_with([entry], "v0.1.11", sha, latest="v0.1.10", require_summary=True,
                                              windows=windows)
 
     def test_failed_refresh_preserves_the_published_release_body(self):
@@ -527,10 +529,24 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, "tag_target", return_value=sha), \
              patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
              patch.object(release, "deepseek", return_value=""), \
+             patch.object(release, "latest_release", return_value="v0.1.0"), \
              patch.object(release, "api", return_value=first) as api:
             with self.assertRaisesRegex(ValueError, "Could not regenerate release notes"):
                 release.backfill("v0.1.1")
         api.assert_not_called()
+
+    def test_notes_start_from_the_latest_release(self):
+        sha = "c" * 40
+        commits = {"refs/tags/v0.1.13": "b" * 40, "refs/tags/v0.1.12": "a" * 40}
+        unpromoted = {"tag_name": "v0.1.13", "draft": False, "prerelease": False}
+        latest = {"tag_name": "v0.1.12", "draft": False, "prerelease": False}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", side_effect=lambda *args: commits[args[-1]]), \
+             patch.object(release.subprocess, "run") as git, \
+             patch.object(release, "notes", return_value=("Notes", "说明")) as notes:
+            git.return_value.returncode = 0
+            release.release_body([unpromoted, latest], "v0.1.14", sha, latest="v0.1.12")
+        notes.assert_called_once_with("a" * 40, sha, require_summary=False)
 
     def test_release_links_to_the_same_commit_range_as_its_notes(self):
         base, sha = "a" * 40, "b" * 40
@@ -670,6 +686,8 @@ class ReleaseTests(unittest.TestCase):
                      "target_commitish": sha, "assets": []}
 
             def api(path, method="GET", **data):
+                if path == "releases/latest":
+                    return {"tag_name": "v0.1.11"}
                 if method == "GET":
                     return {**draft, "prerelease": not prerelease}
                 return draft if method == "POST" else None
@@ -693,6 +711,7 @@ class ReleaseTests(unittest.TestCase):
                 release.publish(tag, sha, pathlib.Path(output), CI_START)
                 created = [call for call in github["api"].call_args_list if call.args[1:2] == ("POST",)]
                 self.assertEqual(created[0].kwargs["prerelease"], prerelease)
+                self.assertEqual(github["release_body"].call_args.kwargs["latest"], "v0.1.11")
                 github["api"].assert_called_with("releases/9", "PATCH", draft=False,
                                                  prerelease=prerelease, make_latest=latest)
 
@@ -769,9 +788,11 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "releases", return_value=[entry]), \
              patch.object(release, "tag_target", return_value=sha), \
              patch.object(release, "release_body", return_value="New notes") as body, \
+             patch.object(release, "latest_release", return_value="v0.1.11"), \
              patch.object(release, "api", return_value=entry) as api:
             release.backfill("v0.1.12-rc.1")
-        body.assert_called_once_with([entry], "v0.1.12-rc.1", sha, require_summary=True, windows=False)
+        body.assert_called_once_with([entry], "v0.1.12-rc.1", sha, latest="v0.1.11", require_summary=True,
+                                     windows=False)
         api.assert_called_with("releases/7", "PATCH", body="New notes")
 
 
