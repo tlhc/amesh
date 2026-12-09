@@ -357,6 +357,73 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("\n\n---\n\n**安装**\n\n", body)
         self.assertNotIn("<!--", body)
 
+    def test_notes_ask_for_the_net_change_since_the_last_stable_release(self):
+        sha = "b" * 40
+        with patch.object(release, "run", return_value=f"{sha}\tfix(windows): store peer paths"), \
+             patch.object(release, "deepseek", return_value="") as summarize:
+            release.notes("a" * 40, sha)
+        prompt = summarize.call_args.args[0]
+        self.assertIn("The log covers every change since the previous stable release.", prompt)
+        self.assertIn("leave out fixes for problems the log itself introduced.", prompt)
+        self.assertIn("Write up to ten items.", prompt)
+
+    def test_model_notes_keep_up_to_ten_changes(self):
+        sha = "b" * 40
+        summary = {"en": "This release improves setup.", "zh": "此版本改进了初始化。"}
+        for count in (10, 11):
+            changes = [{"en": f"Fix setup step {n}.", "zh": f"修复初始化步骤 {n}。", "commits": [sha]}
+                       for n in range(count)]
+            with self.subTest(count=count), \
+                 patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+                 patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+                 patch.object(release, "deepseek", return_value=json.dumps({"summary": summary, "changes": changes})):
+                english, chinese = release.notes("a" * 40, sha)
+                if count == 10:
+                    self.assertEqual(len([line for line in english.splitlines() if line.startswith("- ")]), 10)
+                    self.assertTrue(chinese)
+                else:
+                    self.assertEqual((english, chinese), ("- fix: setup", ""))
+
+    def test_notes_request_lets_the_model_reason(self):
+        sent = {}
+
+        def urlopen(request, timeout):
+            sent.update(json.loads(request.data), timeout=timeout)
+            raise IncompleteRead(b"")
+
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test"}), \
+             patch.object(release.urllib.request, "urlopen", side_effect=urlopen):
+            self.assertEqual(release.deepseek("prompt"), "")
+        self.assertEqual((sent["thinking"], sent["max_tokens"], sent["timeout"]), ({"type": "enabled"}, 16000, 180))
+
+    def test_a_change_spanning_many_commits_keeps_three_citations(self):
+        shas = [digit * 40 for digit in "1234"]
+        model = json.dumps({
+            "summary": {"en": "This release adds Windows support.", "zh": "此版本新增 Windows 支持。"},
+            "changes": [{"en": "Add Windows support.", "zh": "新增 Windows 支持。", "commits": shas}],
+        })
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value="\n".join(f"{sha}\tfeat: windows" for sha in shas)), \
+             patch.object(release, "deepseek", return_value=model):
+            english, chinese = release.notes("a" * 40, shas[-1])
+        links = ", ".join(f"[`{sha[:7]}`](https://github.com/tlhc/amesh/commit/{sha})" for sha in shas[:3])
+        self.assertIn(f"- Add Windows support. ({links})", english)
+        self.assertIn(f"- 新增 Windows 支持。 ({links})", chinese)
+
+    def test_a_fourth_citation_outside_the_release_rejects_the_notes(self):
+        shas = [digit * 40 for digit in "123"]
+        model = json.dumps({
+            "summary": {"en": "This release improves setup.", "zh": "此版本改进了初始化。"},
+            "changes": [{"en": "Fix setup.", "zh": "修复初始化。", "commits": [*shas, "c" * 40]}],
+        })
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+             patch.object(release, "run", return_value="\n".join(f"{sha}\tfix: setup {sha[0]}" for sha in shas)), \
+             patch.object(release, "deepseek", return_value=model):
+            self.assertEqual(release.notes("a" * 40, shas[-1]),
+                             ("- fix: setup 1\n- fix: setup 2\n- fix: setup 3", ""))
+            with self.assertRaisesRegex(ValueError, "Could not regenerate"):
+                release.notes("a" * 40, shas[-1], require_summary=True)
+
     def test_model_cannot_reference_a_commit_outside_the_release(self):
         sha = "b" * 40
         model = json.dumps({
