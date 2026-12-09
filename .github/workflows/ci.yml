@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -31,14 +36,87 @@ jobs:
       - if: matrix.lane == 'test'
         run: cargo test --locked
 
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned shellcheck, actionlint and cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
+          # No upstream checksum exists for shellcheck; this digest pins the bytes downloaded when the version was chosen
+          fetch https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz shellcheck.tar.xz 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+          fetch https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz actionlint.tar.gz 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          fetch https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz cargo-deny.tar.gz f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          mkdir bin
+          tar -xJf shellcheck.tar.xz -C bin --strip-components=1 shellcheck-v0.12.0/shellcheck
+          tar -xzf actionlint.tar.gz -C bin actionlint
+          tar -xzf cargo-deny.tar.gz -C bin --strip-components=1 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: shellcheck -s sh scripts/release/install.sh
+      - name: actionlint
+        run: |
+          actionlint -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/release.yml .github/workflows/release-notes.yml
+          find .github/workflows -name '*.yml' ! -name release.yml ! -name release-notes.yml -exec actionlint {} +
+      - run: cargo-deny --locked check advisories
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --locked --all-targets
+
+  version:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: python3 -c 'import tomllib; print("tag=v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_OUTPUT"
+
+  targets:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, opencode_arch: x64, extension: tar.gz }
+          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, target: aarch64-unknown-linux-gnu, opencode_arch: arm64, extension: tar.gz }
+          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin, opencode_arch: x64, extension: zip }
+          - { runner: macos-15, os: macos, arch: arm64, target: aarch64-apple-darwin, opencode_arch: arm64, extension: zip }
+          - { runner: windows-2022, os: windows, arch: x86_64, target: x86_64-pc-windows-msvc }
+    uses: ./.github/workflows/release-target.yml
+    with:
+      runner: ${{ matrix.runner }}
+      os: ${{ matrix.os }}
+      arch: ${{ matrix.arch }}
+      target: ${{ matrix.target }}
+      opencode_arch: ${{ matrix.opencode_arch || '' }}
+      extension: ${{ matrix.extension || '' }}
+      release_tag: ${{ needs.version.outputs.tag }}
+
   required:
-    needs: test
+    needs: [test, checks, msrv, version, targets]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     env:
-      RESULT: ${{ needs.test.result }}
+      EVENT: ${{ github.event_name }}
+      TEST: ${{ needs.test.result }}
+      CHECKS: ${{ needs.checks.result }}
+      MSRV: ${{ needs.msrv.result }}
+      VERSION: ${{ needs.version.result }}
+      TARGETS: ${{ needs.targets.result }}
     steps:
       - run: |
-          echo "test=$RESULT"
-          test "$RESULT" = success
+          echo "event=$EVENT test=$TEST checks=$CHECKS msrv=$MSRV version=$VERSION targets=$TARGETS"
+          test "$TEST" = success
+          test "$CHECKS" = success
+          test "$MSRV" = success
+          if [ "$EVENT" = pull_request ]; then expected=skipped; else expected=success; fi
+          test "$VERSION" = "$expected"
+          test "$TARGETS" = "$expected"
