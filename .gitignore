@@ -4,3 +4,5 @@ __pycache__/
 .DS_Store
 .pi/
 PLAN.md
+AGENTS.md
+CLAUDE.md
