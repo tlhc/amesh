@@ -67,7 +67,12 @@ jobs:
   # diagnostic while tests/cli.rs is ported to Windows: it runs on dev/windows and on dispatch only
   cli:
     if: ${{ !inputs.archive && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/dev/windows') }}
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # ci.yml tests the Windows target on windows-2022, this workflow accepts on windows-latest
+        os: ${{ fromJSON(inputs.tests && '["windows-2022"]' || '["windows-2022","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
@@ -77,6 +82,9 @@ jobs:
           node-version: 22
       - name: Build the cli test target
         run: cargo test --locked --test cli --no-run
+      - name: Mark the time before the tests
+        shell: bash
+        run: touch "$RUNNER_TEMP/before-tests"
       - name: Run the named tests alone
         if: ${{ inputs.tests }}
         shell: bash
@@ -97,6 +105,19 @@ jobs:
         if: ${{ !cancelled() && !inputs.tests }}
         timeout-minutes: 45
         run: cargo test --locked --test cli
+      # no test may read or write the account's own files: everything belongs under %TEMP%
+      - name: List what the tests left in the account's own profile
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd "$USERPROFILE"
+          find . -newer "$RUNNER_TEMP/before-tests" -not -path './AppData/Local/Temp/*' -not -path './AppData/Local/Temp' \
+            -not -path './AppData/Local/Microsoft/*' -not -path './AppData/Local/Packages/*' -not -path './.cargo/*' -not -path './.rustup/*' \
+            -not -name 'NTUSER.DAT*' -not -name 'ntuser.dat*' -not -name 'UsrClass.dat*' 2>/dev/null | head -200 | tee "$RUNNER_TEMP/profile-changes"
+          for f in $(grep -E '/\.(codex|claude|pi|amesh|config)(/|$)|opencode' "$RUNNER_TEMP/profile-changes" | head -20); do
+            if [ -f "$f" ]; then echo "== $f"; head -c 1500 "$f"; echo; fi
+          done
+          echo "profile entries newer than the tests: $(wc -l < "$RUNNER_TEMP/profile-changes")"
 
   acceptance:
     needs: build
