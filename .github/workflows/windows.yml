@@ -63,14 +63,25 @@ jobs:
   cli:
     if: ${{ !inputs.archive && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/dev/windows') }}
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - name: Build the cli test target
         run: cargo test --locked --test cli --no-run
       - name: List its tests
         run: cargo test --locked --test cli -- --list
+      - name: Run the tests that need only TCP, one at a time
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: cargo test --locked --test cli -- --test-threads=1 strict_flags
+      - name: Run all its tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        run: cargo test --locked --test cli
 
   acceptance:
     needs: build
