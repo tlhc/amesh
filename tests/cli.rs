@@ -123,6 +123,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
 
 /* an upgrade runs setup --from in place, so an entry an earlier amesh wrote learns to forward
 CODEX_HOME there, once */
+#[cfg(unix)] // Windows CODEX_HOME fallback would address the real account profile.
 #[test]
 fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     let sandbox = Sandbox::new();
@@ -7060,15 +7061,25 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
     let codex_home = sandbox.root.join("codex");
     let _attempts = app_server_capture_threads(&codex_home, &["th1"], &["-th1"]);
     let lives = if parent_dies_first { "1" } else { "8" };
-    let mut shell = sandbox
-        .command_for(Path::new("/bin/sh"))
-        .args([
+    #[cfg(unix)]
+    let mut parent = {
+        let mut command = sandbox.command_for(Path::new("/bin/sh"));
+        command.args([
             "-c",
             "\"$0\" hook ws --peer-id \"$1\" --backend codex >/dev/null 2>&1 & echo $!; sleep \"$2\"",
-            sandbox.amesh().to_str().unwrap(),
-            worker,
-            lives,
-        ])
+            sandbox.amesh().to_str().unwrap(), worker, lives,
+        ]);
+        command
+    };
+    #[cfg(windows)]
+    let mut parent = {
+        let helper = sandbox.root.join("parent.exe");
+        build_fixture(&helper, "park_parent");
+        let mut command = sandbox.command_for(&helper);
+        command.arg(sandbox.amesh()).args([worker, lives]);
+        command
+    };
+    let mut shell = parent
         .env("CODEX_HOME", &codex_home)
         .env("CODEX_THREAD_ID", "th1")
         .env("AMESH_WS_BEAT_SECS", "1")
@@ -7081,13 +7092,17 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         .unwrap();
     let drainer = line.trim().to_string();
     /* by its command line, so a pid the system reused for something else never counts */
+    #[cfg(unix)]
     let drains = format!("hook ws --peer-id {worker}");
+    #[cfg(unix)]
     let alive = |pid: &str| {
         Command::new("ps")
             .args(["-o", "command=", "-p", pid])
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&drains))
     };
+    #[cfg(windows)]
+    let alive = |pid: &str| hook_ws_pid(worker).as_deref() == Some(pid);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -7111,6 +7126,7 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let ended = !alive(&drainer);
+    #[cfg(unix)] // Windows Sandbox Drop owns and reaps the child image.
     if alive(&drainer) {
         let _ = Command::new("kill").args(["-KILL", &drainer]).status();
     }
@@ -7822,13 +7838,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             }
         }
         let delivered = match live_listener {
-            Some(listener) => {
-                let mut seen = 0;
-                while listener.accept().is_ok() {
-                    seen += 1;
-                }
-                seen
-            }
+            Some(listener) => drain_inbox_connections(&listener),
             None => 0,
         };
         (frames, delivered)
@@ -8060,6 +8070,10 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
         let _ = child.wait();
         server.abort();
         sink.abort();
+        #[cfg(windows)]
+        if let Err(error) = sink.await {
+            assert!(error.is_cancelled(), "Claude inbox sink: {error}");
+        }
         let messages = delivered.lock().unwrap().clone();
         (messages, receipts)
     });
@@ -8440,6 +8454,7 @@ fn pin_session(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinned"), session);
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
 #[test]
 fn codex_drainer_keeps_the_old_sessions_queue_from_the_new_owner_across_a_reconnect() {
     let mut sandbox = Sandbox::new();
@@ -8534,10 +8549,12 @@ fn codex_drainer_follows_a_first_bind_over_its_thread_env() {
     assert_eq!(thread(&second), "C", "{second}");
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
 fn bind_pinprune(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinprune"), session);
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
 fn signal(pid: &str, sig: &str) {
     assert!(Command::new("kill")
         .args([sig, pid])
@@ -8549,6 +8566,7 @@ fn signal(pid: &str, sig: &str) {
 /* A's thread is busy, so "A-era" waits in the drainer; the drainer is then away long enough
 for the hub to prune A's row, which owes nothing, and comes back to a name nobody owns. Its
 thread env names B, an idle thread, so it has somewhere to flush that nobody confirmed */
+#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
 fn pruned_while_away(
     busy: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> (Sandbox, KillChild, std::sync::mpsc::Receiver<String>) {
@@ -8600,6 +8618,7 @@ fn pruned_while_away(
     (sandbox, drainer, injected)
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
 #[test]
 fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -8638,6 +8657,7 @@ fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     assert!(later.is_err(), "{later:?}");
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
 #[test]
 fn codex_drainer_keeps_a_pruned_owners_queue_for_its_return() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -9253,7 +9273,7 @@ fn claude_hook_reuses_a_legacy_drainer_only_for_its_own_socket() {
     let pin = sandbox.id("legacy");
     let socket = inbox_name(sandbox.root.join("old.s"));
     let _listener = ClaudeListener::bind(&socket).unwrap();
-    let mut legacy = KillChild(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+    let mut legacy = KillChild(Some(legacy_sleeper(&sandbox.root)));
     fs::write(
         sandbox.root.join(format!("hook-ws-{pin}.inbox")),
         format!(
@@ -9547,6 +9567,7 @@ fn codex_drainer_holds_another_sessions_queue_from_a_hub_too_old_to_name_the_own
     assert!(leaked.is_err(), "A's frame must wait for A: {leaked:?}");
 }
 
+#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
 #[test]
 fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() {
     let mut sandbox = Sandbox::new();
@@ -10414,6 +10435,7 @@ struct AcceptCounter {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    wake_socket: bool,
 }
 
 impl AcceptCounter {
@@ -10437,14 +10459,7 @@ impl AcceptCounter {
                 match stream {
                     Ok(stream) => {
                         sink.fetch_add(1, Ordering::SeqCst);
-                        /* drain so the writer never blocks on a full buffer */
-                        std::thread::spawn(move || {
-                            let mut sink = Vec::new();
-                            let _ = std::io::Read::read_to_end(
-                                &mut std::io::BufReader::new(stream),
-                                &mut sink,
-                            );
-                        });
+                        Self::drain(stream);
                     }
                     Err(_) => break,
                 }
@@ -10455,6 +10470,51 @@ impl AcceptCounter {
             path,
             stop,
             thread: Some(thread),
+            wake_socket: true,
+        }
+    }
+
+    fn drain(stream: impl Read + Send + 'static) {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stream), &mut sink);
+        });
+    }
+
+    #[cfg(unix)]
+    fn bind_claude(path: PathBuf) -> Self {
+        Self::bind(path)
+    }
+
+    #[cfg(windows)]
+    fn bind_claude(path: PathBuf) -> Self {
+        let listener = ClaudeListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = hits.clone();
+        let halt = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !halt.load(Ordering::SeqCst) {
+                match listener.accept_raw() {
+                    Ok(stream) => {
+                        sink.fetch_add(1, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        Self::drain(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Claude inbox counter: {error}"),
+                }
+            }
+        });
+        Self {
+            hits,
+            path,
+            stop,
+            thread: Some(thread),
+            wake_socket: false,
         }
     }
 
@@ -10470,12 +10530,48 @@ impl Drop for AcceptCounter {
         self.stop.store(true, Ordering::SeqCst);
         /* the wake-up only works while the socket file is still there, so nothing else may
         unlink it first; joining proves the fd is released rather than assuming it */
-        let _ = CodexStream::connect(&self.path);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if self.wake_socket {
+            let _ = CodexStream::connect(&self.path);
         }
-        let _ = fs::remove_file(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let result = thread.join();
+            #[cfg(windows)]
+            if !std::thread::panicking() {
+                result.expect("inbox counter thread");
+            }
+            #[cfg(unix)]
+            let _ = result;
+        }
+        if self.wake_socket {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_claude_counter_sees_a_connection_without_valid_auth() {
+    let sandbox = Sandbox::new();
+    let path = claude_socket_path(&sandbox);
+    let counter = AcceptCounter::bind_claude(path.clone());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        counter.count(),
+        0,
+        "an available instance is not a connected client"
+    );
+    let mut client = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    client.write_all(b"not auth\n").unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counter.count() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        counter.count(),
+        1,
+        "count transport attempts independently of auth"
+    );
 }
 
 fn claude_socket_path(sandbox: &Sandbox) -> PathBuf {
@@ -10760,7 +10856,7 @@ fn claude_drainer_without_socket_exits_and_reaches_nothing() {
     sandbox.start();
     /* deliberately unregistered: hook_ws_once announces the peer itself, so the roster
     staying empty is what proves the guard returned before any hub contact */
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     /* no CLAUDE_CODE_MESSAGING_SOCKET: sandbox.command() removes it */
     let mut child = sandbox
@@ -10826,7 +10922,7 @@ fn claude_drainer_with_socket_never_reaches_the_app_server() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     let mut child = sandbox
         .command()
@@ -10869,7 +10965,7 @@ fn codex_drainer_ignores_an_inherited_claude_socket() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "codex");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let codex_home = sandbox.root.join("ac");
     let injected = app_server_capture(&codex_home);
     /* the reverse leak: a codex drainer started under a live Claude session */
@@ -10965,7 +11061,7 @@ fn drainer_with_an_unsupported_backend_never_acknowledges() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "pi");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     for backend in ["pi", "grok"] {
         let mut child = sandbox
@@ -11087,7 +11183,7 @@ fn beat_counting_hub(
 fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (_hub, beats) = beat_counting_hub(
         &sandbox,
         worker,
@@ -11124,6 +11220,7 @@ fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     );
 }
 
+#[cfg(unix)] // pgrep is a Unix process query.
 fn hook_ws_pid(peer_id: &str) -> Option<String> {
     let out = Command::new("pgrep")
         .args(["-f", &format!("hook ws --peer-id {peer_id}($| )")])
@@ -11139,7 +11236,7 @@ fn hook_ws_pid(peer_id: &str) -> Option<String> {
 fn codex_mcp_keeps_its_drainer_despite_an_inherited_claude_socket() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let expected = sandbox.id("shared-codex").to_string();
     /* both MCPs claim the same peer id on the same thread, so the second one's bind sees
     the first drainer */

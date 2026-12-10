@@ -74,3 +74,30 @@ fn main() {
 fn main() {
     std::thread::sleep(std::time::Duration::from_secs(120));
 }
+
+#[cfg(park_parent)]
+fn main() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut args = std::env::args_os().skip(1);
+    let program = args.next().unwrap();
+    let peer = args.next().unwrap();
+    let seconds = args.next().unwrap().to_str().unwrap().parse().unwrap();
+    let child = Command::new(program)
+        .args(["hook", "ws", "--peer-id"])
+        .arg(peer)
+        .args(["--backend", "codex"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    println!("{}", child.id());
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+}
+
+#[cfg(sleep_30)]
+fn main() {
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}

@@ -120,8 +120,30 @@ fn prepend_path(bin: &Path) -> String {
 
 pub(crate) fn install_slow_version_probe(bin: &Path) -> String {
     #[cfg(unix)]
-    write_script(&bin.join("opencode"), "#!/bin/sh\nexec /bin/sleep 120\n");
+    {
+        write_script(&bin.join("opencode"), "#!/bin/sh\nexec /bin/sleep 120\n");
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+    }
     #[cfg(windows)]
-    super::build_fixture(&bin.join("opencode.exe"), "slow_version");
-    prepend_path(bin)
+    {
+        super::build_fixture(&bin.join("opencode.exe"), "slow_version");
+        prepend_path(bin)
+    }
+}
+
+pub(crate) fn legacy_sleeper(root: &Path) -> std::process::Child {
+    #[cfg(unix)]
+    {
+        let _ = root;
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    }
+    #[cfg(windows)]
+    {
+        let helper = root.join("legacy.exe");
+        super::build_fixture(&helper, "sleep_30");
+        std::process::Command::new(helper).spawn().unwrap()
+    }
 }

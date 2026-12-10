@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
 use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::IpHelper::*,
@@ -49,7 +52,7 @@ fn parent_dir() -> PathBuf {
 }
 
 fn lease_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("amesh-cli-port")
+    parent_dir().join("ports")
 }
 
 fn unlinked_dir(path: &Path) -> bool {
@@ -63,6 +66,9 @@ pub(crate) struct PortLease {
 }
 
 fn lease_port(port: u16) -> Option<PortLease> {
+    let parent = parent_dir();
+    fs::create_dir_all(&parent).unwrap();
+    assert!(unlinked_dir(&parent));
     let dir = lease_dir();
     fs::create_dir_all(&dir).unwrap();
     assert!(
@@ -399,44 +405,81 @@ fn argv(command: &str) -> Vec<String> {
     result
 }
 
-pub(crate) fn hook_ws_alive(peer_id: &str) -> bool {
-    let parent = parent_dir();
-    let candidates: Vec<_> = process_ids()
-        .unwrap()
-        .into_iter()
-        .filter_map(|pid| owned_process(&parent, pid).map(|handle| (pid, handle)))
-        .collect();
-    if candidates.is_empty() {
-        return false;
+/* The returned UNICODE_STRING points inside the supplied buffer. */
+fn command_line(process: &OwnedHandle) -> Option<String> {
+    let handle = process.as_raw_handle();
+    let mut bytes = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+        )
+    };
+    if !matches!(
+        status,
+        STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+    ) || bytes < std::mem::size_of::<UNICODE_STRING>() as u32
+    {
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return None;
+        }
+        panic!("cannot size owned process command line: NTSTATUS {status:#x}");
     }
-    let filter = candidates
-        .iter()
-        .map(|(pid, _)| format!("ProcessId = {pid}"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let script = format!("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter '{filter}' | Select-Object ProcessId,CommandLine)");
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "Win32_Process query: {:?}", output);
-    let items: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-    items.iter().any(|item| {
-        let Some(pid) = item["ProcessId"].as_u64() else {
-            return false;
-        };
-        let Some(command) = item["CommandLine"].as_str() else {
-            return false;
-        };
-        let words = argv(command);
-        candidates.iter().any(|(candidate, process)| {
-            u64::from(*candidate) == pid
-                && unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT
-        }) && words.get(1..3).is_some_and(|args| args == ["hook", "ws"])
+    let mut storage = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            storage.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    };
+    if status < 0 {
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return None;
+        }
+        panic!("cannot read owned process command line: NTSTATUS {status:#x}");
+    }
+    let text = unsafe { &*storage.as_ptr().cast::<UNICODE_STRING>() };
+    let begin = storage.as_ptr() as usize;
+    let end = begin + storage.len() * std::mem::size_of::<usize>();
+    let address = text.Buffer as usize;
+    let length = usize::from(text.Length);
+    if length == 0 {
+        return Some(String::new());
+    }
+    assert!(
+        address >= begin
+            && address.is_multiple_of(2)
+            && length.is_multiple_of(2)
+            && address.checked_add(length).is_some_and(|last| last <= end),
+        "invalid process command line buffer"
+    );
+    Some(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text.Buffer, length / 2)
+    }))
+}
+
+pub(crate) fn hook_ws_pid(peer_id: &str) -> Option<String> {
+    let parent = parent_dir();
+    process_ids().unwrap().into_iter().find_map(|pid| {
+        let process = owned_process(&parent, pid)?;
+        let words = argv(&command_line(&process)?);
+        (unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT
+            && words.get(1..3).is_some_and(|args| args == ["hook", "ws"])
             && words
                 .windows(2)
-                .any(|pair| pair[0] == "--peer-id" && pair[1] == peer_id)
+                .any(|pair| pair[0] == "--peer-id" && pair[1] == peer_id))
+        .then(|| pid.to_string())
     })
+}
+
+pub(crate) fn hook_ws_alive(peer_id: &str) -> bool {
+    hook_ws_pid(peer_id).is_some()
 }
 
 fn clean_root(root: &Path) -> io::Result<()> {

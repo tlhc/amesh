@@ -32,6 +32,14 @@ mod native {
         listener
     }
 
+    pub(crate) fn drain_inbox_connections(listener: &ClaudeListener) -> usize {
+        let mut seen = 0;
+        while listener.accept().is_ok() {
+            seen += 1;
+        }
+        seen
+    }
+
     pub(crate) fn revive_async_inbox(path: &Path) -> AsyncClaudeListener {
         let replacement = path.with_extension("ready");
         let listener = AsyncClaudeListener::bind(&replacement).unwrap();
@@ -45,11 +53,12 @@ mod native {
     use async_io::Async;
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::fs::{File, OpenOptions};
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, BufReader, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, AsSocket, BorrowedSocket, FromRawHandle};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
     use windows_sys::Win32::{
@@ -214,25 +223,122 @@ mod native {
             set_pipe_mode(&self.next.lock().unwrap(), value)
         }
 
-        pub(crate) fn accept(&self) -> io::Result<(ClaudeStream, ())> {
+        pub(crate) fn accept_raw(&self) -> io::Result<ClaudeStream> {
             let mut next = self.next.lock().unwrap();
-            if unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) } == 0 {
-                let error = io::Error::last_os_error();
-                match error.raw_os_error().map(|code| code as u32) {
-                    Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => {}
-                    Some(ERROR_PIPE_LISTENING) => return Err(io::ErrorKind::WouldBlock.into()),
-                    _ => return Err(error),
-                }
+            // In PIPE_NOWAIT, a successful ConnectNamedPipe can mean the instance
+            // is merely ready for a client. Only the connected/closed-client codes count.
+            if unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) } != 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => {}
+                Some(ERROR_PIPE_LISTENING) => return Err(io::ErrorKind::WouldBlock.into()),
+                _ => return Err(error),
             }
             let file = std::mem::replace(&mut *next, pipe(&self.path, PIPE_UNLIMITED_INSTANCES)?);
-            drop(next);
-            set_pipe_mode(&file, false)?;
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            check_auth(&line)?;
-            Ok((ClaudeStream(reader), ()))
+            Ok(ClaudeStream(BufReader::new(file)))
         }
+
+        pub(crate) fn accept(&self) -> io::Result<(ClaudeStream, ())> {
+            let connection = self.accept_raw()?;
+            Ok((
+                authenticate(connection).expect("Claude inbox connection has invalid auth"),
+                (),
+            ))
+        }
+    }
+
+    fn authenticate(mut connection: ClaudeStream) -> io::Result<ClaudeStream> {
+        connection.set_nonblocking(true)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut line = Vec::new();
+        while Instant::now() < deadline && line.len() < 4096 {
+            let mut byte = [0];
+            match connection.read(&mut byte) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "missing inbox auth",
+                    ))
+                }
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        let line = std::str::from_utf8(&line).map_err(io::Error::other)?;
+                        check_auth(line)?;
+                        connection.set_nonblocking(false)?;
+                        return Ok(connection);
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "inbox auth deadline or line limit",
+        ))
+    }
+
+    pub(crate) fn drain_inbox_connections(listener: &ClaudeListener) -> usize {
+        let mut seen = 0;
+        loop {
+            match listener.accept_raw() {
+                Ok(connection) => {
+                    seen += 1;
+                    authenticate(connection).expect("Claude inbox connection has invalid auth");
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return seen,
+                Err(error) => panic!("Claude inbox accept: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pipe_receipt_counts_valid_and_rejects_wrong_auth() {
+        let path = inbox_name(PathBuf::from(uuid::Uuid::new_v4().to_string()));
+        let listener = ClaudeListener::bind(&path).unwrap();
+        assert_eq!(drain_inbox_connections(&listener), 0);
+        let mut client = OpenOptions::new().write(true).open(&path).unwrap();
+        writeln!(
+            client,
+            "{}",
+            serde_json::json!({"type":"auth","token":TOKEN})
+        )
+        .unwrap();
+        drop(client);
+        assert_eq!(drain_inbox_connections(&listener), 1);
+        let mut client = OpenOptions::new().write(true).open(&path).unwrap();
+        client
+            .write_all(b"{\"type\":\"auth\",\"token\":\"wrong\"}\n")
+            .unwrap();
+        drop(client);
+        assert!(std::panic::catch_unwind(|| drain_inbox_connections(&listener)).is_err());
+    }
+
+    #[test]
+    fn pipe_receipt_bounds_a_silent_client() {
+        let path = inbox_name(PathBuf::from(uuid::Uuid::new_v4().to_string()));
+        let listener = ClaudeListener::bind(&path).unwrap();
+        let client = OpenOptions::new().write(true).open(&path).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(6));
+            drop(client);
+        });
+        let start = Instant::now();
+        let rejected = std::panic::catch_unwind(|| drain_inbox_connections(&listener)).is_err();
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        holder.join().unwrap();
+        assert!(rejected, "connected client without auth must fail");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "auth read blocked: {elapsed:?}"
+        );
     }
 
     pub(crate) struct DeadInbox {
@@ -290,8 +396,12 @@ mod native {
             drop(next);
             let mut reader = tokio::io::BufReader::new(server);
             let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            check_auth(&line)?;
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("Claude inbox auth deadline")
+                .expect("Claude inbox auth read");
+            assert!(line.ends_with('\n'), "Claude inbox auth delimiter missing");
+            check_auth(&line).expect("Claude inbox connection has invalid auth");
             Ok((reader, ()))
         }
     }
