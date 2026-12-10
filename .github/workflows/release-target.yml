@@ -42,6 +42,9 @@ jobs:
           node-version: 22
       # the integration tests under tests/ build on Unix only
       - run: cargo test --locked ${{ inputs.os == 'windows' && '--bin amesh --test windows_connect_probe' || '' }}
+      # a passing test's output is captured: run this one again so the log keeps the sandbox cleanup time
+      - if: inputs.os != 'windows'
+        run: cargo test --locked --test cli drop_reaps_detached_child_holding_serve_log_before_bind -- --exact --nocapture
 
   build:
     runs-on: ${{ inputs.runner }}

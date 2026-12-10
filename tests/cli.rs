@@ -2293,17 +2293,20 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
         .open(&log_path)
         .unwrap();
     let port: u16 = bind.rsplit(':').next().unwrap().parse().unwrap();
+    /* the holder goes on to bind only once its stdin closes, so the test sets the order of
+    Drop and bind and no clock does */
     let mut cmd = Command::new("python3");
     cmd.arg("-c")
         .arg(format!(
-            "import os,socket,sys,time\nos.setsid()\nsys.stdout.write('ready\\n');sys.stdout.flush()\ntime.sleep(3)\nsys.stdout.write('bind\\n');sys.stdout.flush()\ns=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(1)\ntime.sleep(30)\n"
+            "import os,socket,sys,time\nos.setsid()\nsys.stdout.write('ready\\n');sys.stdout.flush()\nsys.stdin.read()\nsys.stdout.write('bind\\n');sys.stdout.flush()\ns=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(1)\ntime.sleep(30)\n"
         ))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log));
     let mut guard = KillChild(Some(cmd.spawn().unwrap()));
+    let gate = guard.0.as_mut().unwrap().stdin.take().unwrap();
     let child_pid = guard.0.as_ref().unwrap().id();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut ready = false;
     while Instant::now() < deadline {
         if fs::read_to_string(&log_path)
@@ -2320,14 +2323,25 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     /* this descriptor survives the sandbox's remove_dir_all, so the marker can be read from
     the log itself: no file outside the sandbox, nothing to clean up */
     let mut reader = fs::File::open(&log_path).unwrap();
+    let started = Instant::now();
     drop(sandbox);
-    let mut after = String::new();
-    reader.read_to_string(&mut after).unwrap();
-    let reached_bind = after.contains("bind");
+    let drop_took = started.elapsed();
     let reaped = guard
         .0
         .as_mut()
         .and_then(|child| child.try_wait().ok().flatten());
+    /* a holder that outlived Drop binds now, and is given the time to show it */
+    drop(gate);
+    let mut after = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        reader.read_to_string(&mut after).unwrap();
+        if reaped.is_some() || after.contains("bind") || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reached_bind = after.contains("bind");
     if reaped.is_some() {
         guard.0 = None;
     }
@@ -2355,6 +2369,18 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     assert!(
         listening_after.is_empty(),
         "delayed bind must not appear after Drop: {listening_after:?}"
+    );
+    /* every test pays this Drop at its end. A shared runner stalls for seconds, so the default
+    only catches a cleanup that waits out its own deadlines; AMESH_TEST_DROP_MS sets the real
+    budget on a quiet machine */
+    let budget = std::env::var("AMESH_TEST_DROP_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(10), Duration::from_millis);
+    eprintln!("sandbox drop with a detached log holder: {drop_took:?} of {budget:?}");
+    assert!(
+        drop_took <= budget,
+        "Sandbox::drop took {drop_took:?} to reap a detached serve.log holder; its budget is {budget:?}"
     );
 }
 
