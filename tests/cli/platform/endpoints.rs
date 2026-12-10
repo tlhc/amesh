@@ -27,7 +27,7 @@ mod native {
     /* Unix replaces the socket by rename, so the name never goes missing: the live listener is
     bound beside the dead one and renamed over it. There is nothing to release - the marker holds
     no handle and the rename already replaced the file */
-    pub(crate) fn swap_inbox(_dead: Option<DeadInbox>, path: &Path) -> ClaudeListener {
+    pub(crate) fn swap_inbox(_dead: DeadInbox, path: &Path) -> ClaudeListener {
         live_inbox(path)
     }
 
@@ -398,9 +398,10 @@ mod native {
     }
 
     /* a pipe cannot be renamed over, so the live instances are created while the dead one still
-    holds the name: the product sees one connected instance, i.e. busy, and never a missing pipe.
-    The drop below closes the dead instance, so it has to happen after live_inbox */
-    pub(crate) fn swap_inbox(dead: Option<DeadInbox>, path: &Path) -> ClaudeListener {
+    holds the name: the name never goes missing, and a delivery either waits on the dead instance
+    or lands in the live pool once its first instance exists. The drop below closes the dead one,
+    so it has to happen after live_inbox */
+    pub(crate) fn swap_inbox(dead: DeadInbox, path: &Path) -> ClaudeListener {
         let listener = live_inbox(path);
         drop(dead);
         listener

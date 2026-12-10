@@ -542,14 +542,20 @@ fn windows_query_finds_and_reaps_a_live_owned_child() {
     assert!(!hook_ws_alive(peer));
 }
 
+fn delete_blocked(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_ACCESS_DENIED as i32)
+}
+
 fn cleanup_diagnostics(root: &Path) -> String {
-    /* A DELETE-access open identifies the remaining sharing violation without deleting anything. */
+    /* Probe DELETE access without altering the remaining paths. */
     let mut paths = vec![root.to_owned()];
     let mut blocked = Vec::new();
+    let mut remaining = Vec::new();
     while let Some(path) = paths.pop() {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        remaining.push(path.clone());
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             continue;
         }
@@ -562,17 +568,29 @@ fn cleanup_diagnostics(root: &Path) -> String {
                     .map(|entry| entry.path()),
             );
         }
-        if fs::OpenOptions::new()
+        if let Err(error) = fs::OpenOptions::new()
             .access_mode(DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(&path)
-            .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
         {
-            blocked.push(path);
+            if delete_blocked(&error) {
+                blocked.push((path, error.raw_os_error()));
+            }
         }
     }
-    format!("sharing blockers {blocked:?}")
+    let owned_now = process_ids().map(|pids| {
+        pids.into_iter()
+            .filter_map(|pid| {
+                let process = owned_process(root, pid)?;
+                let handle = process.as_raw_handle();
+                Some((pid, started(handle).ok(), image_path(handle).ok()))
+            })
+            .collect::<Vec<_>>()
+    });
+    format!(
+        "delete blockers {blocked:?}; remaining {remaining:?}; verified owned live {owned_now:?}"
+    )
 }
 
 #[test]
@@ -610,7 +628,7 @@ fn windows_cleanup_retries_a_transient_root_sharing_violation() {
         std::thread::sleep(Duration::from_millis(500));
         drop(held);
     });
-    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), || {});
+    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |_| {});
     release.join().unwrap();
     result.expect("a temporary root sharing violation must clear inside the cleanup deadline");
     assert!(!root.exists());
@@ -621,7 +639,7 @@ fn windows_cleanup_fails_on_a_persistent_root_sharing_violation() {
     let sandbox = Sandbox::new();
     let root = sandbox.root.join("held-root");
     let held = held_directory(&root);
-    let error = clean_root(&root, Instant::now() + Duration::from_millis(150), || {}).unwrap_err();
+    let error = clean_root(&root, Instant::now() + Duration::from_millis(150), |_| {}).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
     assert!(
         root.exists(),
@@ -638,7 +656,10 @@ fn windows_cleanup_rescans_for_a_late_owned_process() {
     let root = sandbox.root.join("held-root");
     let mut held = Some(held_directory(&root));
     let mut child = super::super::KillChild(None);
-    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), || {
+    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |event| {
+        if !matches!(event, CleanupEvent::Retrying(_)) {
+            return;
+        }
         let Some(holder) = held.take() else { return };
         /* runs on each failed removal; taking the holder makes it act once */
         let executable = root.join("late.exe");
@@ -664,10 +685,49 @@ fn windows_cleanup_rescans_for_a_late_owned_process() {
     assert!(!root.exists());
 }
 
+#[test]
+fn windows_cleanup_retries_access_denied_from_a_late_image() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.join("late-image");
+    fs::create_dir(&root).unwrap();
+    let executable = root.join("late.exe");
+    build_fixture(&executable, "sleep_30");
+    let mut child = super::super::KillChild(None);
+    let mut denied = false;
+    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |event| {
+        match event {
+            CleanupEvent::BeforeRemove if child.0.is_none() => {
+                /* A live image appears after the empty scan, with cwd outside this root. */
+                child.0 = Some(
+                    Command::new(&executable)
+                        .current_dir(&sandbox.root)
+                        .spawn()
+                        .unwrap(),
+                );
+                assert!(owned_process(&root, child.0.as_ref().unwrap().id()).is_some());
+            }
+            CleanupEvent::Retrying(code) => {
+                assert_eq!(code, ERROR_ACCESS_DENIED as i32);
+                denied = true;
+            }
+            _ => {}
+        }
+    });
+    result.expect("access denied from a late image must clear after rescan");
+    assert!(denied, "fixture must exercise error 5");
+    assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_some());
+    assert!(!root.exists());
+}
+
+enum CleanupEvent {
+    BeforeRemove,
+    Retrying(i32),
+}
+
 fn clean_root(
     root: &Path,
     deadline: Instant,
-    mut after_sharing_violation: impl FnMut(),
+    mut observe: impl FnMut(CleanupEvent),
 ) -> io::Result<()> {
     if !unlinked_dir(root) {
         return Err(io::Error::new(
@@ -681,13 +741,11 @@ fn clean_root(
             .filter_map(|pid| owned_process(root, pid))
             .collect();
         if processes.is_empty() {
+            observe(CleanupEvent::BeforeRemove);
             match fs::remove_dir_all(root) {
-                Err(error)
-                    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                        && Instant::now() < deadline =>
-                {
+                Err(error) if delete_blocked(&error) && Instant::now() < deadline => {
                     /* A late or terminating process can still hold the directory after the scan. */
-                    after_sharing_violation();
+                    observe(CleanupEvent::Retrying(error.raw_os_error().unwrap()));
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -712,8 +770,9 @@ impl Drop for Sandbox {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Err(error) = clean_root(&self.root, Instant::now() + Duration::from_secs(5), || {}) {
-            let blockers = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+        if let Err(error) = clean_root(&self.root, Instant::now() + Duration::from_secs(5), |_| {})
+        {
+            let blockers = if delete_blocked(&error) {
                 cleanup_diagnostics(&self.root)
             } else {
                 String::new()

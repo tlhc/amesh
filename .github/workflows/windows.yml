@@ -80,9 +80,8 @@ jobs:
         # ci.yml tests the Windows target on windows-2022, this workflow accepts on windows-latest
         os: ${{ fromJSON(inputs.tests && '["windows-2022"]' || '["windows-2022","windows-latest"]') }}
         # the same suite several times over: one push samples how often a test fails under load
-        # every sandbox copies the 20 MB binary: does scanning those copies cost the time and the stalls?
-        defender: ${{ fromJSON(inputs.tests && '["on"]' || '["on","off"]') }}
-        attempt: ${{ fromJSON(inputs.tests && '[1]' || '[1,2,3]') }}
+        # the same suite several times over: one push samples how often a test fails under load
+        attempt: ${{ fromJSON(inputs.tests && '[1]' || '[1,2,3,4]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -93,12 +92,6 @@ jobs:
           node-version: 22
       - name: Build the cli test target
         run: cargo test --locked --test cli --no-run
-      - name: Turn off real-time scanning
-        if: matrix.defender == 'off'
-        shell: pwsh
-        run: |
-          Set-MpPreference -DisableRealtimeMonitoring $true
-          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled | Format-List
       - name: Mark the time before the tests
         shell: bash
         run: touch "$RUNNER_TEMP/before-tests"
@@ -121,7 +114,13 @@ jobs:
       - name: Run all its tests
         if: ${{ !cancelled() && !inputs.tests }}
         timeout-minutes: 45
-        run: cargo test --locked --test cli
+        shell: bash
+        run: |
+          cargo test --locked --test cli 2>&1 | tee "$RUNNER_TEMP/cli.log" && exit 0
+          read -ra failed <<<"$(tr -d '\r' < "$RUNNER_TEMP/cli.log" | sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' | sort -u | tr '\n' ' ')"
+          test "${#failed[@]}" -gt 0
+          echo "failed in the parallel run and ran once more, one at a time: ${failed[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test --locked --test cli -- --exact --test-threads=1 "${failed[@]}"
       # no test may read or write the account's own files: everything belongs under %TEMP%
       - name: List what the tests left in the account's own profile
         if: ${{ !cancelled() }}

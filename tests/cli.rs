@@ -6412,7 +6412,7 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
     let sock = inbox_name(sandbox.root.join("ai.s"));
-    let mut dead = Some(dead_inbox(&sock));
+    let dead = dead_inbox(&sock);
     let mut child = sandbox
         .command()
         .args(["hook", "ws", "--peer-id", worker])
@@ -6454,7 +6454,7 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         None,
     );
     let cid = opened["correlation_id"].as_str().unwrap().to_string();
-    let listener = swap_inbox(dead.take(), &sock);
+    let listener = swap_inbox(dead, &sock);
     assert_eq!(
         sandbox.json(
             &["peer", "notify", worker, "c-fail-c", "--from-peer", "boss"],
@@ -6802,7 +6802,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
     register_boss(&sandbox);
     /* a socket file with no listener: every injection attempt fails */
     let sock = inbox_name(sandbox.root.join("stale.s"));
-    let mut dead = Some(stale_inbox(&sock));
+    let dead = stale_inbox(&sock);
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -6831,7 +6831,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
     std::thread::sleep(Duration::from_millis(1500));
     child.stop();
     /* the record was never injected, so a restart with a live socket must deliver it once */
-    let listener = swap_inbox(dead.take(), &sock);
+    let listener = swap_inbox(dead, &sock);
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -7473,7 +7473,7 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
     let sock = inbox_name(sandbox.root.join("stale2.s"));
-    let mut dead = Some(stale_inbox(&sock));
+    let dead = stale_inbox(&sock);
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -7521,7 +7521,7 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let listener = swap_inbox(dead.take(), &sock);
+    let listener = swap_inbox(dead, &sock);
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut lines = Vec::new();
     while Instant::now() < deadline {
@@ -9129,7 +9129,7 @@ fn claude_across_a_reconnect(
     let claude_x = sandbox.id("claude-x");
     let inbox = inbox_name(sandbox.root.join("ai.sock"));
     /* the messaging socket is there but nobody listens, so what reaches A stays queued */
-    let mut dead = Some(dead_inbox(&inbox));
+    let dead = dead_inbox(&inbox);
     let (_hub, release, progress) = fake_hub(&sandbox, claude_x, json!([]), first, before, after);
     let _drainer = KillChild(Some(
         sandbox
@@ -9149,7 +9149,7 @@ fn claude_across_a_reconnect(
     progress
         .recv_timeout(Duration::from_secs(10))
         .expect("the drainer reconnects");
-    let live = swap_inbox(dead.take(), &inbox);
+    let live = swap_inbox(dead, &inbox);
     let collect = || {
         progress
             .recv_timeout(Duration::from_secs(10))
@@ -12493,7 +12493,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         None,
     );
     let path = claude_socket_path(&sandbox);
-    let mut dead = Some(dead_inbox(&path));
+    let dead = dead_inbox(&path);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let proxy = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -12593,7 +12593,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
             json!({"to_peer":worker,"message":format!("{text}{}", "x".repeat(256 * 1024))}),
         );
     }
-    let listener = swap_inbox(dead.take(), &path);
+    let listener = swap_inbox(dead, &path);
     /* bound follows both records on the ordered stream, so both queue before the flush */
     post(
         "/peers",
