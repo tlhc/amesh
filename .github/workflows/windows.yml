@@ -10,6 +10,10 @@ on:
         description: cli tests to run alone with their output, exact names separated by spaces
         type: string
         default: ''
+      suite:
+        description: set to run only the repeated cli suite jobs
+        type: string
+        default: ''
   # release.yml runs the same acceptance on the archive it is about to publish
   workflow_call:
     inputs:
@@ -20,7 +24,7 @@ on:
 
 jobs:
   build:
-    if: ${{ !inputs.archive && !inputs.tests }}
+    if: ${{ !inputs.archive && !inputs.tests && !inputs.suite }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -37,7 +41,7 @@ jobs:
           overwrite: true
 
   rust:
-    if: ${{ !inputs.archive && !inputs.tests }}
+    if: ${{ !inputs.archive && !inputs.tests && !inputs.suite }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
