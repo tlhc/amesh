@@ -21,7 +21,7 @@ use windows_sys::Win32::{
         DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, RestartManager::*, Threading::*},
+    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
     UI::Shell::CommandLineToArgvW,
 };
 
@@ -301,10 +301,18 @@ fn stop(process: &OwnedHandle) -> io::Result<()> {
     }
     /* The verified query handle stays open, so the PID cannot identify a different process. */
     let pid = unsafe { GetProcessId(query) };
+    let exited_after_error = |error: &io::Error| {
+        let wait = if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            5000
+        } else {
+            0
+        };
+        (unsafe { WaitForSingleObject(query, wait) }) == WAIT_OBJECT_0
+    };
     let control =
         match owned(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) }) {
             Ok(handle) => handle,
-            Err(_) if unsafe { WaitForSingleObject(query, 0) } == WAIT_OBJECT_0 => return Ok(()),
+            Err(error) if exited_after_error(&error) => return Ok(()),
             Err(error) => {
                 return Err(io::Error::new(
                     error.kind(),
@@ -315,7 +323,7 @@ fn stop(process: &OwnedHandle) -> io::Result<()> {
     let handle = control.as_raw_handle();
     if unsafe { TerminateProcess(handle, 1) } == 0 {
         let error = io::Error::last_os_error();
-        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+        if !exited_after_error(&error) {
             return Err(error);
         }
     }
@@ -525,92 +533,19 @@ fn windows_query_finds_and_reaps_a_live_owned_child() {
     assert_eq!(hook_ws_pid(peer), Some(pid.to_string()));
     assert!(owned_process(&other, pid).is_none());
     stop(&query).unwrap();
+    assert_eq!(
+        unsafe { WaitForSingleObject(query.as_raw_handle(), 5000) },
+        WAIT_OBJECT_0,
+        "owned live child did not exit after stop"
+    );
     child.0.as_mut().unwrap().wait().unwrap();
     assert!(!hook_ws_alive(peer));
-}
-
-struct RestartSession(u32);
-
-impl Drop for RestartSession {
-    fn drop(&mut self) {
-        unsafe {
-            RmEndSession(self.0);
-        }
-    }
-}
-
-fn locking_apps(files: &[PathBuf]) -> io::Result<Vec<(u32, u64, String)>> {
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
-    let mut session = 0;
-    let check = |code| {
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32))
-        }
-    };
-    check(unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) })?;
-    let session = RestartSession(session);
-    let names: Vec<_> = files.iter().map(|file| wide(file.as_os_str())).collect();
-    let pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
-    check(unsafe {
-        RmRegisterResources(
-            session.0,
-            pointers.len() as u32,
-            pointers.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-        )
-    })?;
-    let mut apps = Vec::<RM_PROCESS_INFO>::new();
-    loop {
-        let mut needed = 0;
-        let mut count = apps.len() as u32;
-        let mut reasons = 0;
-        let result = unsafe {
-            RmGetList(
-                session.0,
-                &mut needed,
-                &mut count,
-                if apps.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    apps.as_mut_ptr()
-                },
-                &mut reasons,
-            )
-        };
-        if result == ERROR_MORE_DATA {
-            apps.resize(needed as usize, RM_PROCESS_INFO::default());
-            continue;
-        }
-        check(result)?;
-        apps.truncate(count as usize);
-        return Ok(apps
-            .iter()
-            .map(|app| {
-                let time = app.Process.ProcessStartTime;
-                let name = app.strAppName.split(|ch| *ch == 0).next().unwrap();
-                (
-                    app.Process.dwProcessId,
-                    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime),
-                    String::from_utf16_lossy(name),
-                )
-            })
-            .collect());
-    }
 }
 
 fn cleanup_diagnostics(root: &Path) -> String {
     /* A DELETE-access open identifies the remaining sharing violation without deleting anything. */
     let mut paths = vec![root.to_owned()];
     let mut blocked = Vec::new();
-    let mut files = Vec::new();
     while let Some(path) = paths.pop() {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -634,16 +569,10 @@ fn cleanup_diagnostics(root: &Path) -> String {
             .open(&path)
             .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
         {
-            if meta.is_file() {
-                files.push(path.clone());
-            }
             blocked.push(path);
         }
     }
-    format!(
-        "sharing blockers {blocked:?}; Restart Manager holders {:?}",
-        locking_apps(&files)
-    )
+    format!("sharing blockers {blocked:?}")
 }
 
 #[test]
@@ -661,21 +590,109 @@ fn windows_cleanup_names_a_file_held_without_delete_sharing() {
     drop(file);
 }
 
-fn clean_root(root: &Path) -> io::Result<()> {
+fn held_directory(path: &Path) -> fs::File {
+    fs::create_dir(path).unwrap();
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn windows_cleanup_retries_a_transient_root_sharing_violation() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.join("held-root");
+    let held = held_directory(&root);
+    assert!(cleanup_diagnostics(&root).contains("held-root"));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+    });
+    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), || {});
+    release.join().unwrap();
+    result.expect("a temporary root sharing violation must clear inside the cleanup deadline");
+    assert!(!root.exists());
+}
+
+#[test]
+fn windows_cleanup_fails_on_a_persistent_root_sharing_violation() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.join("held-root");
+    let held = held_directory(&root);
+    let error = clean_root(&root, Instant::now() + Duration::from_millis(150), || {}).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+    assert!(
+        root.exists(),
+        "a held directory must not be reported as removed"
+    );
+    drop(held);
+}
+
+#[test]
+fn windows_cleanup_rescans_for_a_late_owned_process() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.root.join("late-source.exe");
+    build_fixture(&source, "sleep_30");
+    let root = sandbox.root.join("held-root");
+    let mut held = Some(held_directory(&root));
+    let mut child = super::super::KillChild(None);
+    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), || {
+        let Some(holder) = held.take() else { return };
+        /* This callback runs only after the first removal has failed. */
+        let executable = root.join("late.exe");
+        fs::copy(&source, &executable).unwrap();
+        child.0 = Some(Command::new(executable).current_dir(&root).spawn().unwrap());
+        assert!(
+            owned_process(&root, child.0.as_ref().unwrap().id()).is_some(),
+            "late child must be live and owned before releasing the directory"
+        );
+        drop(holder);
+    });
+    result.expect("cleanup must rescan and stop the late owned process");
+    assert!(
+        child
+            .0
+            .as_mut()
+            .expect("sharing violation barrier must run")
+            .try_wait()
+            .unwrap()
+            .is_some(),
+        "late owned child must have exited"
+    );
+    assert!(!root.exists());
+}
+
+fn clean_root(
+    root: &Path,
+    deadline: Instant,
+    mut after_sharing_violation: impl FnMut(),
+) -> io::Result<()> {
     if !unlinked_dir(root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "sandbox root missing or reparse point",
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let processes: Vec<_> = process_ids()?
             .into_iter()
             .filter_map(|pid| owned_process(root, pid))
             .collect();
         if processes.is_empty() {
-            break;
+            match fs::remove_dir_all(root) {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                        && Instant::now() < deadline =>
+                {
+                    /* A late or terminating process can still hold the directory after the scan. */
+                    after_sharing_violation();
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                result => return result,
+            }
         }
         for process in &processes {
             stop(process)?;
@@ -687,7 +704,6 @@ fn clean_root(root: &Path) -> io::Result<()> {
             ));
         }
     }
-    fs::remove_dir_all(root)
 }
 
 impl Drop for Sandbox {
@@ -696,50 +712,14 @@ impl Drop for Sandbox {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Err(error) = clean_root(&self.root) {
+        if let Err(error) = clean_root(&self.root, Instant::now() + Duration::from_secs(5), || {}) {
             let blockers = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
                 cleanup_diagnostics(&self.root)
             } else {
                 String::new()
             };
-            /* probe on dev/windows only: which processes started after this root was made, how
-            long the root stays held, and which sandbox processes show up meanwhile */
-            let created = fs::metadata(&self.root)
-                .map(|meta| meta.creation_time())
-                .unwrap_or(0);
-            let others: Vec<_> = process_ids()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|pid| {
-                    let process =
-                        owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
-                            .ok()?;
-                    let image = image_path(process.as_raw_handle()).ok()?;
-                    let name = image.file_name()?.to_string_lossy().into_owned();
-                    (started(process.as_raw_handle()).ok()? >= created && name != "amesh.exe")
-                        .then_some((pid, name))
-                })
-                .collect();
-            let waited = Instant::now();
-            let mut seen = Vec::<(u32, Option<String>)>::new();
-            let freed = loop {
-                for pid in process_ids().unwrap_or_default() {
-                    if seen.iter().all(|(known, _)| *known != pid) {
-                        if let Some(process) = owned_process(&self.root, pid) {
-                            seen.push((pid, command_line(&process)));
-                        }
-                    }
-                }
-                if fs::remove_dir_all(&self.root).is_ok() {
-                    break Some(waited.elapsed());
-                }
-                if waited.elapsed() > Duration::from_secs(10) {
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
             let detail = format!(
-                "sandbox cleanup {:?}: {error}; listeners {:?}; {blockers}; freed after {freed:?}; sandbox processes seen while waiting {seen:?}; processes started since the root was made {others:?}",
+                "sandbox cleanup {:?}: {error}; listeners {:?}; {blockers}",
                 self.root,
                 tcp_pids(self.bind.parse::<std::net::SocketAddr>().unwrap().port())
             );

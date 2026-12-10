@@ -52,6 +52,16 @@ fn checked_hook_line(line: &str, executable: &Path, words: &str) -> String {
         fs::canonicalize(executable).unwrap(),
         "{line}"
     );
+    if cfg!(windows) {
+        assert!(
+            !program.starts_with(r"\\?\"),
+            "verbatim hook path: {program}"
+        );
+        assert!(
+            !program.contains('/'),
+            "forward slash in hook path: {program}"
+        );
+    }
     line.to_owned()
 }
 
@@ -215,7 +225,8 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
 
 /* an upgrade runs setup --from in place, so an entry an earlier amesh wrote learns to forward
 CODEX_HOME there, once */
-#[cfg(unix)] // Windows CODEX_HOME fallback would address the real account profile.
+/* Windows CODEX_HOME fallback would address the real account profile */
+#[cfg(unix)]
 #[test]
 fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     let sandbox = Sandbox::new();
@@ -845,7 +856,8 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
 
 /* With CODEX_HOME unset Codex keeps the home directory as it stands, so when HOME is a link the
 keys name the link */
-#[cfg(unix)] // Windows uses the actual account profile with CODEX_HOME unset.
+/* Windows uses the actual account profile with CODEX_HOME unset */
+#[cfg(unix)]
 #[test]
 fn codex_trust_keys_keep_a_linked_home_as_it_stands() {
     let sandbox = Sandbox::new();
@@ -873,7 +885,8 @@ fn codex_trust_keys_keep_a_linked_home_as_it_stands() {
 /* Setup works out the hooks file and Codex's config before writing either; when the second
 write fails, the first goes back to what it held, so a later setup starts from the records as
 they were */
-#[cfg(unix)] // POSIX permission-mode fault injection.
+/* POSIX permission-mode fault injection */
+#[cfg(unix)]
 #[test]
 fn a_failed_hooks_write_puts_codex_config_back() {
     use std::os::unix::fs::PermissionsExt;
@@ -2052,7 +2065,8 @@ impl Drop for KillChild {
     }
 }
 
-#[cfg(unix)] // setsid and lsof fixture
+/* setsid and lsof fixture */
+#[cfg(unix)]
 #[test]
 fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     let sandbox = Sandbox::new();
@@ -2155,7 +2169,8 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     );
 }
 
-#[cfg(unix)] // lsof and SIGSTOP
+/* lsof and SIGSTOP */
+#[cfg(unix)]
 #[test]
 fn lsof_sees_inherited_log_fd_while_child_stopped() {
     let sandbox = Sandbox::new();
@@ -2203,7 +2218,8 @@ fn lsof_sees_inherited_log_fd_while_child_stopped() {
     }
 }
 
-#[cfg(unix)] // setsid fixture
+/* setsid fixture */
+#[cfg(unix)]
 #[test]
 fn drop_reaps_setsid_amesh_serve_after_bind() {
     let sandbox = Sandbox::new();
@@ -2922,14 +2938,16 @@ fn setup_pi_leaves_an_unusable_mcp_config_alone() {
 
 #[test]
 fn setup_pi_writes_through_a_symlinked_mcp_config() {
-    #[cfg(unix)] // POSIX mode preservation
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
     let root = sandbox.root.to_str().unwrap();
     let real = sandbox.root.join("dotfiles/mcp.json");
     fs::create_dir_all(real.parent().unwrap()).unwrap();
     fs::write(&real, "{\"imports\": [\"claude-code\"]}").unwrap();
-    #[cfg(unix)] // POSIX mode preservation
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
     let link = sandbox.root.join(".pi/agent/mcp.json");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -2945,7 +2963,8 @@ fn setup_pi_writes_through_a_symlinked_mcp_config() {
         .is_symlink());
     let written: Value = serde_json::from_slice(&fs::read(&real).unwrap()).unwrap();
     assert_eq!(written["mcpServers"]["amesh"], json!({"disabled": true}));
-    #[cfg(unix)] // POSIX mode preservation
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&real).unwrap().permissions().mode() & 0o777,
         0o644
@@ -3974,6 +3993,7 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
     use axum::{extract::State, routing::post, Json, Router};
     let sandbox = Sandbox::new();
     let served = Arc::new(AtomicUsize::new(0));
+    let dropped_bytes = Arc::new(AtomicUsize::new(0));
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let app = Router::new()
@@ -3986,11 +4006,14 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
             )
             .with_state(served.clone());
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
+        let dropped_bytes = dropped_bytes.clone();
         tokio::spawn(async move {
-            /* the first request is read and dropped unanswered, as a restarting hub leaves it */
-            let (first, _) = listener.accept().await.unwrap();
-            first.readable().await.unwrap();
-            let _ = first.try_read(&mut [0; 4096]);
+            /* the first request is read and dropped unanswered, as a restarting hub leaves it;
+            the connector's probe carries nothing and is skipped, so what is dropped here is a
+            request and the count below says so */
+            let (first, _) = next_request_async(&listener).await.unwrap();
+            let mut request = [0u8; 4096];
+            dropped_bytes.store(first.try_read(&mut request).unwrap_or(0), Ordering::SeqCst);
             drop(first);
             axum::serve(listener, app).await.unwrap();
         });
@@ -4001,6 +4024,10 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
         "the wait resumes once the hub answers again: {result}"
     );
     assert_eq!(result["reply"], "pong");
+    assert!(
+        dropped_bytes.load(Ordering::SeqCst) > 0,
+        "the connection the fixture drops is a request, not the connector probe"
+    );
     assert_eq!(
         served.load(Ordering::SeqCst),
         1,
@@ -4032,12 +4059,12 @@ fn cli_peer_wait_gives_up_at_the_deadline_and_on_hub_errors() {
         let dropped = dropped.clone();
         tokio::spawn(async move {
             /* the first request is read and dropped at once, the second is held past the budget */
-            let (first, _) = request_stream_async(&listener).await.unwrap();
+            let (first, _) = next_request_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             first.readable().await.unwrap();
             let _ = first.try_read(&mut [0; 4096]);
             drop(first);
-            let (second, _) = request_stream_async(&listener).await.unwrap();
+            let (second, _) = next_request_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             second.readable().await.unwrap();
             let _ = second.try_read(&mut [0; 4096]);
@@ -5758,7 +5785,8 @@ fn a_waiting_hook_holder_exits_when_its_pipe_closes() {
     );
 }
 
-#[cfg(unix)] // Older Unix Claude runs only the shell command.
+/* Windows args run in installed_hooks_execute_against_the_daemon */
+#[cfg(unix)]
 #[test]
 fn claude_hook_runs_when_the_host_uses_only_command() {
     let mut sandbox = Sandbox::new();
@@ -5919,7 +5947,8 @@ fn sandbox_binary(sandbox: &Sandbox) -> PathBuf {
 
 /* renamed over the path the way cargo install does it; the new file notes its arguments,
 then runs the real hub */
-#[cfg(unix)] // exec-on-replace
+/* exec-on-replace */
+#[cfg(unix)]
 fn replace_with_noting_hub(sandbox: &Sandbox, binary: &Path, marker: &Path) {
     let staged = binary.with_extension("new");
     fs::write(
@@ -5935,7 +5964,8 @@ fn replace_with_noting_hub(sandbox: &Sandbox, binary: &Path, marker: &Path) {
     fs::rename(&staged, binary).unwrap();
 }
 
-#[cfg(unix)] // exec-on-replace
+/* exec-on-replace */
+#[cfg(unix)]
 fn wait_for_restart(sandbox: &Sandbox, marker: &Path, pid: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !(marker.exists() && listen_pids(&sandbox.bind).iter().any(|held| held == pid)) {
@@ -5950,7 +5980,8 @@ fn wait_for_restart(sandbox: &Sandbox, marker: &Path, pid: &str) {
     assert_eq!(fs::read_to_string(marker).unwrap().trim(), "serve");
 }
 
-#[cfg(unix)] // exec-on-replace
+/* exec-on-replace */
+#[cfg(unix)]
 #[test]
 fn hub_restarts_in_place_when_its_binary_is_replaced() {
     let mut sandbox = Sandbox::new();
@@ -6015,7 +6046,8 @@ fn hub_restarts_in_place_when_its_binary_is_replaced() {
     assert_eq!(title(&sandbox), "kept across the restart");
 }
 
-#[cfg(unix)] // exec-on-replace
+/* exec-on-replace */
+#[cfg(unix)]
 #[test]
 fn hub_notices_a_replacement_while_it_starts() {
     let mut sandbox = Sandbox::new();
@@ -6214,7 +6246,8 @@ fn hook_ws_leaves_an_inbox_its_host_left_behind() {
         register_boss(&sandbox);
         let sock = inbox_name(sandbox.root.join("dead.s"));
         drop(ClaudeListener::bind(&sock).unwrap());
-        #[cfg(unix)] // A disconnected Unix socket leaves a filesystem entry.
+        /* A disconnected Unix socket leaves a filesystem entry */
+        #[cfg(unix)]
         assert!(sock.exists());
         let mut child = sandbox
             .command()
@@ -7296,7 +7329,8 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let ended = !alive(&drainer);
-    #[cfg(unix)] // Windows Sandbox Drop owns and reaps the child image.
+    /* Windows Sandbox Drop owns and reaps the child image */
+    #[cfg(unix)]
     if alive(&drainer) {
         let _ = Command::new("kill").args(["-KILL", &drainer]).status();
     }
@@ -8624,7 +8658,8 @@ fn pin_session(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinned"), session);
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_the_old_sessions_queue_from_the_new_owner_across_a_reconnect() {
     let mut sandbox = Sandbox::new();
@@ -8719,12 +8754,14 @@ fn codex_drainer_follows_a_first_bind_over_its_thread_env() {
     assert_eq!(thread(&second), "C", "{second}");
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn bind_pinprune(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinprune"), session);
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn signal(pid: &str, sig: &str) {
     assert!(Command::new("kill")
         .args([sig, pid])
@@ -8736,7 +8773,8 @@ fn signal(pid: &str, sig: &str) {
 /* A's thread is busy, so "A-era" waits in the drainer; the drainer is then away long enough
 for the hub to prune A's row, which owes nothing, and comes back to a name nobody owns. Its
 thread env names B, an idle thread, so it has somewhere to flush that nobody confirmed */
-#[cfg(unix)] // SIGSTOP/SIGCONT fixture.
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn pruned_while_away(
     busy: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> (Sandbox, KillChild, std::sync::mpsc::Receiver<String>) {
@@ -8788,7 +8826,8 @@ fn pruned_while_away(
     (sandbox, drainer, injected)
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -8827,7 +8866,8 @@ fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     assert!(later.is_err(), "{later:?}");
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_a_pruned_owners_queue_for_its_return() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -8895,54 +8935,74 @@ so a connection that closes without sending a byte is not a request, and one tha
 fails rather than holding the fixture */
 const REQUEST_WAIT: Duration = Duration::from_secs(2);
 
-fn request_arrived(stream: &TcpStream) -> std::io::Result<bool> {
+/* Ok(Some) is a request, Ok(None) a connection that carries none, Err a failure no fixture may
+read as "nothing yet". The stream comes back as accept left it: blocking, no read timeout */
+fn request_stream_from(stream: TcpStream) -> std::io::Result<Option<TcpStream>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(REQUEST_WAIT))?;
     let mut probe = [0u8; 1];
-    match stream.peek(&mut probe) {
-        Ok(0) => Ok(false),
-        Ok(_) => Ok(true),
+    let arrived = match stream.peek(&mut probe) {
+        Ok(0) => false,
+        Ok(_) => true,
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) =>
         {
-            Err(std::io::Error::new(
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "a connection sent no request",
             ))
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
+    };
+    stream.set_read_timeout(None)?;
+    Ok(arrived.then_some(stream))
+}
+
+fn request_stream(listener: &TcpListener) -> std::io::Result<Option<(TcpStream, SocketAddr)>> {
+    let (stream, addr) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(request_stream_from(stream)?.map(|stream| (stream, addr)))
+}
+
+/* for a blocking listener, where waiting is the point; a polling fixture keeps request_stream
+and decides itself what an empty poll means */
+fn next_request(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        if let Some(request) = request_stream(listener)? {
+            return Ok(request);
+        }
     }
 }
 
-fn request_stream(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+async fn next_request_async(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
     loop {
-        let (stream, addr) = listener.accept()?;
-        if request_arrived(&stream)? {
-            return Ok((stream, addr));
+        if let Some(request) = request_stream_async(listener).await? {
+            return Ok(request);
         }
     }
 }
 
 async fn request_stream_async(
     listener: &tokio::net::TcpListener,
-) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
-            Ok(Ok(0)) => continue,
-            Ok(Ok(_)) => return Ok((stream, addr)),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "a connection sent no request",
-                ))
-            }
-        }
+) -> std::io::Result<Option<(tokio::net::TcpStream, SocketAddr)>> {
+    let (stream, addr) = listener.accept().await?;
+    let mut probe = [0u8; 1];
+    match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
+        Ok(Ok(0)) => Ok(None),
+        Ok(Ok(_)) => Ok(Some((stream, addr))),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "a connection sent no request",
+        )),
     }
 }
 
@@ -8955,13 +9015,14 @@ fn request_stream_skips_a_connection_that_closes_without_a_byte() {
         let mut request = TcpStream::connect(addr).unwrap();
         request.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
     });
-    let (mut stream, _peer) = request_stream(&listener).unwrap();
-    let mut line = String::new();
-    BufReader::new(&mut stream).read_line(&mut line).unwrap();
-    assert_eq!(
-        line, "GET /health HTTP/1.1\r\n",
+    assert!(
+        request_stream(&listener).unwrap().is_none(),
         "the probe is not a request"
     );
+    let (mut stream, _peer) = request_stream(&listener).unwrap().unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+    assert_eq!(line, "GET /health HTTP/1.1\r\n");
     probe.join().unwrap();
 }
 
@@ -9812,7 +9873,8 @@ fn codex_drainer_holds_another_sessions_queue_from_a_hub_too_old_to_name_the_own
     assert!(leaked.is_err(), "A's frame must wait for A: {leaked:?}");
 }
 
-#[cfg(unix)] // SIGSTOP/SIGCONT fault injection.
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() {
     let mut sandbox = Sandbox::new();
@@ -10320,6 +10382,9 @@ fn serve_reports_an_unopenable_state_instead_of_panicking() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/* Unix only: the Windows hub is started through a second process and leaves no handle
+(sys::spawn_detached), so a hook cannot see it end and waits the start budget out */
+#[cfg(unix)]
 #[test]
 fn a_hook_does_not_wait_out_a_hub_that_cannot_start() {
     let sandbox = Sandbox::new();
@@ -11479,7 +11544,8 @@ fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     );
 }
 
-#[cfg(unix)] // pgrep is a Unix process query.
+/* pgrep is a Unix process query */
+#[cfg(unix)]
 fn hook_ws_pid(peer_id: &str) -> Option<String> {
     let out = Command::new("pgrep")
         .args(["-f", &format!("hook ws --peer-id {peer_id}($| )")])
@@ -12273,11 +12339,10 @@ fn hook_ws_backs_off_a_503_then_connects() {
     let responder = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            let Ok((mut stream, _)) = request_stream(&stub) else {
+            let Some((mut stream, _)) = request_stream(&stub).unwrap() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -12383,7 +12448,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     let deadline = Instant::now() + Duration::from_secs(10);
     /* a request rather than the probe: only the drainer's own reconnect means it has seen the
     hub down, so the socket goes after the bytes it sends, not after its probe */
-    while request_stream(&stub).is_err() {
+    while request_stream(&stub).unwrap().is_none() {
         assert!(Instant::now() < deadline, "the drainer tries the hub again");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -12959,7 +13024,8 @@ fn slow_git_hook(grandchild: bool) {
         ],
     );
     let elapsed = start.elapsed();
-    #[cfg(unix)] // Windows Drop reaps the owned executable.
+    /* Windows Drop reaps the owned executable */
+    #[cfg(unix)]
     if elapsed < Duration::from_secs(3) {
         if let Ok(pid) = fs::read_to_string(pid_file) {
             let _ = Command::new("kill").arg(pid.trim()).status();

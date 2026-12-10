@@ -39,30 +39,33 @@ jobs:
   rust:
     if: ${{ !inputs.archive && !inputs.tests }}
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - run: rustc -vV
       - name: Clippy on Windows
-        run: cargo clippy --locked --bins -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Closed loopback connection diagnostic
         if: ${{ !cancelled() }}
         run: |
           node -p "process.version + ' libuv ' + process.versions.uv"
           cargo test --locked --test windows_connect_probe -- --nocapture
-      - name: Unit tests on Windows
-        # 1317 unit tests minus those that ride Unix-domain socket fixtures
+      - name: Tests on Windows
+        # the unit tests minus those that ride Unix-domain socket fixtures
         # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
         # two greeting tests whose unwritable first frame Windows cannot produce;
         # three more keep their cross-platform body with only their POSIX
-        # permission/symlink sub-assertions gated. The 64 integration-test
-        # compile blockers in tests/ stay a known Unix boundary.
+        # permission/symlink sub-assertions gated. The integration tests under tests/
+        # run here too, each Unix-only one gated in source with its reason.
         if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: cargo test --locked --bin amesh
+        timeout-minutes: 35
+        run: cargo test --locked
 
   # diagnostic while tests/cli.rs is ported to Windows: it runs on dev/windows and on dispatch only
   cli:
@@ -118,6 +121,37 @@ jobs:
             if [ -f "$f" ]; then echo "== $f"; head -c 1500 "$f"; echo; fi
           done
           echo "profile entries newer than the tests: $(wc -l < "$RUNNER_TEMP/profile-changes")"
+      # every test works in a sandbox under the temporary directory, never in the account's own
+      - name: Check the tests left the account's host directories alone
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          home=${USERPROFILE:-$HOME}
+          left=$(ls -d "$home/.amesh" "$home/.codex" "$home/.claude" "$home/.claude.json" "$home/.pi" "$home/.config/opencode" 2>/dev/null || true)
+          if [ -n "$left" ]; then
+            echo "the tests left: $left"
+            exit 1
+          fi
+
+  hosts:
+    if: ${{ !inputs.archive && !inputs.tests && github.ref == 'refs/heads/dev/windows' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15-intel, macos-15, windows-2022, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      # every test works in a sandbox under the temporary directory, never in the account's own
+      - name: Check the tests left the account's host directories alone
+        shell: bash
+        run: |
+          home=${USERPROFILE:-$HOME}
+          left=$(ls -d "$home/.amesh" "$home/.codex" "$home/.claude" "$home/.claude.json" "$home/.pi" "$home/.config/opencode" 2>/dev/null || true)
+          if [ -n "$left" ]; then
+            echo "the tests left: $left"
+            exit 1
+          fi
 
   acceptance:
     needs: build

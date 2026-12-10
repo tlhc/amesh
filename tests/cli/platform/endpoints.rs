@@ -104,7 +104,7 @@ mod native {
         }
     }
 
-    // Read and Write only borrow the socket.
+    /* Read and Write only borrow the socket */
     unsafe impl async_io::IoSafe for CodexStream {}
 
     pub(crate) struct CodexListener(Socket);
@@ -214,7 +214,9 @@ mod native {
 
     /* a Unix listener takes its backlog from the kernel: every delivery can queue before the
     test accepts one. A pipe listener with one pending instance makes the next delivery wait
-    for the accept, so it keeps a backlog of its own */
+    for the accept, so it keeps a backlog of its own. The scan assumes Windows hands a client to
+    the oldest listening instance, which CreateFile does not promise; a violation shows as a wrong
+    delivery order in the tests that pin order, never as a silent pass */
     const PENDING_INSTANCES: usize = 8;
 
     impl ClaudeListener {
@@ -230,10 +232,11 @@ mod native {
             })
         }
 
+        /* the pool is created PIPE_NOWAIT and has no blocking mode: in PIPE_WAIT a connected
+        client returns nonzero from ConnectNamedPipe, which accept_raw cannot tell from
+        ERROR_PIPE_LISTENING, so a caller must not ask for one */
         pub(crate) fn set_nonblocking(&self, value: bool) -> io::Result<()> {
-            for instance in self.next.lock().unwrap().iter() {
-                set_pipe_mode(instance, value)?;
-            }
+            assert!(value, "the pipe pool has no blocking mode");
             Ok(())
         }
 
@@ -241,8 +244,8 @@ mod native {
             let mut pending = self.next.lock().unwrap();
             let mut connected = None;
             for (index, instance) in pending.iter().enumerate() {
-                // In PIPE_NOWAIT, a successful ConnectNamedPipe can mean the instance
-                // is merely ready for a client. Only the connected/closed-client codes count.
+                /* in PIPE_NOWAIT, a successful ConnectNamedPipe can mean the instance is
+                merely ready for a client; only the connected and closed-client codes count */
                 if unsafe { ConnectNamedPipe(instance.as_raw_handle(), std::ptr::null_mut()) } != 0
                 {
                     continue;

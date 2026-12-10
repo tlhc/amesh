@@ -318,20 +318,21 @@ CIDR entry such as 127.0.0.0/8 never covers the hub: the hub endpoint has to be 
 variable undici reads by the time the socket dials */
 if (!daemonOnly) {
   const proxyKeys = ["http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"];
+  const windows = process.platform === "win32";
   const savedProxyEnv = Object.fromEntries(proxyKeys.map((key) => [key, process.env[key]]));
+  function SetProxyEnv(env) {
+    for (const key of proxyKeys) delete process.env[key];
+    for (const key of proxyKeys) {
+      if (env[key] !== undefined) process.env[key] = env[key];
+    }
+  }
   const proxySockets = [];
   socketSink = proxySockets;
   wsFailRemaining = 0;
   process.env.AMESH_CONNECT_BACKOFF_MS = "10";
   const entries = (value) => String(value ?? "").split(/[,\s]/).filter(Boolean);
   async function DialWith(env) {
-    for (const key of proxyKeys) {
-      if (env[key] === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = env[key];
-      }
-    }
+    SetProxyEnv(env);
     proxySockets.length = 0;
     const proxyHandlers = new Map();
     AmeshHooks({
@@ -353,24 +354,26 @@ if (!daemonOnly) {
         proxySockets[0].close();
         assert.equal(await waitUntil(() => proxySockets.length >= 2, 4000), true, "the socket redialed");
         assert.deepEqual(entries(proxySockets[1].noProxy), ["127.0.0.0/8", process.env.AMESH_BIND], "a redial adds nothing");
-        assert.equal(process.env.NO_PROXY, undefined, "no_proxy is the variable undici reads");
+        assert.equal(process.env.NO_PROXY, windows ? `127.0.0.0/8,${process.env.AMESH_BIND}` : undefined,
+          "proxy aliases follow the platform environment semantics");
       } finally {
         await proxyHandlers.get("session_shutdown")({}, context);
       }
     });
-    await test("NO_PROXY carries the hub endpoint when no_proxy is unset", async () => {
+    await test(windows ? "an uppercase proxy spelling carries the hub endpoint" : "NO_PROXY carries the hub endpoint when no_proxy is unset", async () => {
       const proxyHandlers = await DialWith({ HTTP_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost" });
       try {
         assert.equal(proxySockets.length, 1, "the socket dialed");
         assert.deepEqual(entries(proxySockets[0].noProxy), ["localhost", process.env.AMESH_BIND]);
-        assert.equal(process.env.no_proxy, undefined);
+        assert.equal(process.env.no_proxy, windows ? `localhost,${process.env.AMESH_BIND}` : undefined);
       } finally {
         await proxyHandlers.get("session_shutdown")({}, context);
       }
     });
     await test("without an http proxy the environment is left alone", async () => {
-      /* an empty http_proxy wins over HTTP_PROXY in undici, so it means no proxy as well */
-      for (const env of [{}, { http_proxy: "", HTTP_PROXY: "http://127.0.0.1:9" }]) {
+      /* Windows cannot hold different HTTP_PROXY and http_proxy values simultaneously. */
+      const emptyProxy = windows ? { http_proxy: "" } : { http_proxy: "", HTTP_PROXY: "http://127.0.0.1:9" };
+      for (const env of [{}, emptyProxy]) {
         const proxyHandlers = await DialWith(env);
         try {
           assert.equal(proxySockets.length, 1, "the socket dialed");
@@ -396,7 +399,8 @@ if (!daemonOnly) {
     });
     /* undici lets an empty no_proxy shadow NO_PROXY, while curl and pi-ai fall back to NO_PROXY:
     the hub goes into no_proxy together with what NO_PROXY held, so neither view loses entries */
-    await test("an empty no_proxy is seeded from NO_PROXY", async () => {
+    await test("an empty no_proxy is seeded from NO_PROXY",
+      { skip: windows && "Windows environment names are case-insensitive" }, async () => {
       const proxyHandlers = await DialWith({ http_proxy: "http://127.0.0.1:9", no_proxy: "", NO_PROXY: "corp.internal" });
       try {
         assert.equal(proxySockets.length, 1, "the socket dialed");
@@ -412,14 +416,18 @@ if (!daemonOnly) {
         await wildcardHandlers.get("session_shutdown")({}, context);
       }
     });
-  } finally {
-    for (const key of proxyKeys) {
-      if (savedProxyEnv[key] === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = savedProxyEnv[key];
+    if (windows) await test("an empty Windows proxy bypass gains the hub endpoint", async () => {
+      const proxyHandlers = await DialWith({ http_proxy: "http://127.0.0.1:9", no_proxy: "" });
+      try {
+        assert.equal(proxySockets.length, 1, "the socket dialed");
+        assert.equal(proxySockets[0].noProxy, process.env.AMESH_BIND);
+        assert.equal(process.env.NO_PROXY, process.env.AMESH_BIND);
+      } finally {
+        await proxyHandlers.get("session_shutdown")({}, context);
       }
-    }
+    });
+  } finally {
+    SetProxyEnv(savedProxyEnv);
     delete process.env.AMESH_CONNECT_BACKOFF_MS;
   }
 }
@@ -1849,11 +1857,12 @@ await test("the accept log expands a tilde agent directory", async () => {
   const working = join(cwd, "tilde-work");
   mkdirSync(home, { recursive: true });
   mkdirSync(working, { recursive: true });
-  const previous = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const previous = { [homeKey]: process.env[homeKey], PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
   const previousCwd = process.cwd();
   let state, instance;
   try {
-    process.env.HOME = home;
+    process.env[homeKey] = home;
     process.env.PI_CODING_AGENT_DIR = "~/tilde-agent";
     process.chdir(working);
     state = InboxSession();
@@ -1863,7 +1872,7 @@ await test("the accept log expands a tilde agent directory", async () => {
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     fire(instance.sockets[0], { type: "notify", message: "tilde log", id: "evt-tilde-log" });
     const file = InboxLogFile(join(home, "tilde-agent"), state.id);
-    assert.ok(existsSync(file), "the accept log belongs under HOME");
+    assert.ok(existsSync(file), "the accept log belongs under the configured home");
     assert.match(readFileSync(file, "utf8"), /evt-tilde-log/);
     assert.ok(!existsSync(join(working, "~")), "nothing lands under the working directory's tilde");
   } finally {

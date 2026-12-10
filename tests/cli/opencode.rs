@@ -1,7 +1,8 @@
 use super::*;
 
 #[test]
-#[cfg(unix)] // exec-on-replace
+/* exec-on-replace */
+#[cfg(unix)]
 fn opencode_upgrade_refreshes_the_installed_plugin() {
     use std::os::unix::fs::MetadataExt;
 
@@ -98,7 +99,7 @@ fn opencode_upgrade_keeps_a_configured_alias_to_the_same_installation() {
         .find(|line| line.starts_with("const executable = "))
         .unwrap();
     let updated = sandbox_binary(&sandbox);
-    // Keep the original installation path as a symlink to the replacement binary.
+    /* Keep the original installation path as a symlink to the replacement binary */
     fs::remove_file(sandbox.amesh()).unwrap();
     symlink_file(&updated, sandbox.amesh()).unwrap();
     sandbox.start_from(&updated, &vars);

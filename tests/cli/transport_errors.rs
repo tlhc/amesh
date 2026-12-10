@@ -48,13 +48,12 @@ impl LostResponse {
                     };
                     accepted.fetch_add(1, Ordering::SeqCst);
                     /* a connection that closes without a byte is the Windows probe, not a request */
-                    match request_arrived(&stream) {
-                        Ok(true) => {}
-                        Ok(false) => continue,
+                    let stream = match request_stream_from(stream) {
+                        Ok(Some(stream)) => stream,
+                        Ok(None) => continue,
                         Err(e) => panic!("{e}"),
-                    }
+                    };
                     requests.fetch_add(1, Ordering::SeqCst);
-                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
