@@ -62,7 +62,7 @@ mod native {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
     use windows_sys::Win32::{
-        Foundation::*, Storage::FileSystem::PIPE_ACCESS_INBOUND, System::Pipes::*,
+        Foundation::*, Storage::FileSystem::PIPE_ACCESS_DUPLEX, System::Pipes::*,
     };
 
     pub(crate) fn inbox_name(path: PathBuf) -> PathBuf {
@@ -162,7 +162,7 @@ mod native {
         let handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_INBOUND,
+                PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 instances,
                 65536,

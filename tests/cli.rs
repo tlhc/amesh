@@ -865,7 +865,7 @@ impl Sandbox {
             root
         };
         #[cfg(windows)]
-        let root = sandbox_root(port, &tag);
+        let root = sandbox_root(port);
         /* a hub restarts in place once its binary file is replaced, and every cargo run
         replaces target/debug/amesh with a new file, so the sandbox runs a link to the file it
         started with: a build beside the suite never restarts its hubs */

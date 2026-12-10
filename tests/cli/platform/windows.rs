@@ -47,8 +47,10 @@ fn started(handle: HANDLE) -> io::Result<u64> {
     Ok(u64::from(birth.dwHighDateTime) << 32 | u64::from(birth.dwLowDateTime))
 }
 
+/* a sandbox root is this, a separator and its port: short, because the Codex socket path
+under it has to fit the 107 bytes of an AF_UNIX address */
 fn parent_dir() -> PathBuf {
-    std::env::temp_dir().join("amx-cli")
+    std::env::temp_dir().join("amx")
 }
 
 fn lease_dir() -> PathBuf {
@@ -94,6 +96,10 @@ pub(crate) fn sandbox_port() -> (u16, PortLease) {
         let Some(lease) = lease_port(port) else {
             continue;
         };
+        /* a root no sweep could remove keeps its port */
+        if parent_dir().join(port.to_string()).exists() {
+            continue;
+        }
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         let exclusive = 1i32;
         let result = unsafe {
@@ -121,11 +127,11 @@ pub(crate) fn sandbox_port() -> (u16, PortLease) {
     panic!("no free sandbox port");
 }
 
-pub(crate) fn sandbox_root(port: u16, tag: &str) -> PathBuf {
+pub(crate) fn sandbox_root(port: u16) -> PathBuf {
     let parent = parent_dir();
     fs::create_dir_all(&parent).unwrap();
     assert!(unlinked_dir(&parent));
-    let root = parent.join(format!("{port}-{tag}"));
+    let root = parent.join(port.to_string());
     fs::create_dir(&root).unwrap();
     let birth = started(unsafe { GetCurrentProcess() }).unwrap();
     fs::write(
@@ -180,19 +186,10 @@ pub(crate) fn sweep_dead_sandboxes() {
         }
         for item in fs::read_dir(parent).into_iter().flatten().flatten() {
             let name = item.file_name();
-            let Some((port, tag)) = name.to_str().and_then(|name| name.split_once('-')) else {
+            let Some(port) = name.to_str().and_then(|name| name.parse::<u16>().ok()) else {
                 continue;
             };
-            let Ok(port) = port.parse::<u16>() else {
-                continue;
-            };
-            if !(20000..32000).contains(&port)
-                || name.to_str() != Some(&format!("{port}-{tag}"))
-                || tag.len() != 8
-                || !tag
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !(20000..32000).contains(&port) || name.to_str() != Some(&port.to_string()) {
                 continue;
             }
             if owner_gone(&item.path()) != Some(true) {
@@ -207,7 +204,7 @@ pub(crate) fn sweep_dead_sandboxes() {
             drop(Sandbox {
                 root: item.path(),
                 bind: format!("127.0.0.1:{port}"),
-                tag: tag.to_string(),
+                tag: String::new(),
                 daemon: None,
                 _port: lease,
             });
