@@ -59,6 +59,19 @@ jobs:
         timeout-minutes: 15
         run: cargo test --locked --bin amesh
 
+  # diagnostic while tests/cli.rs is ported to Windows: it runs on dev/windows and on dispatch only
+  cli:
+    if: ${{ !inputs.archive && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/dev/windows') }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the cli test target
+        run: cargo test --locked --test cli --no-run
+      - name: List its tests
+        run: cargo test --locked --test cli -- --list
+
   acceptance:
     needs: build
     if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.archive && needs.build.result == 'skipped')) }}
