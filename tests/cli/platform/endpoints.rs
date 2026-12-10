@@ -24,6 +24,13 @@ mod native {
         DeadInbox
     }
 
+    /* Unix replaces the socket by rename, so the name never goes missing: the live listener is
+    bound beside the dead one and renamed over it. There is nothing to release - the marker holds
+    no handle and the rename already replaced the file */
+    pub(crate) fn swap_inbox(_dead: Option<DeadInbox>, path: &Path) -> ClaudeListener {
+        live_inbox(path)
+    }
+
     pub(crate) fn live_inbox(path: &Path) -> ClaudeListener {
         let fresh = path.with_extension("new");
         let listener = ClaudeListener::bind(&fresh).unwrap();
@@ -375,7 +382,10 @@ mod native {
     }
 
     pub(crate) fn dead_inbox(path: &Path) -> DeadInbox {
-        let server = pipe(path, 1).unwrap();
+        /* the live pool's own ceiling, so its instances can be created beside this one; the
+        single connected instance is what leaves no free instance, which is what makes it look
+        busy rather than gone to the product */
+        let server = pipe(path, PIPE_UNLIMITED_INSTANCES).unwrap();
         let client = OpenOptions::new().write(true).open(path).unwrap();
         DeadInbox {
             _server: server,
@@ -385,6 +395,15 @@ mod native {
 
     pub(crate) fn stale_inbox(path: &Path) -> DeadInbox {
         dead_inbox(path)
+    }
+
+    /* a pipe cannot be renamed over, so the live instances are created while the dead one still
+    holds the name: the product sees one connected instance, i.e. busy, and never a missing pipe.
+    The drop below closes the dead instance, so it has to happen after live_inbox */
+    pub(crate) fn swap_inbox(dead: Option<DeadInbox>, path: &Path) -> ClaudeListener {
+        let listener = live_inbox(path);
+        drop(dead);
+        listener
     }
 
     pub(crate) fn live_inbox(path: &Path) -> ClaudeListener {

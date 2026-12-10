@@ -1196,16 +1196,6 @@ impl Sandbox {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        /* the hub takes its port before it opens its state, so a bound port is not yet a hub
-        that answers */
-        while health_name(&self.bind).as_deref() != Some("amesh") {
-            assert!(
-                Instant::now() < deadline,
-                "daemon listens and does not answer: {}",
-                hub_diagnostics(daemon, &self.bind, None, started)
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 }
 
@@ -6464,8 +6454,7 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         None,
     );
     let cid = opened["correlation_id"].as_str().unwrap().to_string();
-    let _ = dead.take();
-    let listener = live_inbox(&sock);
+    let listener = swap_inbox(dead.take(), &sock);
     assert_eq!(
         sandbox.json(
             &["peer", "notify", worker, "c-fail-c", "--from-peer", "boss"],
@@ -6842,8 +6831,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
     std::thread::sleep(Duration::from_millis(1500));
     child.stop();
     /* the record was never injected, so a restart with a live socket must deliver it once */
-    let _ = dead.take();
-    let listener = live_inbox(&sock);
+    let listener = swap_inbox(dead.take(), &sock);
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -7533,8 +7521,7 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = dead.take();
-    let listener = live_inbox(&sock);
+    let listener = swap_inbox(dead.take(), &sock);
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut lines = Vec::new();
     while Instant::now() < deadline {
@@ -9162,8 +9149,7 @@ fn claude_across_a_reconnect(
     progress
         .recv_timeout(Duration::from_secs(10))
         .expect("the drainer reconnects");
-    let _ = dead.take();
-    let live = live_inbox(&inbox);
+    let live = swap_inbox(dead.take(), &inbox);
     let collect = || {
         progress
             .recv_timeout(Duration::from_secs(10))
@@ -10356,8 +10342,13 @@ fn a_hub_stays_healthy_when_the_marker_cannot_be_written() {
     let mut sandbox = Sandbox::new();
     fs::create_dir(sandbox.root.join("state.db.pid")).unwrap();
     sandbox.start();
+    /* start returns once the port is bound, which is before the hub has opened its state */
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while health_name(&sandbox.bind).as_deref() != Some("amesh") {
+        assert!(Instant::now() < deadline, "the hub never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(sandbox.root.join("state.db.pid").is_dir());
-    assert_eq!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
 }
 
 #[test]
@@ -12602,8 +12593,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
             json!({"to_peer":worker,"message":format!("{text}{}", "x".repeat(256 * 1024))}),
         );
     }
-    let _ = dead.take();
-    let listener = live_inbox(&path);
+    let listener = swap_inbox(dead.take(), &path);
     /* bound follows both records on the ordered stream, so both queue before the flush */
     post(
         "/peers",
