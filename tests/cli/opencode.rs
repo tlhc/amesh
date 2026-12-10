@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+/* exec-on-replace */
 #[cfg(unix)]
 fn opencode_upgrade_refreshes_the_installed_plugin() {
     use std::os::unix::fs::MetadataExt;
@@ -83,7 +84,6 @@ fn opencode_upgrade_refreshes_the_installed_plugin() {
 }
 
 #[test]
-#[cfg(unix)]
 fn opencode_upgrade_keeps_a_configured_alias_to_the_same_installation() {
     let mut sandbox = Sandbox::new();
     let config = sandbox.root.join("opencode-config");
@@ -99,9 +99,9 @@ fn opencode_upgrade_keeps_a_configured_alias_to_the_same_installation() {
         .find(|line| line.starts_with("const executable = "))
         .unwrap();
     let updated = sandbox_binary(&sandbox);
-    // Keep the original installation path as a symlink to the replacement binary.
+    /* Keep the original installation path as a symlink to the replacement binary */
     fs::remove_file(sandbox.amesh()).unwrap();
-    std::os::unix::fs::symlink(&updated, sandbox.amesh()).unwrap();
+    symlink_file(&updated, sandbox.amesh()).unwrap();
     sandbox.start_from(&updated, &vars);
     let build = sandbox.json(&["status"], None)["daemon"]["build"].clone();
     let build_line = format!("const build = {build};");
@@ -471,7 +471,15 @@ fn opencode_config_path_precedence_and_home_isolation() {
     );
     let dry = sandbox.run_text(&["uninstall", "opencode"], "", &vars);
     assert!(dry.status.success());
-    assert!(String::from_utf8_lossy(&dry.stdout).contains(configured.to_str().unwrap()));
+    let dry: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        dry["would_remove"].as_array().unwrap().iter().any(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == configured.join("plugins/amesh/server.js"))
+        }),
+        "{dry}"
+    );
     assert!(configured.join("plugins/amesh/server.js").exists());
     let remove = sandbox.run_text(&["uninstall", "opencode", "--apply", "true"], "", &vars);
     assert!(remove.status.success());
@@ -529,22 +537,11 @@ fn opencode_check_report_yields_to_recent_activity() {
     assert_eq!(peers[0]["activity"]["state"], "work");
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_doctor_bounds_version_probe() {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let binary = sandbox.root.join("opencode");
-    /* longer than the CLI's deadman, so a probe without a bound fails the test by hanging
-    instead of being measured against a stopwatch */
-    fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 120\n").unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        sandbox.root.display(),
-        std::env::var("PATH").unwrap()
-    );
+    let path = install_slow_version_probe(&sandbox.root);
     let output = sandbox.run_text(
         &["doctor", "--home", sandbox.root.to_str().unwrap()],
         "",
@@ -570,7 +567,7 @@ fn opencode_subprocess_faults() {
     );
     assert!(output.status.success());
     let mut node = Command::new("node");
-    let result = isolate_session_env(&mut node, &sandbox.root)
+    isolate_session_env(&mut node, &sandbox.root)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/opencode_faults.mjs"
@@ -581,8 +578,13 @@ fn opencode_subprocess_faults() {
                 .join(".config/opencode/plugins/amesh/server.js"),
         )
         .arg(&sandbox.root)
-        .output()
-        .unwrap();
+        .env("AMESH_STATE", sandbox.root.join("state.json"))
+        .env("AMESH_BIND", &sandbox.bind)
+        .env("AMESH_TOKEN", "cli-test-token");
+    #[cfg(unix)]
+    let result = node.output().unwrap();
+    #[cfg(windows)]
+    let result = harness_output(&mut node);
     assert!(
         result.status.success(),
         "{}\n{}",
@@ -650,7 +652,6 @@ fn opencode_setup_migrates_owned_single_file_and_preserves_foreign_companion() {
 }
 
 #[test]
-#[cfg(unix)]
 fn opencode_setup_refuses_foreign_directory_and_symlink() {
     let sandbox = Sandbox::new();
     let directory = sandbox.root.join(".config/opencode/plugins/amesh");
@@ -674,7 +675,7 @@ fn opencode_setup_refuses_foreign_directory_and_symlink() {
     fs::remove_file(directory.join("index.js")).unwrap();
     let target = sandbox.root.join("foreign-target");
     fs::rename(&directory, &target).unwrap();
-    std::os::unix::fs::symlink(&target, &directory).unwrap();
+    symlink_dir(&target, &directory).unwrap();
     assert!(
         !sandbox.run(&args, None).status.success(),
         "symlink must be rejected"

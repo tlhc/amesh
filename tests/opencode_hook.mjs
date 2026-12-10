@@ -4,7 +4,8 @@ import http from "node:http";
 import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
@@ -111,7 +112,9 @@ const location = { directory: cwd };
 for (const id of ["ses_a", "ses_b"]) sessions.set(id, { id, location });
 sessions.set("ses_child", { id: "ses_child", parentID: "ses_a", location });
 sessions.set("ses_cycle", { id: "ses_cycle", parentID: "ses_cycle", location });
-sessions.set("ses_other", { id: "ses_other", location: { directory: "/tmp" } });
+const foreignDirectory = join(cwd, "foreign-location");
+await mkdir(foreignDirectory, { recursive: true });
+sessions.set("ses_other", { id: "ses_other", location: { directory: foreignDirectory } });
 sessions.set("ses_gone_directory", {
   id: "ses_gone_directory",
   location: { directory: cwd + "/missing-location" },
@@ -1371,7 +1374,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         const shutdown = Processed();
         Emit({
           type: "location.shutdown",
-          location: { directory: "/tmp" },
+          location: { directory: foreignDirectory },
           data: {},
         });
         await Until(

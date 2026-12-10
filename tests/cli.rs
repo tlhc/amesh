@@ -1,3 +1,8 @@
+#[path = "cli/platform/mod.rs"]
+mod platform;
+
+use platform::*;
+
 #[path = "cli/codex_receipts.rs"]
 mod codex_receipts_tests;
 
@@ -7,12 +12,58 @@ mod opencode_tests;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn previous_amesh(root: &Path) -> String {
+    if cfg!(windows) {
+        root.join("old dir")
+            .join("amesh")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    } else {
+        "/old dir/amesh".to_owned()
+    }
+}
+
+fn checked_hook_line(line: &str, executable: &Path, words: &str) -> String {
+    let word = line
+        .strip_suffix(&format!(" hook {words}"))
+        .unwrap_or_else(|| panic!("unexpected hook line: {line}"));
+    let program = if cfg!(windows) {
+        word.strip_prefix("& '")
+            .and_then(|word| word.strip_suffix("'"))
+            .map(|word| word.replace("''", "'"))
+            .unwrap_or_else(|| word.to_owned())
+    } else {
+        assert_eq!(word, format!("'{}'", executable.display()));
+        word.strip_prefix("'")
+            .and_then(|word| word.strip_suffix("'"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        fs::canonicalize(&program).unwrap(),
+        fs::canonicalize(executable).unwrap(),
+        "{line}"
+    );
+    if cfg!(windows) {
+        assert!(
+            !program.starts_with(r"\\?\"),
+            "verbatim hook path: {program}"
+        );
+        assert!(
+            !program.contains('/'),
+            "forward slash in hook path: {program}"
+        );
+    }
+    line.to_owned()
+}
 
 #[test]
 fn cli_reports_the_build_version_without_a_hub() {
@@ -32,12 +83,21 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
     let old = root.join("old ' path/amesh");
-    let new = root.join("new/amesh");
+    let new = root.join("new").join("amesh");
     for path in [&old, &new] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
     }
-    std::os::unix::fs::symlink("custom-codex", root.join("codex-link")).unwrap();
+    let custom_home = root.join("custom-home");
+    let custom_codex = if cfg!(windows) {
+        let path = custom_home.join(".codex");
+        fs::create_dir_all(&path).unwrap();
+        symlink_dir(&path, root.join("codex-link")).unwrap();
+        path
+    } else {
+        symlink_dir("custom-codex", root.join("codex-link")).unwrap();
+        root.join("custom-codex")
+    };
     let run = |binary: &Path, args: &[&str]| {
         let result = isolate_session_env(&mut Command::new(binary), root)
             .env("AMESH_BIND", "127.0.0.1:9011")
@@ -47,7 +107,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
                 if binary == new {
                     PathBuf::from("codex-link")
                 } else {
-                    root.join("custom-codex")
+                    custom_codex.clone()
                 },
             )
             .env("CLAUDE_CONFIG_DIR", root.join("custom-claude"))
@@ -69,7 +129,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     config["mcpServers"]["amesh"]["command"] = json!("/other/bin/amesh");
     fs::write(&foreign, serde_json::to_vec(&config).unwrap()).unwrap();
     let before = fs::read(&foreign).unwrap();
-    let trust_path = root.join("custom-codex/config.toml");
+    let trust_path = custom_codex.join("config.toml");
     let trust_hashes = || {
         fs::read_to_string(&trust_path)
             .unwrap()
@@ -79,7 +139,29 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
             .collect::<Vec<_>>()
     };
     let old_hashes = trust_hashes();
-    run(&new, &["--from", old.to_str().unwrap()]);
+    let migrate = || {
+        let previous = old.to_str().unwrap();
+        if cfg!(windows) {
+            for runtime in ["pi", "claude-code", "opencode"] {
+                run(&new, &[runtime, "--from", previous]);
+            }
+            for home in [root, &custom_home] {
+                run(
+                    &new,
+                    &[
+                        "codex",
+                        "--from",
+                        previous,
+                        "--home",
+                        home.to_str().unwrap(),
+                    ],
+                );
+            }
+        } else {
+            run(&new, &["--from", previous]);
+        }
+    };
+    migrate();
     assert_eq!(fs::read(&foreign).unwrap(), before);
     let new_hashes = trust_hashes();
     assert_eq!(old_hashes.len(), 3);
@@ -91,33 +173,60 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
             .all(|(old, new)| old != new),
         "all three Codex hook trust hashes should follow the migrated commands"
     );
-    for name in [
-        ".pi/agent/extensions/amesh.ts",
-        ".claude/settings.json",
-        ".codex/hooks.json",
-        ".codex/config.toml",
-        "custom-claude/settings.json",
-        "custom-claude/.claude.json",
-        "custom-codex/hooks.json",
-        "custom-codex/config.toml",
-        ".config/opencode/plugins/amesh/server.js",
+    for (name, path) in [
+        (
+            ".pi/agent/extensions/amesh.ts",
+            root.join(".pi/agent/extensions/amesh.ts"),
+        ),
+        (".claude/settings.json", root.join(".claude/settings.json")),
+        (".codex/hooks.json", root.join(".codex/hooks.json")),
+        (".codex/config.toml", root.join(".codex/config.toml")),
+        (
+            "custom-claude/settings.json",
+            root.join("custom-claude/settings.json"),
+        ),
+        (
+            "custom-claude/.claude.json",
+            root.join("custom-claude/.claude.json"),
+        ),
+        ("custom-codex/hooks.json", custom_codex.join("hooks.json")),
+        ("custom-codex/config.toml", custom_codex.join("config.toml")),
+        (
+            ".config/opencode/plugins/amesh/server.js",
+            root.join(".config/opencode/plugins/amesh/server.js"),
+        ),
     ] {
-        let path = root.join(name);
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains(new.to_str().unwrap()), "{name}");
+        if name.ends_with(".toml") {
+            let config: toml_edit::DocumentMut = text.parse().unwrap();
+            let program = config["mcp_servers"]["amesh"]["command"].as_str().unwrap();
+            assert_eq!(
+                fs::canonicalize(program).unwrap(),
+                fs::canonicalize(&new).unwrap(),
+                "{name}: {text}"
+            );
+        } else {
+            let escaped = serde_json::to_string(new.to_str().unwrap()).unwrap();
+            assert!(
+                text.contains(&escaped[1..escaped.len() - 1]),
+                "{name}: {text}"
+            );
+        }
         if !name.contains("opencode") {
             assert!(text.contains("pinned-id"), "{name}");
         }
         if name.contains("opencode") || name.ends_with(".toml") {
             assert!(text.contains("127.0.0.1:9011"), "{name}");
         }
-        run(&new, &["--from", old.to_str().unwrap()]);
+        migrate();
         assert_eq!(fs::read_to_string(path).unwrap(), text, "{name}");
     }
 }
 
 /* an upgrade runs setup --from in place, so an entry an earlier amesh wrote learns to forward
 CODEX_HOME there, once */
+/* Windows CODEX_HOME fallback would address the real account profile */
+#[cfg(unix)]
 #[test]
 fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     let sandbox = Sandbox::new();
@@ -160,7 +269,9 @@ them back in the same form, word for word */
 fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
@@ -168,11 +279,11 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let handler = |command: &str| json!({"type": "command", "command": command, "timeout": 10});
     let settings = json!({"hooks": {
         "UserPromptSubmit": [{"hooks": [
-            handler("'/old dir/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            handler(&format!("'{}' hook prompt --backend=claude-code --peer-id='pinned-id'", previous)),
             handler("'/other/amesh' hook prompt --backend=claude-code"),
-            handler("'/old dir/amesh' hook prompt --backend=codex"),
+            handler(&format!("'{}' hook prompt --backend=codex", previous)),
         ]}],
-        "Stop": [{"hooks": [handler("'/old dir/amesh' hook stop --backend=claude-code")]}],
+        "Stop": [{"hooks": [handler(&format!("'{}' hook stop --backend=claude-code", previous))]}],
     }});
     fs::write(
         &settings_path,
@@ -182,7 +293,7 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "claude-code", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -196,19 +307,24 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
             .map(|handler| handler["command"].as_str().unwrap().to_owned())
             .collect()
     };
-    let new = new.display();
+    let prompt = commands("UserPromptSubmit");
+    let words = if cfg!(windows) {
+        "prompt --backend=claude-code --peer-id=pinned-id"
+    } else {
+        "prompt --backend=claude-code --peer-id='pinned-id'"
+    };
+    let moved = checked_hook_line(&prompt[0], &new, words);
     assert_eq!(
-        commands("UserPromptSubmit"),
+        prompt,
         [
-            format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            moved,
             "'/other/amesh' hook prompt --backend=claude-code".to_owned(),
-            "'/old dir/amesh' hook prompt --backend=codex".to_owned(),
+            format!("'{}' hook prompt --backend=codex", previous)
         ]
     );
-    assert_eq!(
-        commands("Stop"),
-        [format!("'{new}' hook stop --backend=claude-code")]
-    );
+    let stop = commands("Stop");
+    let moved = checked_hook_line(&stop[0], &new, "stop --backend=claude-code");
+    assert_eq!(stop, [moved]);
 }
 
 /* an installation from before the compact source keeps its program but takes the trigger the
@@ -218,10 +334,12 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let handler = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -238,20 +356,22 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let old = "startup|resume|clear";
     fs::write(
         &hooks_path,
-        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler("/old dir/amesh")]}]}}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler(previous)]}]}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let key = format!("{}:session_start:0:0", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        trust_records(&[(key.as_str(), trust("/old dir/amesh", old).as_str(), None)]),
+        trust_records(&[(key.as_str(), trust(previous, old).as_str(), None)]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -263,10 +383,10 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
         json!("startup|resume|clear|compact"),
         "{after}"
     );
-    assert_eq!(
-        group["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{after}"
+    let moved = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
         .unwrap()
@@ -275,7 +395,6 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let written = config["hooks"]["state"][&key]["trusted_hash"]
         .as_str()
         .unwrap();
-    let moved = format!("'{}' hook session --backend=codex", new.display());
     let mut moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     moved_handler["async"] = json!(false);
     let identity = json!({"matcher": "startup|resume|clear|compact", "event_name": "session_start", "hooks": [moved_handler]});
@@ -296,10 +415,12 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -317,7 +438,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let old = "startup|resume|clear";
     fs::write(
         &hooks_path,
-        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh("/old dir/amesh"), other.clone()]}]}}))
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh(previous), other.clone()]}]}}))
             .unwrap(),
     )
     .unwrap();
@@ -325,11 +446,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
-            (
-                key(0).as_str(),
-                trust(&amesh("/old dir/amesh"), old).as_str(),
-                None,
-            ),
+            (key(0).as_str(), trust(&amesh(previous), old).as_str(), None),
             (key(1).as_str(), "sha256:other", None),
         ]),
     )
@@ -337,7 +454,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -355,7 +472,13 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
         Some("sha256:other"),
         "{config}"
     );
-    let moved = amesh(new.to_str().unwrap());
+    let line = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
+    );
+    let mut moved = amesh(new.to_str().unwrap());
+    moved["command"] = json!(line);
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved, old).as_str()),
@@ -367,7 +490,9 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
 fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
@@ -379,11 +504,11 @@ fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
         "--backend=claude-code",
         "--peer-id=pinned-id",
     ];
-    let mut tool = handler("/old dir/amesh", &["hook", "tool", "--backend=claude-code"]);
+    let mut tool = handler(previous, &["hook", "tool", "--backend=claude-code"]);
     tool["async"] = json!(true);
     let settings = json!({"hooks": {
         "UserPromptSubmit": [{"hooks": [
-            handler("/old dir/amesh", &prompt),
+            handler(previous, &prompt),
             handler("/other/amesh", &prompt),
         ]}],
         "PostToolUse": [{"matcher": "*", "hooks": [tool.clone()]}],
@@ -396,20 +521,48 @@ fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "claude-code", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let after: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-    let new = new.to_str().unwrap();
+    let prompt_handler = &after["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+    let tool_handler = &after["hooks"]["PostToolUse"][0]["hooks"][0];
+    let moved_prompt = if cfg!(windows) {
+        let program = prompt_handler["command"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(&new).unwrap()
+        );
+        handler(program, &prompt)
+    } else {
+        let command = checked_hook_line(
+            prompt_handler["command"].as_str().unwrap(),
+            &new,
+            "prompt --backend=claude-code --peer-id='pinned-id'",
+        );
+        json!({"type": "command", "command": command, "timeout": 10})
+    };
     assert_eq!(
         after["hooks"]["UserPromptSubmit"][0]["hooks"],
-        json!([{"type": "command", "command": format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"), "timeout": 10},
-               handler("/other/amesh", &prompt)])
+        json!([moved_prompt, handler("/other/amesh", &prompt)])
     );
-    tool.as_object_mut().unwrap().remove("args");
-    tool["command"] = json!(format!("'{new}' hook tool --backend=claude-code"));
+    if cfg!(windows) {
+        let program = tool_handler["command"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(&new).unwrap()
+        );
+        tool["command"] = json!(program);
+    } else {
+        tool.as_object_mut().unwrap().remove("args");
+        tool["command"] = json!(checked_hook_line(
+            tool_handler["command"].as_str().unwrap(),
+            &new,
+            "tool --backend=claude-code"
+        ));
+    }
     assert_eq!(
         after["hooks"]["PostToolUse"],
         json!([{"matcher": "*", "hooks": [tool]}])
@@ -424,10 +577,12 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let other = json!({"type": "command", "command": "/usr/bin/true", "timeout": 5});
@@ -441,31 +596,36 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
             Sha256::digest(serde_json::to_vec(&identity).unwrap())
         )
     };
-    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [other.clone(), amesh("/old dir/amesh")]}]}});
+    let hooks =
+        json!({"hooks": {"UserPromptSubmit": [{"hooks": [other.clone(), amesh(previous)]}]}});
     fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
     let key = |index: usize| format!("{}:user_prompt_submit:0:{index}", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
             (key(0).as_str(), "sha256:other", None),
-            (
-                key(1).as_str(),
-                trust(&amesh("/old dir/amesh")).as_str(),
-                None,
-            ),
+            (key(1).as_str(), trust(&amesh(previous)).as_str(), None),
         ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
-    let moved = amesh(new.to_str().unwrap());
+    let line = checked_hook_line(
+        after["hooks"]["UserPromptSubmit"][0]["hooks"][1]["command"]
+            .as_str()
+            .unwrap(),
+        &new,
+        "prompt --backend=codex",
+    );
+    let mut moved = amesh(new.to_str().unwrap());
+    moved["command"] = json!(line);
     assert_eq!(
         after["hooks"]["UserPromptSubmit"][0]["hooks"],
         json!([other, moved])
@@ -495,7 +655,7 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
         let output = sandbox.run(args, None);
         assert!(output.status.success(), "{output:?}");
     };
-    let codex = fs::canonicalize(&sandbox.root).unwrap().join(".codex");
+    let codex = resolved_path(&sandbox.root).join(".codex");
     let hooks_path = codex.join("hooks.json");
     let config_path = codex.join("config.toml");
     let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
@@ -542,14 +702,13 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     let setup_trust = fs::read_to_string(&config_path).unwrap();
     /* setup wrote amesh's prompt hook at group 0, now group 1 behind the placeholder; the
     test moves amesh's record with it, as Codex would have asked the user to approve again */
-    let amesh_record = setup_trust.replace(
-        &format!("\"{}\"", key("user_prompt_submit", 0)),
-        &format!("\"{}\"", key("user_prompt_submit", 1)),
-    );
-    assert_ne!(
-        amesh_record, setup_trust,
-        "setup keyed amesh's record at group 0"
-    );
+    let mut document: toml_edit::DocumentMut = setup_trust.parse().unwrap();
+    let records = document["hooks"]["state"].as_table_like_mut().unwrap();
+    let record = records
+        .remove(&key("user_prompt_submit", 0))
+        .expect("setup keyed amesh's record at group 0");
+    records.insert(&key("user_prompt_submit", 1), record);
+    let amesh_record = document.to_string();
     fs::write(
         &config_path,
         format!(
@@ -645,14 +804,13 @@ fn codex_state(config: &Path) -> Value {
 /* Codex names a configured CODEX_HOME by its canonical path, so setup and uninstall key the
 records there both, even when CODEX_HOME is a link: uninstall finds amesh's records to drop
 and moves another program's along with its hook */
-#[cfg(unix)]
 #[test]
 fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
     let sandbox = Sandbox::new();
     let real = sandbox.root.join("codex-real");
     fs::create_dir(&real).unwrap();
     let link = sandbox.root.join("codex-link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    symlink_dir(&real, &link).unwrap();
     let run = |args: &[&str]| {
         let output = sandbox
             .command()
@@ -663,7 +821,7 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
         assert!(output.status.success(), "{output:?}");
     };
     run(&["setup", "codex"]);
-    let hooks_path = fs::canonicalize(&real).unwrap().join("hooks.json");
+    let hooks_path = resolved_path(&real).join("hooks.json");
     let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
     let mut hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     hooks["hooks"]["UserPromptSubmit"]
@@ -698,6 +856,7 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
 
 /* With CODEX_HOME unset Codex keeps the home directory as it stands, so when HOME is a link the
 keys name the link */
+/* Windows uses the actual account profile with CODEX_HOME unset */
 #[cfg(unix)]
 #[test]
 fn codex_trust_keys_keep_a_linked_home_as_it_stands() {
@@ -726,6 +885,7 @@ fn codex_trust_keys_keep_a_linked_home_as_it_stands() {
 /* Setup works out the hooks file and Codex's config before writing either; when the second
 write fails, the first goes back to what it held, so a later setup starts from the records as
 they were */
+/* POSIX permission-mode fault injection */
 #[cfg(unix)]
 #[test]
 fn a_failed_hooks_write_puts_codex_config_back() {
@@ -776,7 +936,13 @@ dropping the claude socket sends hook ws down the app_connect branch instead, an
 bridge::app_server_socket falls back to HOME/.codex when CODEX_HOME is unset, so the codex
 root is pointed inside the sandbox rather than removed. later .env calls still override it */
 fn isolate_session_env<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
+    #[cfg(windows)]
     command
+        .env("USERPROFILE", root)
+        .env("HOME", root)
+        .env("APPDATA", root.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", root.join("AppData/Local"));
+    let command = command
         .env_remove("AMESH_PEER_ID")
         .env_remove("AMESH_CIRCLE")
         .env_remove("CODEX_THREAD_ID")
@@ -787,7 +953,10 @@ fn isolate_session_env<'a>(command: &'a mut Command, root: &Path) -> &'a mut Com
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OPENCODE_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")
-        .env("CODEX_HOME", root.join(".codex"))
+        .env("CODEX_HOME", root.join(".codex"));
+    #[cfg(windows)]
+    command.env("CLAUDE_CODE_MESSAGING_TOKEN", "cli-test-inbox-token");
+    command
 }
 
 struct Sandbox {
@@ -798,65 +967,16 @@ struct Sandbox {
     _port: PortLease,
 }
 
-/* a port no other sandbox in this run gets. bind(0) and every outgoing connection draw from
-the ephemeral range, from 32768 on Linux and 49152 on macOS, so a port bind(0) hands out can
-be taken again before the hub binds it; these stay below both. Nothing is bound to check
-one: macOS marks a new socket close-on-exec only after creating it, so a child another test
-spawns in between keeps the listener, and the port with it. A connect holds no port */
-fn sandbox_port() -> (u16, PortLease) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let start = std::process::id() as usize;
-    loop {
-        let port = 20000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 12000;
-        let port = u16::try_from(port).unwrap();
-        let Some(lease) = lease_port(port) else {
-            continue;
-        };
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
-            return (port, lease);
-        }
-    }
-}
-
-/* a suite running beside this one skips a port whose file it cannot lock, and the lock dies
-with its process. Ports belong to the machine, so the files sit in /tmp whatever TMPDIR a
-suite runs under. A file goes on drop while still locked, so a suite that opened it just
-before is left holding a file no longer at that path, which the inode check turns down */
-struct PortLease {
-    path: PathBuf,
-    _lock: fs::File,
-}
-
-impl Drop for PortLease {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn lease_port(port: u16) -> Option<PortLease> {
-    use std::os::unix::fs::MetadataExt;
-    let path = PathBuf::from(format!("/tmp/amesh-cli-port-{port}"));
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .ok()?;
-    file.try_lock().ok()?;
-    if fs::metadata(&path).ok()?.ino() == file.metadata().ok()?.ino() {
-        Some(PortLease { path, _lock: file })
-    } else {
-        None
-    }
-}
-
 /* cargo publishes a build by removing the old file and linking the new one in its place, so
 the binary can be missing for a moment; a sandbox made in that moment waits for the new one */
 fn pin_binary(binary: &Path, pin: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match fs::hard_link(binary, pin).or_else(|_| fs::copy(binary, pin).map(drop)) {
+        #[cfg(unix)]
+        let result = fs::hard_link(binary, pin).or_else(|_| fs::copy(binary, pin).map(drop));
+        #[cfg(windows)]
+        let result = fs::copy(binary, pin).map(drop);
+        match result {
             Ok(()) => return,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline =>
@@ -886,47 +1006,6 @@ fn a_sandbox_made_while_cargo_publishes_a_build_waits_for_the_binary() {
     assert_eq!(fs::read_to_string(&pin).unwrap(), "the new build");
 }
 
-/* roots a suite killed before its sandboxes dropped left in /tmp: real directories this user
-owns, named exactly amesh-cli-p<port>-<8 hex>, whose port lease is free. Each is dropped as the
-sandbox it was, which stops what still runs for it and removes it */
-fn sweep_dead_sandboxes() {
-    use std::os::unix::fs::MetadataExt;
-    static SWEEP: std::sync::Once = std::sync::Once::new();
-    SWEEP.call_once(|| {
-        let uid = unsafe { libc::geteuid() };
-        for entry in fs::read_dir("/tmp").into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((port, tag)) = name
-                .strip_prefix("amesh-cli-p")
-                .and_then(|rest| rest.split_once('-'))
-            else {
-                continue;
-            };
-            let Ok(port) = port.parse::<u16>() else {
-                continue;
-            };
-            let hex = tag.len() == 8 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            let ours = entry
-                .metadata()
-                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid);
-            if !(hex && ours && name == format!("amesh-cli-p{port}-{tag}")) {
-                continue;
-            }
-            if let Some(lease) = lease_port(port) {
-                let (root, bind, tag) =
-                    (entry.path(), format!("127.0.0.1:{port}"), tag.to_string());
-                drop(Sandbox {
-                    root,
-                    bind,
-                    tag,
-                    daemon: None,
-                    _port: lease,
-                });
-            }
-        }
-    });
-}
-
 impl Sandbox {
     /* in /tmp so a unix socket path inside fits SUN_LEN, and named after the port it leases,
     which is how a sweep tells a dead one */
@@ -934,12 +1013,21 @@ impl Sandbox {
         sweep_dead_sandboxes();
         let tag = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let (port, lease) = sandbox_port();
-        let root = PathBuf::from(format!("/tmp/amesh-cli-p{port}-{tag}"));
-        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let root = {
+            let root = PathBuf::from(format!("/tmp/amesh-cli-p{port}-{tag}"));
+            fs::create_dir(&root).unwrap();
+            root
+        };
+        #[cfg(windows)]
+        let root = sandbox_root(port);
         /* a hub restarts in place once its binary file is replaced, and every cargo run
         replaces target/debug/amesh with a new file, so the sandbox runs a link to the file it
         started with: a build beside the suite never restarts its hubs */
-        pin_binary(Path::new(env!("CARGO_BIN_EXE_amesh")), &root.join("amesh"));
+        pin_binary(
+            Path::new(env!("CARGO_BIN_EXE_amesh")),
+            &root.join(format!("amesh{}", std::env::consts::EXE_SUFFIX)),
+        );
         Self {
             root,
             bind: format!("127.0.0.1:{port}"),
@@ -955,7 +1043,8 @@ impl Sandbox {
     }
 
     fn amesh(&self) -> PathBuf {
-        self.root.join("amesh")
+        self.root
+            .join(format!("amesh{}", std::env::consts::EXE_SUFFIX))
     }
 
     fn command(&self) -> Command {
@@ -1087,7 +1176,11 @@ impl Sandbox {
                 };
                 panic!("the hub exited before it listened: {status}\nstderr: {stderr}");
             }
-            if TcpStream::connect(&self.bind).is_ok() {
+            #[cfg(unix)]
+            let listening = TcpStream::connect(&self.bind).is_ok();
+            #[cfg(windows)]
+            let listening = !listen_pids(&self.bind).is_empty();
+            if listening {
                 let holders = listen_pids(&self.bind);
                 assert!(
                     holders.contains(&pid),
@@ -1122,259 +1215,6 @@ fn read_diagnostic_file(path: &Path, limit: u64) -> String {
             )
         }
         Err(error) => format!("unavailable: {error}"),
-    }
-}
-
-fn hub_diagnostics(child: &mut Child, bind: &str, log: Option<&Path>, started: Instant) -> String {
-    let mut report = format!(
-        "elapsed={:?}, pid={}, status={:?}\nlog: {}\n",
-        started.elapsed(),
-        child.id(),
-        child.try_wait(),
-        log.map_or_else(
-            || "unavailable: no log file".into(),
-            |path| read_diagnostic_file(path, 8192)
-        )
-    );
-    let port = bind.rsplit(':').next().unwrap_or(bind);
-    let holders = (|| -> std::io::Result<String> {
-        let mut query = Command::new("lsof")
-            .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match query.try_wait() {
-                Ok(Some(status)) => {
-                    let mut bytes = Vec::new();
-                    if let Some(stdout) = query.stdout.take() {
-                        stdout.take(4096).read_to_end(&mut bytes)?;
-                    }
-                    return Ok(format!("{status}: {}", String::from_utf8_lossy(&bytes)));
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                result => {
-                    let _ = query.kill();
-                    let _ = query.wait();
-                    return Ok(format!(
-                        "unavailable: lsof deadline or wait error: {result:?}"
-                    ));
-                }
-            }
-        }
-    })();
-    let holders = holders.unwrap_or_else(|error| format!("unavailable: {error}"));
-    report.push_str(&format!("listeners on {bind}: {holders}\n"));
-    if cfg!(target_os = "linux") {
-        match fs::read_dir(format!("/proc/{}/task", child.id())) {
-            Ok(mut tasks) => {
-                for task in tasks.by_ref().take(64) {
-                    match task {
-                        Ok(task) => {
-                            let status = read_diagnostic_file(&task.path().join("status"), 4096);
-                            let fields: Vec<_> = status
-                                .lines()
-                                .filter(|line| {
-                                    line.starts_with("Name:")
-                                        || line.starts_with("State:")
-                                        || line.starts_with("unavailable:")
-                                })
-                                .collect();
-                            report.push_str(&format!(
-                                "thread {}: {}, wchan={}\n",
-                                task.file_name().to_string_lossy(),
-                                fields.join("; "),
-                                read_diagnostic_file(&task.path().join("wchan"), 128).trim()
-                            ));
-                        }
-                        Err(error) => report.push_str(&format!("thread unavailable: {error}\n")),
-                    }
-                }
-                if tasks.next().is_some() {
-                    report.push_str("threads: [truncated after 64 entries]\n");
-                }
-            }
-            Err(error) => report.push_str(&format!("threads unavailable: {error}\n")),
-        }
-    } else {
-        report.push_str("threads unavailable: Linux /proc only\n");
-    }
-    report
-}
-
-fn listen_pids(bind: &str) -> Vec<String> {
-    let port = bind.rsplit(':').next().unwrap();
-    let output = Command::new("lsof")
-        .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-        .output()
-        .unwrap_or_else(|_| panic!("lsof must be available"));
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
-}
-
-/* only listeners started for this sandbox, which all run inside it: a child another test
-spawned while a listener here was being created can hold it too (see sandbox_port) */
-fn kill_listen(bind: &str, root: &Path) {
-    let Ok(root) = root.canonicalize() else {
-        return;
-    };
-    let me = std::process::id().to_string();
-    for pid in listen_pids(bind) {
-        if pid != me && process_cwd(&pid).is_some_and(|cwd| cwd.starts_with(&root)) {
-            let _ = Command::new("kill").args(["-KILL", &pid]).status();
-        }
-    }
-}
-
-fn process_cwd(pid: &str) -> Option<PathBuf> {
-    let output = Command::new("lsof")
-        .args(["-a", "-p", pid, "-d", "cwd", "-Fn"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix('n'))
-        .map(PathBuf::from)
-}
-
-fn pattern_alive(pattern: &str) -> bool {
-    let output = Command::new("pgrep")
-        .args(["-f", pattern])
-        .output()
-        .expect("pgrep must be available");
-    assert!(matches!(output.status.code(), Some(0 | 1)), "pgrep failed");
-    output.status.success()
-}
-
-/* drainers named after the sandbox folder and those under an id from Sandbox::id, however
-they were started: one a failed assertion left running puts the sandbox back when it exits */
-fn stop_sandbox_hooks(folder: &str, tag: &str) {
-    let patterns = [
-        format!("hook ws --peer-id {folder}"),
-        format!("hook ws --peer-id [^ ]*-{tag}($| )"),
-    ];
-    for pattern in &patterns {
-        let _ = Command::new("pkill").args(["-f", pattern]).status();
-    }
-    let alive = || patterns.iter().any(|pattern| pattern_alive(pattern));
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if alive() {
-        eprintln!("sandbox hook still alive after stop: {folder}");
-    }
-}
-
-/* a hub amesh starts logs to serve.log and a drainer it spawns to hook-ws-<peer>.log, both
-in the sandbox, so whoever holds one was started for it; a drainer left running would put
-the sandbox back when it exits */
-fn runtime_log_paths(root: &PathBuf) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    fn walk(dir: &PathBuf, depth: u8, out: &mut Vec<PathBuf>) {
-        if depth > 3 {
-            return;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, depth + 1, out);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name == "serve.log" || name.starts_with("hook-ws-") && name.ends_with(".log")
-                })
-            {
-                out.push(path);
-            }
-        }
-    }
-    walk(root, 0, &mut out);
-    out
-}
-
-fn log_holder_pids(log: &PathBuf) -> Result<Vec<u32>, String> {
-    let path = log
-        .to_str()
-        .ok_or_else(|| format!("serve.log path is not utf-8: {log:?}"))?;
-    let output = Command::new("lsof")
-        .args(["-t", "--", path])
-        .output()
-        .map_err(|error| format!("lsof {path}: {error}"))?;
-    if !output.status.success() {
-        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(format!(
-            "lsof {path} status={:?} stderr={} stdout={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim(),
-            String::from_utf8_lossy(&output.stdout).trim()
-        ));
-    }
-    let me = std::process::id();
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .filter_map(|text| text.parse().ok())
-        .filter(|pid| *pid != me)
-        .collect())
-}
-
-fn holder_snapshot(root: &PathBuf) -> Vec<u32> {
-    let mut pids = Vec::new();
-    for log in runtime_log_paths(root) {
-        if let Ok(found) = log_holder_pids(&log) {
-            pids.extend(found);
-        }
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-fn stop_log_holders(root: &PathBuf) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let mut pids = Vec::new();
-        let mut failed = false;
-        for log in runtime_log_paths(root) {
-            match log_holder_pids(&log) {
-                Ok(found) => pids.extend(found),
-                Err(error) => {
-                    eprintln!("{error}");
-                    failed = true;
-                }
-            }
-        }
-        pids.sort_unstable();
-        pids.dedup();
-        if pids.is_empty() && !failed {
-            return;
-        }
-        for pid in &pids {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-        }
-        if Instant::now() >= deadline {
-            if !pids.is_empty() || failed {
-                eprintln!(
-                    "stop_log_holders incomplete root={} leftover={pids:?} failed={failed}",
-                    root.display()
-                );
-            }
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1419,15 +1259,6 @@ fn wait_for_drainer(peer_id: &str) {
         assert!(Instant::now() < deadline, "drainer must start");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn hook_ws_alive(peer_id: &str) -> bool {
-    let output = Command::new("pgrep")
-        .args(["-f", &format!("hook ws --peer-id {peer_id}($| )")])
-        .output()
-        .expect("pgrep must be available");
-    assert!(matches!(output.status.code(), Some(0 | 1)), "pgrep failed");
-    output.status.success()
 }
 
 fn row_session(sandbox: &Sandbox, peer: &str) -> String {
@@ -2211,55 +2042,7 @@ fn mcp_wait_honors_timeout_seconds_past_five() {
     );
 }
 
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let folder = self.root.file_name().unwrap().to_string_lossy();
-        assert!(folder.starts_with("amesh-cli-"));
-        let test = std::thread::current().name().unwrap_or("?").to_string();
-        stop_sandbox_hooks(&folder, &self.tag);
-        if let Some(child) = self.daemon.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        stop_log_holders(&self.root);
-        kill_listen(&self.bind, &self.root);
-        if let Err(error) = fs::remove_dir_all(&self.root) {
-            eprintln!(
-                "sandbox remove first_err test={test} root={} {error}",
-                self.root.display()
-            );
-            stop_log_holders(&self.root);
-            kill_listen(&self.bind, &self.root);
-            if let Err(error) = fs::remove_dir_all(&self.root) {
-                eprintln!("sandbox cleanup {}: {error}", self.root.display());
-            }
-        }
-        if self.root.exists() {
-            eprintln!(
-                "sandbox drop leftover test={test} root={} holders={:?} listen={:?}",
-                self.root.display(),
-                holder_snapshot(&self.root),
-                listen_pids(&self.bind)
-            );
-        }
-    }
-}
-
 struct KillChild(Option<Child>);
-
-/* a socket file that refuses every stream connect, even through an fd a spawned child inherited */
-fn dead_inbox(path: &Path) {
-    drop(std::os::unix::net::UnixDatagram::bind(path).unwrap());
-}
-
-/* renamed into place, so a running drainer never finds its inbox path missing and yields */
-fn live_inbox(path: &Path) -> std::os::unix::net::UnixListener {
-    let fresh = path.with_extension("new");
-    let listener = std::os::unix::net::UnixListener::bind(&fresh).unwrap();
-    fs::rename(&fresh, path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    listener
-}
 
 impl KillChild {
     fn stop(&mut self) {
@@ -2282,6 +2065,8 @@ impl Drop for KillChild {
     }
 }
 
+/* setsid and lsof fixture */
+#[cfg(unix)]
 #[test]
 fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     let sandbox = Sandbox::new();
@@ -2384,6 +2169,8 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     );
 }
 
+/* lsof and SIGSTOP */
+#[cfg(unix)]
 #[test]
 fn lsof_sees_inherited_log_fd_while_child_stopped() {
     let sandbox = Sandbox::new();
@@ -2431,6 +2218,8 @@ fn lsof_sees_inherited_log_fd_while_child_stopped() {
     }
 }
 
+/* setsid fixture */
+#[cfg(unix)]
 #[test]
 fn drop_reaps_setsid_amesh_serve_after_bind() {
     let sandbox = Sandbox::new();
@@ -2643,7 +2432,7 @@ fn doctor_pi_case(case: &str) {
         _ => {
             assert_eq!(extension["stale"], true, "{result}");
             let exe = sandbox.amesh();
-            let canonical_home = fs::canonicalize(&home).unwrap();
+            let canonical_home = resolved_path(&home);
             let mut expected = vec![
                 exe.to_str().unwrap(),
                 "setup",
@@ -2728,14 +2517,18 @@ fn codex_setup_trusts_hooks_at_the_resolved_profile_path() {
     let mut failed = Vec::new();
     for configured in ["profile", "codex-link"] {
         if configured == "codex-link" {
-            std::os::unix::fs::symlink(&profile, sandbox.root.join(configured)).unwrap();
+            symlink_dir(&profile, sandbox.root.join(configured)).unwrap();
         }
         let output = sandbox.run_text(&["setup", "codex"], "", &[("CODEX_HOME", configured)]);
         assert!(output.status.success(), "{output:?}");
-        let config = fs::read_to_string(profile.join("config.toml")).unwrap();
-        let hooks = profile.canonicalize().unwrap().join("hooks.json");
+        let config: toml_edit::DocumentMut = fs::read_to_string(profile.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hooks = resolved_path(&profile).join("hooks.json");
+        let records = config["hooks"]["state"].as_table_like().unwrap();
         for label in ["session_start", "user_prompt_submit", "stop"] {
-            if !config.contains(&format!("{}:{label}:0:0", hooks.display())) {
+            if !records.contains_key(&format!("{}:{label}:0:0", hooks.display())) {
                 failed.push((configured, label));
             }
         }
@@ -3051,7 +2844,6 @@ fn setup_merges_hooks_and_preserves_existing_settings() {
 
 #[test]
 fn setup_pi_disables_amesh_in_pi_mcp_config() {
-    use std::os::unix::fs::MetadataExt;
     let sandbox = Sandbox::new();
     let root = sandbox.root.to_str().unwrap();
     let config = sandbox.root.join(".pi/agent/mcp.json");
@@ -3086,12 +2878,12 @@ fn setup_pi_disables_amesh_in_pi_mcp_config() {
     assert_eq!(written["settings"]["toolPrefix"], "server");
 
     /* already disabled: the file is not rewritten */
-    let inode = fs::metadata(&config).unwrap().ino();
+    let inode = file_identity(&config);
     assert!(sandbox
         .run(&["setup", "pi", "--home", root], None)
         .status
         .success());
-    assert_eq!(fs::metadata(&config).unwrap().ino(), inode);
+    assert_eq!(file_identity(&config), inode);
 
     /* an amesh entry the user wrote keeps its fields */
     fs::write(
@@ -3146,16 +2938,20 @@ fn setup_pi_leaves_an_unusable_mcp_config_alone() {
 
 #[test]
 fn setup_pi_writes_through_a_symlinked_mcp_config() {
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
     let root = sandbox.root.to_str().unwrap();
     let real = sandbox.root.join("dotfiles/mcp.json");
     fs::create_dir_all(real.parent().unwrap()).unwrap();
     fs::write(&real, "{\"imports\": [\"claude-code\"]}").unwrap();
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
     let link = sandbox.root.join(".pi/agent/mcp.json");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    symlink_file(&real, &link).unwrap();
 
     assert!(sandbox
         .run(&["setup", "pi", "--home", root], None)
@@ -3167,6 +2963,8 @@ fn setup_pi_writes_through_a_symlinked_mcp_config() {
         .is_symlink());
     let written: Value = serde_json::from_slice(&fs::read(&real).unwrap()).unwrap();
     assert_eq!(written["mcpServers"]["amesh"], json!({"disabled": true}));
+    /* POSIX mode preservation */
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&real).unwrap().permissions().mode() & 0o777,
         0o644
@@ -3182,15 +2980,14 @@ fn setup_pi_creates_the_target_of_a_dangling_mcp_link() {
     fs::create_dir_all(sandbox.root.join("dotfiles")).unwrap();
     let link = sandbox.root.join(".pi/agent/mcp.json");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink("../../dotfiles/mcp.json", &link).unwrap();
+    let target = Path::new("..").join("..").join("dotfiles").join("mcp.json");
+    symlink_file(target, &link).unwrap();
     let shared = sandbox.root.join(".config/mcp/mcp.json");
     fs::create_dir_all(shared.parent().unwrap()).unwrap();
     fs::write(&shared, "{}").unwrap();
 
-    assert!(sandbox
-        .run(&["setup", "pi", "--home", root], None)
-        .status
-        .success());
+    let setup = sandbox.run(&["setup", "pi", "--home", root], None);
+    assert!(setup.status.success(), "{setup:?}");
     assert!(fs::symlink_metadata(&link)
         .unwrap()
         .file_type()
@@ -4196,6 +3993,7 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
     use axum::{extract::State, routing::post, Json, Router};
     let sandbox = Sandbox::new();
     let served = Arc::new(AtomicUsize::new(0));
+    let dropped_bytes = Arc::new(AtomicUsize::new(0));
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let app = Router::new()
@@ -4208,11 +4006,14 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
             )
             .with_state(served.clone());
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
+        let dropped_bytes = dropped_bytes.clone();
         tokio::spawn(async move {
-            /* the first request is read and dropped unanswered, as a restarting hub leaves it */
-            let (first, _) = listener.accept().await.unwrap();
-            first.readable().await.unwrap();
-            let _ = first.try_read(&mut [0; 4096]);
+            /* the first request is read and dropped unanswered, as a restarting hub leaves it;
+            the connector's probe carries nothing and is skipped, so what is dropped here is a
+            request and the count below says so */
+            let (first, _) = next_request_async(&listener).await.unwrap();
+            let mut request = [0u8; 4096];
+            dropped_bytes.store(first.try_read(&mut request).unwrap_or(0), Ordering::SeqCst);
             drop(first);
             axum::serve(listener, app).await.unwrap();
         });
@@ -4223,6 +4024,10 @@ fn cli_peer_wait_rides_out_an_unreachable_hub() {
         "the wait resumes once the hub answers again: {result}"
     );
     assert_eq!(result["reply"], "pong");
+    assert!(
+        dropped_bytes.load(Ordering::SeqCst) > 0,
+        "the connection the fixture drops is a request, not the connector probe"
+    );
     assert_eq!(
         served.load(Ordering::SeqCst),
         1,
@@ -4254,12 +4059,12 @@ fn cli_peer_wait_gives_up_at_the_deadline_and_on_hub_errors() {
         let dropped = dropped.clone();
         tokio::spawn(async move {
             /* the first request is read and dropped at once, the second is held past the budget */
-            let (first, _) = listener.accept().await.unwrap();
+            let (first, _) = next_request_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             first.readable().await.unwrap();
             let _ = first.try_read(&mut [0; 4096]);
             drop(first);
-            let (second, _) = listener.accept().await.unwrap();
+            let (second, _) = next_request_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             second.readable().await.unwrap();
             let _ = second.try_read(&mut [0; 4096]);
@@ -4885,10 +4690,12 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -4907,7 +4714,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [
-            {"matcher": old, "hooks": [amesh("/old dir/amesh")]},
+            {"matcher": old, "hooks": [amesh(previous)]},
             elsewhere.clone()
         ]}}))
         .unwrap(),
@@ -4918,11 +4725,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
-            (
-                key(0).as_str(),
-                trust(&amesh("/old dir/amesh"), old).as_str(),
-                None,
-            ),
+            (key(0).as_str(), trust(&amesh(previous), old).as_str(), None),
             (key(1).as_str(), elsewhere_hash.as_str(), None),
         ]),
     )
@@ -4930,7 +4733,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -4947,10 +4750,10 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
         json!("startup|resume|clear|compact"),
         "{after}"
     );
-    assert_eq!(
-        group["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{after}"
+    let moved = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     assert_eq!(after["hooks"]["SessionStart"][1], elsewhere, "{after}");
     let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
@@ -4962,7 +4765,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
         Some(elsewhere_hash.as_str()),
         "{config}"
     );
-    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    let moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved_handler, "startup|resume|clear|compact").as_str()),
@@ -4977,10 +4780,12 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -4996,7 +4801,7 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     };
     let old = "startup|resume|clear";
     let theirs = amesh("/other dir/amesh");
-    let group = json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), theirs.clone()]});
+    let group = json!({"matcher": old, "hooks": [amesh(previous), theirs.clone()]});
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
@@ -5019,7 +4824,7 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -5042,7 +4847,12 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
         Some(theirs_hash.as_str()),
         "{config}"
     );
-    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    let moved = checked_hook_line(
+        group_after["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
+    );
+    let moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved_handler, old).as_str()),
@@ -5595,10 +5405,12 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let config_path = codex.join("config.toml");
@@ -5614,8 +5426,7 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
         )
     };
     let old = "startup|resume|clear";
-    let group =
-        json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), amesh("/other dir/amesh")]});
+    let group = json!({"matcher": old, "hooks": [amesh(previous), amesh("/other dir/amesh")]});
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
@@ -5636,10 +5447,11 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     );
     fs::write(&config_path, &written).unwrap();
     let before = fs::metadata(&config_path).unwrap();
+    let before_identity = file_identity(&config_path);
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -5651,18 +5463,18 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
         before.modified().unwrap(),
         "written back"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(after.ino(), before.ino(), "written back through a new file");
-    }
+    assert_eq!(
+        file_identity(&config_path),
+        before_identity,
+        "written back through a new file"
+    );
     let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     let group_after = &hooks["hooks"]["SessionStart"][0];
     assert_eq!(group_after["matcher"], json!(old), "{hooks}");
-    assert_eq!(
-        group_after["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{hooks}"
+    checked_hook_line(
+        group_after["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     assert_eq!(group_after["hooks"][1], group["hooks"][1], "{hooks}");
 }
@@ -5812,6 +5624,16 @@ fn assert_harness_env_guard(script: &str, state: bool, bind: bool) {
                 .join("tests")
                 .join(script),
         );
+    #[cfg(windows)]
+    node.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("SystemRoot"),
+    )
+    .env("USERPROFILE", &home)
+    .env("APPDATA", home.join("AppData/Roaming"))
+    .env("LOCALAPPDATA", home.join("AppData/Local"))
+    .env("TEMP", &tmp)
+    .env("TMP", &tmp);
     if state {
         node.env("AMESH_STATE", home.join("state.db"));
     }
@@ -5963,6 +5785,8 @@ fn a_waiting_hook_holder_exits_when_its_pipe_closes() {
     );
 }
 
+/* Windows args run in installed_hooks_execute_against_the_daemon */
+#[cfg(unix)]
 #[test]
 fn claude_hook_runs_when_the_host_uses_only_command() {
     let mut sandbox = Sandbox::new();
@@ -6046,8 +5870,16 @@ fn installed_hooks_execute_against_the_daemon() {
                 program
             }
             None => {
-                let mut shell = Command::new("sh");
-                shell.args(["-c", command]);
+                let mut shell = if cfg!(windows) {
+                    Command::new("powershell.exe")
+                } else {
+                    Command::new("sh")
+                };
+                if cfg!(windows) {
+                    shell.args(["-NoProfile", "-Command", command]);
+                } else {
+                    shell.args(["-c", command]);
+                }
                 shell
             }
         };
@@ -6105,7 +5937,9 @@ fn installed_hooks_execute_against_the_daemon() {
 
 /* a copy of the hub inside the sandbox, so replacing it touches no other test */
 fn sandbox_binary(sandbox: &Sandbox) -> PathBuf {
-    let binary = sandbox.root.join("bin/amesh");
+    let binary = sandbox
+        .root
+        .join(format!("bin/amesh{}", std::env::consts::EXE_SUFFIX));
     fs::create_dir(binary.parent().unwrap()).unwrap();
     fs::copy(sandbox.amesh(), &binary).unwrap();
     binary
@@ -6113,6 +5947,8 @@ fn sandbox_binary(sandbox: &Sandbox) -> PathBuf {
 
 /* renamed over the path the way cargo install does it; the new file notes its arguments,
 then runs the real hub */
+/* exec-on-replace */
+#[cfg(unix)]
 fn replace_with_noting_hub(sandbox: &Sandbox, binary: &Path, marker: &Path) {
     let staged = binary.with_extension("new");
     fs::write(
@@ -6128,6 +5964,8 @@ fn replace_with_noting_hub(sandbox: &Sandbox, binary: &Path, marker: &Path) {
     fs::rename(&staged, binary).unwrap();
 }
 
+/* exec-on-replace */
+#[cfg(unix)]
 fn wait_for_restart(sandbox: &Sandbox, marker: &Path, pid: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !(marker.exists() && listen_pids(&sandbox.bind).iter().any(|held| held == pid)) {
@@ -6142,6 +5980,8 @@ fn wait_for_restart(sandbox: &Sandbox, marker: &Path, pid: &str) {
     assert_eq!(fs::read_to_string(marker).unwrap().trim(), "serve");
 }
 
+/* exec-on-replace */
+#[cfg(unix)]
 #[test]
 fn hub_restarts_in_place_when_its_binary_is_replaced() {
     let mut sandbox = Sandbox::new();
@@ -6206,6 +6046,8 @@ fn hub_restarts_in_place_when_its_binary_is_replaced() {
     assert_eq!(title(&sandbox), "kept across the restart");
 }
 
+/* exec-on-replace */
+#[cfg(unix)]
 #[test]
 fn hub_notices_a_replacement_while_it_starts() {
     let mut sandbox = Sandbox::new();
@@ -6353,7 +6195,7 @@ fn hook_ws_stays_up_after_hub_kill_past_retry_window() {
     /* the subject is surviving a hub kill, so the drainer needs a messaging socket to be a
     valid claude-code drainer at all */
     let sock = claude_socket_path(&sandbox);
-    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let _listener = ClaudeListener::bind(&sock).unwrap();
     let mut child = sandbox
         .command()
         .args(["hook", "ws", "--peer-id", worker])
@@ -6402,8 +6244,10 @@ fn hook_ws_leaves_an_inbox_its_host_left_behind() {
         sandbox.start();
         register_drain_peer(&sandbox, "claude-code");
         register_boss(&sandbox);
-        let sock = sandbox.root.join("dead.s");
-        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let sock = inbox_name(sandbox.root.join("dead.s"));
+        drop(ClaudeListener::bind(&sock).unwrap());
+        /* A disconnected Unix socket leaves a filesystem entry */
+        #[cfg(unix)]
         assert!(sock.exists());
         let mut child = sandbox
             .command()
@@ -6450,14 +6294,13 @@ fn hook_ws_leaves_an_inbox_its_host_left_behind() {
 #[test]
 fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
     use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
     let mut sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
-    let sock = sandbox.root.join("ai.s");
-    let listener = UnixListener::bind(&sock).unwrap();
+    let sock = inbox_name(sandbox.root.join("ai.s"));
+    let listener = ClaudeListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut child = sandbox
         .command()
@@ -6560,6 +6403,34 @@ fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
     }
 }
 
+impl Sandbox {
+    fn failed_inbox_command(&self) -> Command {
+        let mut command = self.command();
+        if cfg!(windows) {
+            command.stderr(fs::File::create(self.root.join("failed-inbox.log")).unwrap());
+        }
+        command
+    }
+
+    /* The occupied Windows pipe only refuses an injection after WaitNamedPipe times out. */
+    #[cfg(windows)]
+    fn wait_for_inbox_failure(&self) {
+        let log = self.root.join("failed-inbox.log");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let text = fs::read_to_string(&log).unwrap();
+            if text.contains("inbox inject failed (1)") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected a failed inbox injection: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 #[test]
 fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
     use std::io::BufRead;
@@ -6568,10 +6439,10 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
-    let sock = sandbox.root.join("ai.s");
-    dead_inbox(&sock);
+    let sock = inbox_name(sandbox.root.join("ai.s"));
+    let dead = dead_inbox(&sock);
     let mut child = sandbox
-        .command()
+        .failed_inbox_command()
         .args(["hook", "ws", "--peer-id", worker])
         .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
         .spawn()
@@ -6611,7 +6482,9 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         None,
     );
     let cid = opened["correlation_id"].as_str().unwrap().to_string();
-    let listener = live_inbox(&sock);
+    #[cfg(windows)]
+    sandbox.wait_for_inbox_failure();
+    let listener = swap_inbox(dead, &sock);
     assert_eq!(
         sandbox.json(
             &["peer", "notify", worker, "c-fail-c", "--from-peer", "boss"],
@@ -6691,7 +6564,6 @@ fn hook_session_same_session_id_does_not_split_on_cwd_change() {
 #[test]
 fn hook_ws_skips_closed_ask_when_draining_inbox() {
     use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
     let mut sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
     sandbox.start();
@@ -6706,8 +6578,8 @@ fn hook_ws_skips_closed_ask_when_draining_inbox() {
         sandbox.json(&["peer", "ack", &cid, "--message", "done"], None)["ok"],
         true
     );
-    let sock = sandbox.root.join("ai.s");
-    let listener = UnixListener::bind(&sock).unwrap();
+    let sock = inbox_name(sandbox.root.join("ai.s"));
+    let listener = ClaudeListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut child = sandbox
         .command()
@@ -6830,7 +6702,7 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
         rt.block_on(async move {
             fs::create_dir_all(server_sock.parent().unwrap()).unwrap();
             let _ = fs::remove_file(&server_sock);
-            let listener = tokio::net::UnixListener::bind(&server_sock).unwrap();
+            let listener = AsyncCodexListener::bind(&server_sock).unwrap();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
@@ -6959,11 +6831,11 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
     /* a socket file with no listener: every injection attempt fails */
-    let sock = sandbox.root.join("stale.s");
-    fs::write(&sock, b"").unwrap();
+    let sock = inbox_name(sandbox.root.join("stale.s"));
+    let dead = stale_inbox(&sock);
     let mut child = KillChild(Some(
         sandbox
-            .command()
+            .failed_inbox_command()
             .args(["hook", "ws", "--peer-id", worker])
             .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
             .env("AMESH_WS_BEAT_SECS", "1")
@@ -6986,10 +6858,13 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
         ],
         None,
     );
+    #[cfg(windows)]
+    sandbox.wait_for_inbox_failure();
+    #[cfg(unix)]
     std::thread::sleep(Duration::from_millis(1500));
     child.stop();
     /* the record was never injected, so a restart with a live socket must deliver it once */
-    let listener = live_inbox(&sock);
+    let listener = swap_inbox(dead, &sock);
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -7079,40 +6954,6 @@ fn hook_ws_retries_a_failed_codex_injection_after_a_drainer_restart() {
         "the record must be delivered exactly once"
     );
     assert!(turn_text(&got).contains("codex-once"), "{got}");
-}
-
-/* node:test keeps the Pi harness alive after a top-level assertion fails while the extension
-still holds its socket and timers, so a failure would hang the run. The harness runs in its
-own process group; past the limit the whole group goes, the hub and helpers it started
-included, and the run fails with what it printed */
-fn harness_output(command: &mut Command) -> Output {
-    use std::os::unix::process::CommandExt;
-    let child = command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let group = format!("-{}", child.id());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output().unwrap());
-    });
-    let limit = Duration::from_secs(600);
-    rx.recv_timeout(limit).unwrap_or_else(|_| {
-        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
-        let printed = rx.recv_timeout(Duration::from_secs(10)).map_or_else(
-            |_| "nothing: a process outside the group still holds its pipes".to_string(),
-            |output| {
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            },
-        );
-        panic!("harness still running after {limit:?}; it printed:\n{printed}");
-    })
 }
 
 fn inbox_count(sandbox: &Sandbox, peer: &str) -> i64 {
@@ -7454,15 +7295,25 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
     let codex_home = sandbox.root.join("codex");
     let _attempts = app_server_capture_threads(&codex_home, &["th1"], &["-th1"]);
     let lives = if parent_dies_first { "1" } else { "8" };
-    let mut shell = sandbox
-        .command_for(Path::new("/bin/sh"))
-        .args([
+    #[cfg(unix)]
+    let mut parent = {
+        let mut command = sandbox.command_for(Path::new("/bin/sh"));
+        command.args([
             "-c",
             "\"$0\" hook ws --peer-id \"$1\" --backend codex >/dev/null 2>&1 & echo $!; sleep \"$2\"",
-            sandbox.amesh().to_str().unwrap(),
-            worker,
-            lives,
-        ])
+            sandbox.amesh().to_str().unwrap(), worker, lives,
+        ]);
+        command
+    };
+    #[cfg(windows)]
+    let mut parent = {
+        let helper = sandbox.root.join("parent.exe");
+        build_fixture(&helper, "park_parent");
+        let mut command = sandbox.command_for(&helper);
+        command.arg(sandbox.amesh()).args([worker, lives]);
+        command
+    };
+    let mut shell = parent
         .env("CODEX_HOME", &codex_home)
         .env("CODEX_THREAD_ID", "th1")
         .env("AMESH_WS_BEAT_SECS", "1")
@@ -7475,13 +7326,17 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         .unwrap();
     let drainer = line.trim().to_string();
     /* by its command line, so a pid the system reused for something else never counts */
+    #[cfg(unix)]
     let drains = format!("hook ws --peer-id {worker}");
+    #[cfg(unix)]
     let alive = |pid: &str| {
         Command::new("ps")
             .args(["-o", "command=", "-p", pid])
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&drains))
     };
+    #[cfg(windows)]
+    let alive = |pid: &str| hook_ws_pid(worker).as_deref() == Some(pid);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -7505,6 +7360,8 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let ended = !alive(&drainer);
+    /* Windows Sandbox Drop owns and reaps the child image */
+    #[cfg(unix)]
     if alive(&drainer) {
         let _ = Command::new("kill").args(["-KILL", &drainer]).status();
     }
@@ -7648,11 +7505,11 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
     register_boss(&sandbox);
-    let sock = sandbox.root.join("stale2.s");
-    fs::write(&sock, b"").unwrap();
+    let sock = inbox_name(sandbox.root.join("stale2.s"));
+    let dead = stale_inbox(&sock);
     let mut child = KillChild(Some(
         sandbox
-            .command()
+            .failed_inbox_command()
             .args(["hook", "ws", "--peer-id", worker])
             .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
             .env("AMESH_WS_BEAT_SECS", "1")
@@ -7667,6 +7524,9 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
         &["peer", "notify", worker, "owed-once", "--from-peer", "boss"],
         None,
     );
+    #[cfg(windows)]
+    sandbox.wait_for_inbox_failure();
+    #[cfg(unix)]
     std::thread::sleep(Duration::from_millis(1500));
     /* an injection that has not succeeded must leave the record owed: the hub still holds it */
     let db = rusqlite::Connection::open_with_flags(
@@ -7697,7 +7557,7 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let listener = live_inbox(&sock);
+    let listener = swap_inbox(dead, &sock);
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut lines = Vec::new();
     while Instant::now() < deadline {
@@ -7865,7 +7725,7 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             fs::create_dir_all(server_sock.parent().unwrap()).unwrap();
-            let listener = tokio::net::UnixListener::bind(&server_sock).unwrap();
+            let listener = AsyncCodexListener::bind(&server_sock).unwrap();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
@@ -8038,16 +7898,14 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
     };
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
-    let socket_path = sandbox.root.join("ar.sock");
-    if inbox == "refused" {
-        dead_inbox(&socket_path);
-    }
+    let socket_path = inbox_name(sandbox.root.join("ar.sock"));
+    let _dead = (inbox == "refused").then(|| dead_inbox(&socket_path));
     /* "live" binds the claude inbox before the drainer starts: the claude path only writes
     (an optional auth line and the user frame, never a read), so a queued connection is a
     delivery attempt. The queue is drained after the drainer exits, so a slow accept cannot
     hide a write that already happened */
     let live_listener = if inbox == "live" {
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let listener = ClaudeListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         Some(listener)
     } else {
@@ -8067,7 +7925,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             use tokio_tungstenite::tungstenite::Message as AppMessage;
             let path = app_home.join("app-server-control/app-server-control.sock");
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let listener = tokio::net::UnixListener::bind(path).unwrap();
+            let listener = AsyncCodexListener::bind(path).unwrap();
             let mode = inbox.to_string();
             Some(tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -8115,6 +7973,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             None
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
+        let window = if cfg!(windows) && inbox == "refused" { 4 } else { 2 };
         let app = Router::new()
             .route(
                 "/peers",
@@ -8144,7 +8003,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
                             let greeting = json!({"type":"connected","peer_id":worker,"session_id":"fixture-thread"});
                             let _ = socket.send(Message::Text(greeting.to_string().into())).await;
                             let _ = socket.send(Message::Text(frame.into())).await;
-                            let until = tokio::time::Instant::now() + Duration::from_secs(2);
+                            let until = tokio::time::Instant::now() + Duration::from_secs(window);
                             while let Ok(Some(Ok(Message::Text(raw)))) =
                                 tokio::time::timeout_at(until, socket.recv()).await
                             {
@@ -8163,7 +8022,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let mut cmd = sandbox.command();
+        let mut cmd = if inbox == "refused" { sandbox.failed_inbox_command() } else { sandbox.command() };
         /* the socket cases exercise the claude-code drainer and the rest exercise the codex
         one; the backend, not the inherited environment, now picks the transport */
         let backend = if matches!(inbox, "refused" | "gone" | "live") {
@@ -8180,6 +8039,10 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             cmd.env("CODEX_HOME", &app_home);
         }
         let mut child = cmd.spawn().unwrap();
+        #[cfg(windows)]
+        if inbox == "refused" {
+            sandbox.wait_for_inbox_failure();
+        }
         let received = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await;
         if kind == "invalid" {
             /* a bad frame is skipped, not fatal: the drainer must still be running */
@@ -8217,13 +8080,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             }
         }
         let delivered = match live_listener {
-            Some(listener) => {
-                let mut seen = 0;
-                while listener.accept().is_ok() {
-                    seen += 1;
-                }
-                seen
-            }
+            Some(listener) => drain_inbox_connections(&listener),
             None => 0,
         };
         (frames, delivered)
@@ -8324,12 +8181,12 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
     use tokio::io::AsyncBufReadExt;
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
-    let path = sandbox.root.join("ad.sock");
+    let path = inbox_name(sandbox.root.join("ad.sock"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let result = rt.block_on(async {
         let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
         let received = delivered.clone();
-        let (sink_tx, sink_rx) = tokio::sync::oneshot::channel::<tokio::net::UnixListener>();
+        let (sink_tx, sink_rx) = tokio::sync::oneshot::channel::<AsyncClaudeListener>();
         let sink = tokio::spawn(async move {
             let listener = sink_rx.await.unwrap();
             while let Ok((stream, _)) = listener.accept().await {
@@ -8346,13 +8203,12 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
             }
         });
         let mut sink_tx = Some(sink_tx);
-        if queued_first {
-            dead_inbox(&path);
-        } else {
+        let mut dead = queued_first.then(|| dead_inbox(&path));
+        if !queued_first {
             sink_tx
                 .take()
                 .unwrap()
-                .send(tokio::net::UnixListener::bind(&path).unwrap())
+                .send(AsyncClaudeListener::bind(&path).unwrap())
                 .unwrap();
         }
         let count = rounds.len();
@@ -8445,9 +8301,8 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
             let (ids, ready) = ids.unwrap().unwrap();
             receipts.extend(ids);
             if let Some(tx) = sink_tx.take() {
-                let replacement = path.with_extension("ready");
-                let listener = tokio::net::UnixListener::bind(&replacement).unwrap();
-                fs::rename(&replacement, &path).unwrap();
+                let _ = dead.take();
+                let listener = revive_async_inbox(&path);
                 tx.send(listener).unwrap();
             }
             let _ = ready.send(());
@@ -8457,6 +8312,10 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
         let _ = child.wait();
         server.abort();
         sink.abort();
+        #[cfg(windows)]
+        if let Err(error) = sink.await {
+            assert!(error.is_cancelled(), "Claude inbox sink: {error}");
+        }
         let messages = delivered.lock().unwrap().clone();
         (messages, receipts)
     });
@@ -8837,6 +8696,8 @@ fn pin_session(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinned"), session);
 }
 
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_the_old_sessions_queue_from_the_new_owner_across_a_reconnect() {
     let mut sandbox = Sandbox::new();
@@ -8931,10 +8792,14 @@ fn codex_drainer_follows_a_first_bind_over_its_thread_env() {
     assert_eq!(thread(&second), "C", "{second}");
 }
 
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn bind_pinprune(sandbox: &Sandbox, session: &str) {
     bind_session(sandbox, "codex", sandbox.id("pinprune"), session);
 }
 
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn signal(pid: &str, sig: &str) {
     assert!(Command::new("kill")
         .args([sig, pid])
@@ -8946,6 +8811,8 @@ fn signal(pid: &str, sig: &str) {
 /* A's thread is busy, so "A-era" waits in the drainer; the drainer is then away long enough
 for the hub to prune A's row, which owes nothing, and comes back to a name nobody owns. Its
 thread env names B, an idle thread, so it has somewhere to flush that nobody confirmed */
+/* SIGSTOP/SIGCONT fixture */
+#[cfg(unix)]
 fn pruned_while_away(
     busy: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> (Sandbox, KillChild, std::sync::mpsc::Receiver<String>) {
@@ -8997,6 +8864,8 @@ fn pruned_while_away(
     (sandbox, drainer, injected)
 }
 
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -9035,6 +8904,8 @@ fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     assert!(later.is_err(), "{later:?}");
 }
 
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_a_pruned_owners_queue_for_its_return() {
     let busy = Arc::new(std::sync::Mutex::new(vec!["A".to_string()]));
@@ -9095,6 +8966,98 @@ async fn fence(socket: &mut axum::extract::ws::WebSocket, frames: &[Value]) {
             Err(_) => return,
         }
     }
+}
+
+/* the Windows connector opens a probe connection it drops before the request it carries,
+so a connection that closes without sending a byte is not a request, and one that stays silent
+fails rather than holding the fixture */
+const REQUEST_WAIT: Duration = Duration::from_secs(2);
+
+/* Ok(Some) is a request, Ok(None) a connection that carries none, Err a failure no fixture may
+read as "nothing yet". The stream comes back as accept left it: blocking, no read timeout */
+fn request_stream_from(stream: TcpStream) -> std::io::Result<Option<TcpStream>> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(REQUEST_WAIT))?;
+    let mut probe = [0u8; 1];
+    let arrived = match stream.peek(&mut probe) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "a connection sent no request",
+            ))
+        }
+        Err(error) => return Err(error),
+    };
+    stream.set_read_timeout(None)?;
+    Ok(arrived.then_some(stream))
+}
+
+fn request_stream(listener: &TcpListener) -> std::io::Result<Option<(TcpStream, SocketAddr)>> {
+    let (stream, addr) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(request_stream_from(stream)?.map(|stream| (stream, addr)))
+}
+
+/* for a blocking listener, where waiting is the point; a polling fixture keeps request_stream
+and decides itself what an empty poll means */
+fn next_request(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        if let Some(request) = request_stream(listener)? {
+            return Ok(request);
+        }
+    }
+}
+
+/* a request rather than the connector's probe, which carries nothing and is skipped; a client
+that stays silent fails the fixture instead of being waited out */
+async fn next_request_async(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    loop {
+        let (stream, addr) = listener.accept().await?;
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
+            Ok(Ok(0)) => continue,
+            Ok(Ok(_)) => return Ok((stream, addr)),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "a connection sent no request",
+                ))
+            }
+        }
+    }
+}
+
+#[test]
+fn request_stream_skips_a_connection_that_closes_without_a_byte() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let probe = std::thread::spawn(move || {
+        drop(TcpStream::connect(addr).unwrap());
+        let mut request = TcpStream::connect(addr).unwrap();
+        request.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+    });
+    assert!(
+        request_stream(&listener).unwrap().is_none(),
+        "the probe is not a request"
+    );
+    let (mut stream, _peer) = request_stream(&listener).unwrap().unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+    assert_eq!(line, "GET /health HTTP/1.1\r\n");
+    probe.join().unwrap();
 }
 
 /* a hub whose first connection sends `first`, ending once the drainer has taken its frame;
@@ -9205,9 +9168,9 @@ fn claude_across_a_reconnect(
 ) -> (Vec<String>, Vec<String>) {
     let sandbox = Sandbox::new();
     let claude_x = sandbox.id("claude-x");
-    let inbox = sandbox.root.join("ai.sock");
+    let inbox = inbox_name(sandbox.root.join("ai.sock"));
     /* the messaging socket is there but nobody listens, so what reaches A stays queued */
-    dead_inbox(&inbox);
+    let dead = dead_inbox(&inbox);
     let (_hub, release, progress) = fake_hub(&sandbox, claude_x, json!([]), first, before, after);
     let _drainer = KillChild(Some(
         sandbox
@@ -9227,7 +9190,7 @@ fn claude_across_a_reconnect(
     progress
         .recv_timeout(Duration::from_secs(10))
         .expect("the drainer reconnects");
-    let live = live_inbox(&inbox);
+    let live = swap_inbox(dead, &inbox);
     let collect = || {
         progress
             .recv_timeout(Duration::from_secs(10))
@@ -9290,8 +9253,8 @@ fn drainer_alive_when_the_pin_moves(
     let sandbox = Sandbox::new();
     let pin = format!("pinhand{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
     let inbox = |tag: &str| {
-        let path = sandbox.root.join(format!("a{tag}.s"));
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = inbox_name(sandbox.root.join(format!("a{tag}.s")));
+        let listener = ClaudeListener::bind(&path).unwrap();
         (path, listener)
     };
     let ((socket_a, _a), (socket_b, _b)) = (inbox("a"), inbox("b"));
@@ -9455,8 +9418,8 @@ fn claude_session_retires_only_the_drainer_of_its_own_dotted_pin() {
     let tag = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let (pin, neighbour) = (format!("ap{tag}.pin"), format!("ap{tag}xpin"));
     let inbox = |tag: &str| {
-        let path = sandbox.root.join(format!("a{tag}.s"));
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = inbox_name(sandbox.root.join(format!("a{tag}.s")));
+        let listener = ClaudeListener::bind(&path).unwrap();
         (path, listener)
     };
     let ((socket, _held), (other, _other_held)) = (inbox("n"), inbox("p"));
@@ -9520,8 +9483,8 @@ fn claude_session_retires_a_drainer_waiting_for_a_hub_response() {
 fn claude_hook_spawns_no_drainer_while_ownership_is_unavailable() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let socket = sandbox.root.join("aq.s");
-    let _inbox = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let socket = inbox_name(sandbox.root.join("aq.s"));
+    let _inbox = ClaudeListener::bind(&socket).unwrap();
     fs::write(sandbox.root.join("drainers"), "not a directory").unwrap();
     let output = sandbox.run_text(
         &["hook", "session", "--backend", "claude-code"],
@@ -9554,10 +9517,10 @@ fn drainer_ownership_is_exclusive_within_one_hub_and_independent_between_hubs() 
     second.start_with(&[("AMESH_STATE", other_state.to_str().unwrap())]);
     let peer = first.id("shared");
     let args = ["hook", "ws", "--peer-id", peer, "--backend", "claude-code"];
-    let inbox_a = first.root.join("a.s");
-    let inbox_b = second.root.join("b.s");
-    let _a = std::os::unix::net::UnixListener::bind(&inbox_a).unwrap();
-    let _b = std::os::unix::net::UnixListener::bind(&inbox_b).unwrap();
+    let inbox_a = inbox_name(first.root.join("a.s"));
+    let inbox_b = inbox_name(second.root.join("b.s"));
+    let _a = ClaudeListener::bind(&inbox_a).unwrap();
+    let _b = ClaudeListener::bind(&inbox_b).unwrap();
     let spawn = |sandbox: &Sandbox, inbox: &Path, state: &Path| {
         KillChild(Some(
             sandbox
@@ -9601,10 +9564,13 @@ fn drainer_ownership_is_exclusive_within_one_hub_and_independent_between_hubs() 
 fn claude_drainers_with_case_distinct_peers_keep_separate_inbox_stamps() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let sockets = [sandbox.root.join("ca.s"), sandbox.root.join("cb.s")];
+    let sockets = [
+        inbox_name(sandbox.root.join("ca.s")),
+        inbox_name(sandbox.root.join("cb.s")),
+    ];
     let _inboxes = sockets
         .each_ref()
-        .map(|socket| std::os::unix::net::UnixListener::bind(socket).unwrap());
+        .map(|socket| ClaudeListener::bind(socket).unwrap());
     let _drainers: Vec<_> = [sandbox.id("pinned"), sandbox.id("Pinned")]
         .into_iter()
         .zip(&sockets)
@@ -9644,9 +9610,9 @@ fn claude_hook_reuses_a_legacy_drainer_only_for_its_own_socket() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let pin = sandbox.id("legacy");
-    let socket = sandbox.root.join("old.s");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let mut legacy = KillChild(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+    let socket = inbox_name(sandbox.root.join("old.s"));
+    let _listener = ClaudeListener::bind(&socket).unwrap();
+    let mut legacy = KillChild(Some(legacy_sleeper(&sandbox.root)));
     fs::write(
         sandbox.root.join(format!("hook-ws-{pin}.inbox")),
         format!(
@@ -9679,7 +9645,7 @@ fn claude_hook_reuses_a_legacy_drainer_only_for_its_own_socket() {
         !sandbox.root.join("drainers").exists(),
         "no parallel drainer"
     );
-    let foreign = hook("B", &sandbox.root.join("new.s"));
+    let foreign = hook("B", &inbox_name(sandbox.root.join("new.s")));
     assert!(
         !foreign.status.success(),
         "another session cannot take over yet"
@@ -9694,8 +9660,8 @@ fn claude_session_never_retires_drainers_for_a_pin_the_hub_would_refuse() {
     sandbox.start();
     let bystander = format!("xby{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
     let inbox = |tag: &str| {
-        let path = sandbox.root.join(format!("a{tag}.s"));
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = inbox_name(sandbox.root.join(format!("a{tag}.s")));
+        let listener = ClaudeListener::bind(&path).unwrap();
         (path, listener)
     };
     let ((socket, _held), (other, _other_held)) = (inbox("y"), inbox("z"));
@@ -9940,6 +9906,8 @@ fn codex_drainer_holds_another_sessions_queue_from_a_hub_too_old_to_name_the_own
     assert!(leaked.is_err(), "A's frame must wait for A: {leaked:?}");
 }
 
+/* SIGSTOP/SIGCONT fault injection */
+#[cfg(unix)]
 #[test]
 fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() {
     let mut sandbox = Sandbox::new();
@@ -10250,7 +10218,7 @@ fn a_second_serve_on_a_state_symlink_never_opens_it() {
     sandbox.start();
     let state = sandbox.root.join("state.db");
     let alias = sandbox.root.join("alias.db");
-    std::os::unix::fs::symlink(&state, &alias).unwrap();
+    symlink_file(&state, &alias).unwrap();
     assert_state_is_locked(&mut sandbox, &state, &alias);
 }
 
@@ -10258,7 +10226,7 @@ fn a_second_serve_on_a_state_symlink_never_opens_it() {
 fn a_second_serve_on_an_initially_dangling_state_never_opens_it() {
     let mut sandbox = Sandbox::new();
     let state = sandbox.root.join("real.db");
-    std::os::unix::fs::symlink(&state, sandbox.root.join("state.db")).unwrap();
+    symlink_file(&state, sandbox.root.join("state.db")).unwrap();
     sandbox.start();
     assert_state_is_locked(&mut sandbox, &state, &state);
 }
@@ -10279,7 +10247,21 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
     let marker_path = PathBuf::from(marker_path);
     let marker = fs::read_to_string(&marker_path).unwrap();
     let winner_pid = sandbox.daemon.as_ref().unwrap().id().to_string();
-    assert_eq!(marker.trim(), winner_pid, "marker names the listening hub");
+    let marker_token = marker.trim();
+    if cfg!(windows) {
+        let (marker_pid, started) = marker_token.split_once(':').unwrap_or((marker_token, ""));
+        assert_eq!(marker_pid, winner_pid, "marker names the listening hub");
+        if !started.is_empty() {
+            assert!(
+                started.parse::<u64>().is_ok_and(|time| time > 0),
+                "{marker}"
+            );
+        } else {
+            assert_eq!(marker_token, winner_pid, "{marker}");
+        }
+    } else {
+        assert_eq!(marker_token, winner_pid, "marker names the listening hub");
+    }
     if state != sandbox.root.join("state.db") {
         assert!(
             !sandbox.root.join("state.db.pid").exists(),
@@ -10401,8 +10383,13 @@ fn a_hub_stays_healthy_when_the_marker_cannot_be_written() {
     let mut sandbox = Sandbox::new();
     fs::create_dir(sandbox.root.join("state.db.pid")).unwrap();
     sandbox.start();
+    /* start returns once the port is bound, which is before the hub has opened its state */
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while health_name(&sandbox.bind).as_deref() != Some("amesh") {
+        assert!(Instant::now() < deadline, "the hub never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(sandbox.root.join("state.db.pid").is_dir());
-    assert_eq!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
 }
 
 #[test]
@@ -10433,6 +10420,9 @@ fn serve_reports_an_unopenable_state_instead_of_panicking() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/* Unix only: the Windows hub is started through a second process and leaves no handle
+(sys::spawn_detached), so a hook cannot see it end and waits the start budget out */
+#[cfg(unix)]
 #[test]
 fn a_hook_does_not_wait_out_a_hub_that_cannot_start() {
     let sandbox = Sandbox::new();
@@ -10653,17 +10643,10 @@ fn lazy_spawn_keeps_persisted_peers() {
 
 #[test]
 fn run_text_uses_regular_files_for_all_standard_streams() {
-    use std::os::unix::fs::PermissionsExt;
-
     let sandbox = Sandbox::new();
     let program = sandbox.amesh();
     fs::remove_file(&program).unwrap();
-    fs::write(
-        &program,
-        "#!/bin/sh\nfor fd in 0 1 2; do\n  if [ -f /dev/fd/$fd ]; then echo file; else echo other; fi\ndone\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    install_stream_probe(&program);
 
     let output = sandbox.run_text(&[], "", &[]);
     assert!(output.status.success(), "{output:?}");
@@ -10814,18 +10797,18 @@ struct AcceptCounter {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    wake_socket: bool,
 }
 
 impl AcceptCounter {
     /* counts connection attempts only; app_connect still needs a websocket handshake, and
     letting that fail is enough to tell "tried to reach this transport" from "did not" */
     fn bind(path: PathBuf) -> Self {
-        use std::os::unix::net::UnixListener;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
         let _ = fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = CodexListener::bind(&path).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let sink = hits.clone();
@@ -10838,14 +10821,7 @@ impl AcceptCounter {
                 match stream {
                     Ok(stream) => {
                         sink.fetch_add(1, Ordering::SeqCst);
-                        /* drain so the writer never blocks on a full buffer */
-                        std::thread::spawn(move || {
-                            let mut sink = Vec::new();
-                            let _ = std::io::Read::read_to_end(
-                                &mut std::io::BufReader::new(stream),
-                                &mut sink,
-                            );
-                        });
+                        Self::drain(stream);
                     }
                     Err(_) => break,
                 }
@@ -10856,6 +10832,51 @@ impl AcceptCounter {
             path,
             stop,
             thread: Some(thread),
+            wake_socket: true,
+        }
+    }
+
+    fn drain(stream: impl Read + Send + 'static) {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stream), &mut sink);
+        });
+    }
+
+    #[cfg(unix)]
+    fn bind_claude(path: PathBuf) -> Self {
+        Self::bind(path)
+    }
+
+    #[cfg(windows)]
+    fn bind_claude(path: PathBuf) -> Self {
+        let listener = ClaudeListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = hits.clone();
+        let halt = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !halt.load(Ordering::SeqCst) {
+                match listener.accept_raw() {
+                    Ok(stream) => {
+                        sink.fetch_add(1, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        Self::drain(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Claude inbox counter: {error}"),
+                }
+            }
+        });
+        Self {
+            hits,
+            path,
+            stop,
+            thread: Some(thread),
+            wake_socket: false,
         }
     }
 
@@ -10871,16 +10892,52 @@ impl Drop for AcceptCounter {
         self.stop.store(true, Ordering::SeqCst);
         /* the wake-up only works while the socket file is still there, so nothing else may
         unlink it first; joining proves the fd is released rather than assuming it */
-        let _ = std::os::unix::net::UnixStream::connect(&self.path);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if self.wake_socket {
+            let _ = CodexStream::connect(&self.path);
         }
-        let _ = fs::remove_file(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let result = thread.join();
+            #[cfg(windows)]
+            if !std::thread::panicking() {
+                result.expect("inbox counter thread");
+            }
+            #[cfg(unix)]
+            let _ = result;
+        }
+        if self.wake_socket {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_claude_counter_sees_a_connection_without_valid_auth() {
+    let sandbox = Sandbox::new();
+    let path = claude_socket_path(&sandbox);
+    let counter = AcceptCounter::bind_claude(path.clone());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        counter.count(),
+        0,
+        "an available instance is not a connected client"
+    );
+    let mut client = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    client.write_all(b"not auth\n").unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counter.count() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        counter.count(),
+        1,
+        "count transport attempts independently of auth"
+    );
+}
+
 fn claude_socket_path(sandbox: &Sandbox) -> PathBuf {
-    sandbox.root.join("ab.s")
+    inbox_name(sandbox.root.join("ab.s"))
 }
 
 /* a fake App Server in its own CODEX_HOME, which the test passes through */
@@ -10951,14 +11008,14 @@ fn app_server_capture_driver(
     let (tx, rx) = std::sync::mpsc::channel();
     /* bound here, not inside the thread: the caller starts a drainer as soon as this
     returns, and a connect that lands before bind costs a retry */
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = CodexListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let loaded: Vec<String> = loaded.iter().map(|id| id.to_string()).collect();
     let stored = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
-            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            let listener = AsyncCodexListener::from_std(listener).unwrap();
             /* a drainer dials again each time it looks its thread up */
             while let Ok((stream, _)) = listener.accept().await {
                 let (tx, loaded, busy, reads, starts) = (
@@ -11161,7 +11218,7 @@ fn claude_drainer_without_socket_exits_and_reaches_nothing() {
     sandbox.start();
     /* deliberately unregistered: hook_ws_once announces the peer itself, so the roster
     staying empty is what proves the guard returned before any hub contact */
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     /* no CLAUDE_CODE_MESSAGING_SOCKET: sandbox.command() removes it */
     let mut child = sandbox
@@ -11227,7 +11284,7 @@ fn claude_drainer_with_socket_never_reaches_the_app_server() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     let mut child = sandbox
         .command()
@@ -11270,7 +11327,7 @@ fn codex_drainer_ignores_an_inherited_claude_socket() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "codex");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let codex_home = sandbox.root.join("ac");
     let injected = app_server_capture(&codex_home);
     /* the reverse leak: a codex drainer started under a live Claude session */
@@ -11366,7 +11423,7 @@ fn drainer_with_an_unsupported_backend_never_acknowledges() {
     let worker = sandbox.id("worker");
     sandbox.start();
     register_drain_peer(&sandbox, "pi");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (app, codex_home) = fake_app_server(&sandbox);
     for backend in ["pi", "grok"] {
         let mut child = sandbox
@@ -11488,7 +11545,7 @@ fn beat_counting_hub(
 fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let (_hub, beats) = beat_counting_hub(
         &sandbox,
         worker,
@@ -11525,6 +11582,8 @@ fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     );
 }
 
+/* pgrep is a Unix process query */
+#[cfg(unix)]
 fn hook_ws_pid(peer_id: &str) -> Option<String> {
     let out = Command::new("pgrep")
         .args(["-f", &format!("hook ws --peer-id {peer_id}($| )")])
@@ -11540,7 +11599,7 @@ fn hook_ws_pid(peer_id: &str) -> Option<String> {
 fn codex_mcp_keeps_its_drainer_despite_an_inherited_claude_socket() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let claude = AcceptCounter::bind(claude_socket_path(&sandbox));
+    let claude = AcceptCounter::bind_claude(claude_socket_path(&sandbox));
     let expected = sandbox.id("shared-codex").to_string();
     /* both MCPs claim the same peer id on the same thread, so the second one's bind sees
     the first drainer */
@@ -11742,7 +11801,7 @@ fn a_restarted_hub_hears_a_claude_sessions_last_activity_again() {
     sandbox.json(&["jobs", "create", "watch", "--from-peer", claude], None);
     assert_eq!(activity_of(&sandbox, claude)["state"], "idle");
     let sock = claude_socket_path(&sandbox);
-    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let _listener = ClaudeListener::bind(&sock).unwrap();
     let _drainer = KillChild(Some(
         sandbox
             .command()
@@ -11972,11 +12031,19 @@ fn setup_installs_activity_hooks_for_claude_only() {
     let tool = &claude["hooks"]["PostToolUse"][0];
     assert_eq!(tool["matcher"], "*");
     assert_eq!(tool["hooks"][0]["async"], true, "Claude never waits for it");
-    assert!(tool["hooks"][0]["args"].is_null());
-    assert!(tool["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .ends_with(" hook tool --backend=claude-code"));
+    if cfg!(windows) {
+        assert_eq!(
+            tool["hooks"][0]["args"],
+            json!(["hook", "tool", "--backend=claude-code"])
+        );
+        assert_eq!(tool["hooks"][0]["command"], json!(sandbox.amesh()));
+    } else {
+        assert!(tool["hooks"][0]["args"].is_null());
+        assert!(tool["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook tool --backend=claude-code"));
+    }
     let codex: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".codex/hooks.json")).unwrap()).unwrap();
     assert!(
@@ -12310,11 +12377,10 @@ fn hook_ws_backs_off_a_503_then_connects() {
     let responder = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            let Ok((mut stream, _)) = stub.accept() else {
+            let Some((mut stream, _)) = request_stream(&stub).unwrap() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -12390,7 +12456,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
     let sock = claude_socket_path(&sandbox);
-    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let listener = ClaudeListener::bind(&sock).unwrap();
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -12418,11 +12484,17 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     let stub = TcpListener::bind(&sandbox.bind).unwrap();
     stub.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while stub.accept().is_err() {
+    /* a request rather than the probe: only the drainer's own reconnect means it has seen the
+    hub down, so the socket goes after the bytes it sends, not after its probe */
+    while request_stream(&stub).unwrap().is_none() {
         assert!(Instant::now() < deadline, "the drainer tries the hub again");
         std::thread::sleep(Duration::from_millis(10));
     }
-    fs::remove_file(&sock).unwrap();
+    if cfg!(windows) {
+        drop(listener);
+    } else {
+        fs::remove_file(&sock).unwrap();
+    }
     drop(stub);
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -12444,7 +12516,6 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
 
 #[test]
 fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
-    use std::os::fd::AsRawFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut sandbox = Sandbox::new();
     sandbox.start();
@@ -12463,7 +12534,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         None,
     );
     let path = claude_socket_path(&sandbox);
-    dead_inbox(&path);
+    let dead = dead_inbox(&path);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let proxy = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -12477,10 +12548,16 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         while let Ok((mut client, _)) = proxy.accept().await {
             let mut headers = Vec::new();
             while headers.len() < 8192 && !headers.ends_with(b"\r\n\r\n") {
-                let Ok(byte) = client.read_u8().await else { break; };
+                let Ok(byte) = client.read_u8().await else {
+                    break;
+                };
                 headers.push(byte);
             }
-            let reset = if headers.starts_with(b"GET /ws ") { cut.take() } else { None };
+            let reset = if headers.starts_with(b"GET /ws ") {
+                cut.take()
+            } else {
+                None
+            };
             let upstream = upstream.clone();
             tokio::spawn(async move {
                 let mut server = tokio::net::TcpStream::connect(upstream).await.unwrap();
@@ -12489,13 +12566,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {},
                         _ = cut => {
-                            let linger = libc::linger { l_onoff: 1, l_linger: 0 };
-                            let result = unsafe {
-                                libc::setsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER,
-                                    &linger as *const _ as *const libc::c_void,
-                                    std::mem::size_of_val(&linger) as libc::socklen_t)
-                            };
-                            assert_eq!(result, 0);
+                            force_tcp_reset(&client);
                             drop(client);
                             reset.send(()).unwrap();
                         }
@@ -12563,7 +12634,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
             json!({"to_peer":worker,"message":format!("{text}{}", "x".repeat(256 * 1024))}),
         );
     }
-    let listener = live_inbox(&path);
+    let listener = swap_inbox(dead, &path);
     /* bound follows both records on the ordered stream, so both queue before the flush */
     post(
         "/peers",
@@ -12647,7 +12718,7 @@ fn hook_ws_retries_a_failed_codex_turn_start() {
     let path = home.join("app-server-control/app-server-control.sock");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let listener = rt.block_on(async { tokio::net::UnixListener::bind(path).unwrap() });
+    let listener = rt.block_on(async { AsyncCodexListener::bind(path).unwrap() });
     let retrying = Arc::new(AtomicBool::new(false));
     let can_inject = retrying.clone();
     let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
@@ -12958,25 +13029,19 @@ fn hub_on_its_own_state_leaves_the_pi_inbox_of_a_shared_home_alone() {
 }
 
 fn slow_git_hook(grandchild: bool) {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
-    let script = if grandchild {
-        "#!/bin/sh\n/bin/sleep 4 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n"
-    } else {
-        "#!/bin/sh\nexec /bin/sleep 4\n"
-    };
-    fs::write(&git, script).unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let pid_file = sandbox.root.join("git-child.pid");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
+    let path = install_fake_git(
+        &bin,
+        if grandchild {
+            FakeGit::Grandchild
+        } else {
+            FakeGit::Slow
+        },
     );
+    let pid_file = sandbox.root.join("git-child.pid");
     let payload = json!({"session_id": "timeout-session", "cwd": sandbox.root}).to_string();
     let start = Instant::now();
     let output = sandbox.run_text(
@@ -12996,6 +13061,8 @@ fn slow_git_hook(grandchild: bool) {
         ],
     );
     let elapsed = start.elapsed();
+    /* Windows Drop reaps the owned executable */
+    #[cfg(unix)]
     if elapsed < Duration::from_secs(3) {
         if let Ok(pid) = fs::read_to_string(pid_file) {
             let _ = Command::new("kill").arg(pid.trim()).status();
@@ -13008,8 +13075,9 @@ fn slow_git_hook(grandchild: bool) {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
     let error = String::from_utf8_lossy(&output.stderr);
+    let canonical = fs::canonicalize(&sandbox.root).unwrap();
     assert!(
-        error.contains("1") && error.contains(sandbox.root.to_str().unwrap()),
+        error.contains("1") && error.contains(canonical.to_str().unwrap()),
         "{error}"
     );
     let peers = sandbox.json(&["peer", "list"], None);
@@ -13030,19 +13098,11 @@ fn git_stdout_held_by_grandchild_does_not_register_hook() {
 }
 
 fn slow_git_command(case: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
-    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 4\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = install_fake_git(&bin, FakeGit::Slow);
     let root = sandbox.root.to_str().unwrap();
     let args = match case {
         "list" => vec!["peer", "list", "--cwd", root],
@@ -13101,24 +13161,12 @@ fn git_timeout_bridge_is_an_error() {
 
 #[test]
 fn explicit_circles_skip_git_for_hook_and_peer_commands() {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
-    fs::write(
-        &git,
-        "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
     let mark = sandbox.root.join("git-called");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = install_fake_git(&bin, FakeGit::Mark);
     let mark = mark.to_str().unwrap();
     let root = sandbox.root.to_str().unwrap();
     let payload = json!({"session_id": "explicit-session", "cwd": root}).to_string();
@@ -13231,7 +13279,7 @@ fn doctor_pi_configured_profile_keeps_pin_without_home_flag() {
 fn doctor_pi_refresh_argv_keeps_executable_with_spaces() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let executable = sandbox.root.join("tool with spaces/amesh");
+    let executable = sandbox.root.join("tool with spaces").join("amesh");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     fs::copy(sandbox.amesh(), &executable).unwrap();
     let out = sandbox
@@ -13270,7 +13318,6 @@ fn doctor_pi_refresh_argv_keeps_executable_with_spaces() {
 
 #[test]
 fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let worker = sandbox.id("worker");
@@ -13279,19 +13326,8 @@ fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
     assert_ne!(snapshot_row(&sandbox, worker)["push"], true);
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
-    fs::write(
-        &git,
-        "#!/bin/sh\necho started > \"$AMESH_TEST_GIT_MARK\"\n/bin/sleep 1.8\nprintf '.git\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
     let mark = sandbox.root.join("git-called");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = install_fake_git(&bin, FakeGit::DelayedMark);
     let _drainer = KillChild(Some(
         sandbox
             .command()
@@ -13320,21 +13356,13 @@ fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
 
 #[test]
 fn git_timeout_keeps_codex_mcp_unbound() {
-    use std::os::unix::fs::PermissionsExt;
     let mut sandbox = Sandbox::new();
     sandbox.start();
     let worker = sandbox.id("worker");
     register_drain_peer(&sandbox, "codex");
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
-    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 4\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = install_fake_git(&bin, FakeGit::Slow);
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"amesh_job_list","arguments":{},"_meta":{"threadId":"thread-1"}}});
     let output = sandbox.run_text(
         &["mcp", "--peer-id", worker],

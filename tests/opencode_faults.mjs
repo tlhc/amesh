@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFile, writeFile, mkdir, chmod } from "node:fs/promises";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { WriteExecutable } from "./node_fixture.mjs";
 import { resolve, join } from "node:path";
 import { test } from "node:test";
 
@@ -64,9 +65,8 @@ async function Fixture(name, mode, dispose = () => {}, shipped = false) {
   await writeFile(control, mode);
   const started = join(path, "started");
   const committed = join(path, "committed");
-  const executable = join(path, "amesh-fixture.cjs");
-  await writeFile(
-    executable,
+  const executable = WriteExecutable(
+    join(path, "amesh-fixture.cjs"),
     `#!${process.execPath}
 const fs=require("node:fs");
 const mode=fs.readFileSync(${JSON.stringify(control)},"utf8");
@@ -84,7 +84,6 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
 });
 `,
   );
-  await chmod(executable, 0o755);
   /* only the cases that measure a deadline run the copy with short ones: the others
   answer as soon as their child reports, and a short deadline would turn a slow machine
   into a false timeout */
@@ -117,10 +116,13 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const shortDisposer = `Delay(${short.disposer}, undefined, { ref: false })`;
+  const executableLine = /^const executable = .*;\r?$/gm;
+  assert.equal((original.match(executableLine) ?? []).length, 1, "fixture must replace one baked executable");
   const withExecutable = original.replace(
-    /const executable = [\s\S]*?;\n/,
-    `const executable = ${JSON.stringify(executable)};\n`,
+    executableLine,
+    `const executable = ${JSON.stringify(executable)};`,
   ).replace("env.AMESH_BIND || configuredBind", JSON.stringify("127.0.0.1:" + server.address().port));
+  assert(withExecutable.includes(`const executable = ${JSON.stringify(executable)};`), "fixture must use its own executable");
   const source = shipped
     ? withExecutable
     : withExecutable

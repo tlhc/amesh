@@ -59,3 +59,6 @@ futures-util = "0.3"
 http-body-util = "0.1"
 tokio-tungstenite = "0.26"
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_System_JobObjects", "Wdk_System_Threading"] }

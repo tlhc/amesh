@@ -12,6 +12,7 @@ enum ResponseLoss {
 struct LostResponse {
     bind: String,
     accepted: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
     redirects: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -24,12 +25,14 @@ impl LostResponse {
         let bind = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
         let writes = Arc::new(AtomicUsize::new(0));
         let redirects = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let advertised = bind.clone();
             let accepted = accepted.clone();
+            let requests = requests.clone();
             let writes = writes.clone();
             let redirects = redirects.clone();
             let stop = stop.clone();
@@ -44,7 +47,13 @@ impl LostResponse {
                         Err(e) => panic!("{e}"),
                     };
                     accepted.fetch_add(1, Ordering::SeqCst);
-                    stream.set_nonblocking(false).unwrap();
+                    /* a connection that closes without a byte is the Windows probe, not a request */
+                    let stream = match request_stream_from(stream) {
+                        Ok(Some(stream)) => stream,
+                        Ok(None) => continue,
+                        Err(e) => panic!("{e}"),
+                    };
+                    requests.fetch_add(1, Ordering::SeqCst);
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -119,6 +128,7 @@ impl LostResponse {
         Self {
             bind,
             accepted,
+            requests,
             writes,
             redirects,
             stop,
@@ -171,6 +181,31 @@ fn lost_ack(loss: ResponseLoss) {
 }
 
 #[test]
+fn a_silent_connection_fails_the_fixture_instead_of_hanging_it() {
+    let hub = LostResponse::start(ResponseLoss::Truncated);
+    let _silent = TcpStream::connect(&hub.bind).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hub.accepted.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the fixture accepts the silent connection"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(hub))).is_err();
+    assert!(
+        panicked,
+        "a connection that sends nothing is a failure, not a wait"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the wait is bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn lost_response_reads_a_request_after_accepting_the_connection() {
     let hub = LostResponse::start(ResponseLoss::Truncated);
     let mut client = TcpStream::connect(&hub.bind).unwrap();
@@ -201,6 +236,7 @@ fn lost_response_reports_worker_failure_and_preserves_an_existing_panic() {
             let _hub = LostResponse {
                 bind: String::new(),
                 accepted: Arc::new(AtomicUsize::new(0)),
+                requests: Arc::new(AtomicUsize::new(0)),
                 writes: Arc::new(AtomicUsize::new(0)),
                 redirects: Arc::new(AtomicUsize::new(0)),
                 stop: Arc::new(AtomicBool::new(false)),
@@ -264,7 +300,7 @@ fn hook_transport_loss_stays_successful() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
     assert_eq!(
-        hub.accepted.load(Ordering::SeqCst),
+        hub.requests.load(Ordering::SeqCst),
         1,
         "no health preflight or replay"
     );
