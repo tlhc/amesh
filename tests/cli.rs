@@ -2820,10 +2820,9 @@ fn setup_pi_creates_the_target_of_a_dangling_mcp_link() {
     fs::create_dir_all(shared.parent().unwrap()).unwrap();
     fs::write(&shared, "{}").unwrap();
 
-    assert!(sandbox
-        .run(&["setup", "pi", "--home", root], None)
-        .status
-        .success());
+    let output = sandbox.run(&["setup", "pi", "--home", root], None);
+    eprintln!("link target {:?}", fs::read_link(&link));
+    assert!(output.status.success(), "{output:?}");
     assert!(fs::symlink_metadata(&link)
         .unwrap()
         .file_type()

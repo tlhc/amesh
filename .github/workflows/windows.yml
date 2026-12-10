@@ -5,6 +5,11 @@ on:
     branches: [main, dev/windows]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: cli tests to run alone with their output, exact names separated by spaces
+        type: string
+        default: ''
   # release.yml runs the same acceptance on the archive it is about to publish
   workflow_call:
     inputs:
@@ -15,7 +20,7 @@ on:
 
 jobs:
   build:
-    if: ${{ !inputs.archive }}
+    if: ${{ !inputs.archive && !inputs.tests }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -32,7 +37,7 @@ jobs:
           overwrite: true
 
   rust:
-    if: ${{ !inputs.archive }}
+    if: ${{ !inputs.archive && !inputs.tests }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -72,14 +77,24 @@ jobs:
           node-version: 22
       - name: Build the cli test target
         run: cargo test --locked --test cli --no-run
+      - name: Run the named tests alone
+        if: ${{ inputs.tests }}
+        shell: bash
+        timeout-minutes: 15
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          read -ra names <<<"$TESTS"
+          cargo test --locked --test cli -- --exact --nocapture --test-threads=1 "${names[@]}"
       - name: List its tests
+        if: ${{ !inputs.tests }}
         run: cargo test --locked --test cli -- --list
       - name: Run the tests that need only TCP, one at a time
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.tests }}
         timeout-minutes: 10
         run: cargo test --locked --test cli -- --test-threads=1 strict_flags
       - name: Run all its tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.tests }}
         timeout-minutes: 45
         run: cargo test --locked --test cli
 
