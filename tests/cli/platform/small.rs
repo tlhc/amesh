@@ -1,0 +1,127 @@
+use std::path::Path;
+
+#[cfg(unix)]
+pub(crate) use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+#[cfg(windows)]
+pub(crate) use std::os::windows::fs::{symlink_dir, symlink_file};
+
+#[cfg(unix)]
+pub(crate) fn file_identity(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).unwrap().ino()
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(path: &Path) -> (u64, [u8; 16]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = std::fs::File::open(path).unwrap();
+    let mut id = FILE_ID_INFO::default();
+    assert_ne!(
+        unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of_val(&id) as u32,
+            )
+        },
+        0
+    );
+    (id.VolumeSerialNumber, id.FileId.Identifier)
+}
+
+#[cfg(unix)]
+pub(crate) fn force_tcp_reset(client: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let result = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&linger) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0);
+}
+
+#[cfg(windows)]
+pub(crate) fn force_tcp_reset(client: &tokio::net::TcpStream) {
+    socket2::SockRef::from(client)
+        .set_linger(Some(std::time::Duration::ZERO))
+        .unwrap();
+}
+
+pub(crate) enum FakeGit {
+    Slow,
+    Grandchild,
+    Mark,
+    DelayedMark,
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+pub(crate) fn install_stream_probe(path: &Path) {
+    write_script(path, "#!/bin/sh\nfor fd in 0 1 2; do\n  if [ -f /dev/fd/$fd ]; then echo file; else echo other; fi\ndone\n");
+}
+
+#[cfg(windows)]
+pub(crate) fn install_stream_probe(path: &Path) {
+    super::build_fixture(path, "regular_streams");
+}
+
+pub(crate) fn install_fake_git(bin: &Path, fixture: FakeGit) -> String {
+    #[cfg(unix)]
+    write_script(&bin.join("git"), match fixture {
+        FakeGit::Slow => "#!/bin/sh\nexec /bin/sleep 4\n",
+        FakeGit::Grandchild => "#!/bin/sh\n/bin/sleep 4 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n",
+        FakeGit::Mark => "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
+        FakeGit::DelayedMark => "#!/bin/sh\necho started > \"$AMESH_TEST_GIT_MARK\"\n/bin/sleep 1.8\nprintf '.git\\n'\n",
+    });
+    #[cfg(windows)]
+    super::build_fixture(
+        &bin.join("git.exe"),
+        match fixture {
+            FakeGit::Slow => "git_slow",
+            FakeGit::Grandchild => "git_grandchild",
+            FakeGit::Mark => "git_mark",
+            FakeGit::DelayedMark => "git_delayed_mark",
+        },
+    );
+    prepend_path(bin)
+}
+
+fn prepend_path(bin: &Path) -> String {
+    #[cfg(unix)]
+    return format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    #[cfg(windows)]
+    std::env::join_paths(std::iter::once(bin.to_owned()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap()
+    .into_string()
+    .unwrap()
+}
+
+pub(crate) fn install_slow_version_probe(bin: &Path) -> String {
+    #[cfg(unix)]
+    write_script(&bin.join("opencode"), "#!/bin/sh\nexec /bin/sleep 120\n");
+    #[cfg(windows)]
+    super::build_fixture(&bin.join("opencode.exe"), "slow_version");
+    prepend_path(bin)
+}

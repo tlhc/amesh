@@ -26,7 +26,7 @@ fn identity_probe_case(case: &str, target: Option<&str>) {
     fs::create_dir_all(home.join("app-server-control")).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let listener = tokio::net::UnixListener::bind(home.join("app-server-control/app-server-control.sock")).unwrap();
+        let listener = AsyncCodexListener::bind(home.join("app-server-control/app-server-control.sock")).unwrap();
         let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured = calls.clone();
         let scenario = case.to_string();
@@ -225,7 +225,7 @@ enum Target {
 /* an App Server with threads "other" and "target"; like the real one it stamps
 _meta.threadId on a call it relays to a thread's MCP server, unless it is too old to */
 async fn app_server(
-    listener: tokio::net::UnixListener,
+    listener: AsyncCodexListener,
     mcp: Arc<Mutex<Mcp>>,
     target: Target,
     probes: Arc<Mutex<Vec<(Value, Value)>>>,
@@ -316,7 +316,7 @@ impl Resume {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let socket = home.join("app-server-control/app-server-control.sock");
         let listener = runtime
-            .block_on(async { tokio::net::UnixListener::bind(socket) })
+            .block_on(async { AsyncCodexListener::bind(socket) })
             .unwrap();
         let mcp = Arc::new(Mutex::new(Mcp::start(&sandbox, &home, &[])));
         let probes = Arc::new(Mutex::new(Vec::new()));
