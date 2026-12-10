@@ -1,6 +1,8 @@
+import contextlib
 import hashlib
 from http.client import IncompleteRead
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -367,6 +369,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("leave out fixes for problems the log itself introduced.", prompt)
         self.assertIn("Write up to ten items.", prompt)
 
+    def test_notes_ask_for_technical_wording(self):
+        sha = "b" * 40
+        with patch.object(release, "run", return_value=f"{sha}\tperf(hub): faster backlog paths"), \
+             patch.object(release, "deepseek", return_value="") as summarize:
+            release.notes("a" * 40, sha)
+        prompt = summarize.call_args.args[0]
+        for phrase in ("Write concise technical release notes for amesh",
+                       "amesh is a local hub through which pi, Codex, Claude Code and OpenCode sessions",
+                       "Start each item with the affected component and a colon",
+                       "wrap commands, options, environment variables, files and crates in backticks.",
+                       "In the Chinese text keep amesh terms and identifiers in English",
+                       "the characters < and >"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, prompt)
+
+    def test_only_the_fallback_to_commit_titles_is_logged(self):
+        sha = "b" * 40
+        valid = json.dumps({"summary": {"en": "Setup is faster.", "zh": "初始化更快。"},
+                            "changes": [{"en": "cli: faster setup.", "zh": "cli：初始化更快。", "commits": [sha]}]})
+        for case, model, printed in (("model notes", valid, ""),
+                                     ("fallback", "", "Release notes fell back to commit titles\n")):
+            with self.subTest(case=case):
+                output = io.StringIO()
+                with patch.dict(os.environ, {"GITHUB_REPOSITORY": "tlhc/amesh"}), \
+                     patch.object(release, "run", return_value=f"{sha}\tfix: setup"), \
+                     patch.object(release, "deepseek", return_value=model), \
+                     contextlib.redirect_stdout(output):
+                    release.notes("a" * 40, sha)
+                self.assertEqual(output.getvalue(), printed)
+
     def test_model_notes_keep_up_to_ten_changes(self):
         sha = "b" * 40
         summary = {"en": "This release improves setup.", "zh": "此版本改进了初始化。"}
@@ -723,25 +755,29 @@ class ReleaseTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, "gh api releases/latest")
             return {"tag_name": latest}
 
+        printed = io.StringIO()
         with patch.object(release, "releases", return_value=entries), \
              patch.object(release, "tag_target", return_value=target), \
-             patch.object(release, "api", side_effect=api) as github:
+             patch.object(release, "api", side_effect=api) as github, \
+             contextlib.redirect_stdout(printed):
             release.promote(tag, "a" * 40)
-        return [entry for entry in github.call_args_list if entry.args[1:2] == ("PATCH",)]
+        return [entry for entry in github.call_args_list if entry.args[1:2] == ("PATCH",)], printed.getvalue()
 
     def test_promotion_moves_latest_to_a_newer_healthy_final(self):
         entries = [{"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False},
                    {"id": 8, "tag_name": "v0.1.14", "draft": False, "prerelease": False},
                    {"id": 6, "tag_name": "v0.1.14-rc.1", "draft": False, "prerelease": True}]
         self.assertEqual(self.promote("v0.1.13", entries, latest="v0.1.12"),
-                         [call("releases/7", "PATCH", make_latest="true")])
+                         ([call("releases/7", "PATCH", make_latest="true")], "Latest v0.1.12 -> v0.1.13\n"))
 
     def test_promotion_never_moves_latest_back_or_to_a_prerelease(self):
         entries = [{"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False},
                    {"id": 10, "tag_name": "v0.1.15-rc.1", "draft": False, "prerelease": True}]
-        for tag, latest in (("v0.1.13", "v0.1.14"), ("v0.1.13", "v0.1.13"), ("v0.1.15-rc.1", None)):
+        for tag, latest, printed in (("v0.1.13", "v0.1.14", "Latest stays v0.1.14\n"),
+                                     ("v0.1.13", "v0.1.13", "Latest stays v0.1.13\n"),
+                                     ("v0.1.15-rc.1", None, "")):
             with self.subTest(tag=tag, latest=latest):
-                self.assertEqual(self.promote(tag, entries, latest=latest), [])
+                self.assertEqual(self.promote(tag, entries, latest=latest), ([], printed))
 
     def test_promotion_needs_the_published_release_at_the_tag(self):
         final = {"id": 7, "tag_name": "v0.1.13", "draft": False, "prerelease": False}
