@@ -75,6 +75,8 @@ jobs:
       matrix:
         # ci.yml tests the Windows target on windows-2022, this workflow accepts on windows-latest
         os: ${{ fromJSON(inputs.tests && '["windows-2022"]' || '["windows-2022","windows-latest"]') }}
+        # the same suite several times over: one push samples how often a test fails under load
+        attempt: ${{ fromJSON(inputs.tests && '[1]' || '[1,2,3,4]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -127,6 +129,7 @@ jobs:
         shell: bash
         run: |
           home=${USERPROFILE:-$HOME}
+          test -d "$home"
           left=$(ls -d "$home/.amesh" "$home/.codex" "$home/.claude" "$home/.claude.json" "$home/.pi" "$home/.config/opencode" 2>/dev/null || true)
           if [ -n "$left" ]; then
             echo "the tests left: $left"
@@ -147,11 +150,29 @@ jobs:
         shell: bash
         run: |
           home=${USERPROFILE:-$HOME}
+          test -d "$home"
           left=$(ls -d "$home/.amesh" "$home/.codex" "$home/.claude" "$home/.claude.json" "$home/.pi" "$home/.config/opencode" 2>/dev/null || true)
           if [ -n "$left" ]; then
             echo "the tests left: $left"
             exit 1
           fi
+      - name: The check fails on a planted directory and on a missing home
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/guard.sh" <<'GUARD'
+          home=${USERPROFILE:-$HOME}
+          test -d "$home"
+          left=$(ls -d "$home/.amesh" "$home/.codex" "$home/.claude" "$home/.claude.json" "$home/.pi" "$home/.config/opencode" 2>/dev/null || true)
+          if [ -n "$left" ]; then
+            echo "the tests left: $left"
+            exit 1
+          fi
+          GUARD
+          mkdir -p "$RUNNER_TEMP/empty" "$RUNNER_TEMP/leaky/.config/opencode"
+          for home in empty leaky missing; do
+            if USERPROFILE="$RUNNER_TEMP/$home" HOME="$RUNNER_TEMP/$home" bash -eo pipefail "$RUNNER_TEMP/guard.sh"; then echo "$home: pass"; else echo "$home: fail"; fi
+          done | tee "$RUNNER_TEMP/guard-results"
+          test "$(tr '\n' ' ' < "$RUNNER_TEMP/guard-results")" = "empty: pass the tests left: $RUNNER_TEMP/leaky/.config/opencode leaky: fail missing: fail "
 
   acceptance:
     needs: build
