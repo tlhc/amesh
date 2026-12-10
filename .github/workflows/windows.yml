@@ -80,7 +80,9 @@ jobs:
         # ci.yml tests the Windows target on windows-2022, this workflow accepts on windows-latest
         os: ${{ fromJSON(inputs.tests && '["windows-2022"]' || '["windows-2022","windows-latest"]') }}
         # the same suite several times over: one push samples how often a test fails under load
-        attempt: ${{ fromJSON(inputs.tests && '[1]' || '[1,2,3,4]') }}
+        # default parallelism on these four-core runners against two test threads
+        threads: ${{ fromJSON(inputs.tests && '[4]' || '[4,2]') }}
+        attempt: ${{ fromJSON(inputs.tests && '[1]' || '[1,2,3]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -113,7 +115,7 @@ jobs:
       - name: Run all its tests
         if: ${{ !cancelled() && !inputs.tests }}
         timeout-minutes: 45
-        run: cargo test --locked --test cli
+        run: cargo test --locked --test cli -- --test-threads=${{ matrix.threads }}
       # no test may read or write the account's own files: everything belongs under %TEMP%
       - name: List what the tests left in the account's own profile
         if: ${{ !cancelled() }}

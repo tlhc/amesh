@@ -640,7 +640,7 @@ fn windows_cleanup_rescans_for_a_late_owned_process() {
     let mut child = super::super::KillChild(None);
     let result = clean_root(&root, Instant::now() + Duration::from_secs(5), || {
         let Some(holder) = held.take() else { return };
-        /* This callback runs only after the first removal has failed. */
+        /* runs on each failed removal; taking the holder makes it act once */
         let executable = root.join("late.exe");
         fs::copy(&source, &executable).unwrap();
         child.0 = Some(Command::new(executable).current_dir(&root).spawn().unwrap());

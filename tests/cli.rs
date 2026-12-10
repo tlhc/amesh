@@ -1196,6 +1196,16 @@ impl Sandbox {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        /* the hub takes its port before it opens its state, so a bound port is not yet a hub
+        that answers */
+        while health_name(&self.bind).as_deref() != Some("amesh") {
+            assert!(
+                Instant::now() < deadline,
+                "daemon listens and does not answer: {}",
+                hub_diagnostics(daemon, &self.bind, None, started)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -8980,29 +8990,25 @@ fn next_request(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAdd
     }
 }
 
+/* a request rather than the connector's probe, which carries nothing and is skipped; a client
+that stays silent fails the fixture instead of being waited out */
 async fn next_request_async(
     listener: &tokio::net::TcpListener,
 ) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
     loop {
-        if let Some(request) = request_stream_async(listener).await? {
-            return Ok(request);
+        let (stream, addr) = listener.accept().await?;
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
+            Ok(Ok(0)) => continue,
+            Ok(Ok(_)) => return Ok((stream, addr)),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "a connection sent no request",
+                ))
+            }
         }
-    }
-}
-
-async fn request_stream_async(
-    listener: &tokio::net::TcpListener,
-) -> std::io::Result<Option<(tokio::net::TcpStream, SocketAddr)>> {
-    let (stream, addr) = listener.accept().await?;
-    let mut probe = [0u8; 1];
-    match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
-        Ok(Ok(0)) => Ok(None),
-        Ok(Ok(_)) => Ok(Some((stream, addr))),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "a connection sent no request",
-        )),
     }
 }
 
