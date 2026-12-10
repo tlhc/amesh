@@ -702,8 +702,44 @@ impl Drop for Sandbox {
             } else {
                 String::new()
             };
+            /* probe on dev/windows only: which processes started after this root was made, how
+            long the root stays held, and which sandbox processes show up meanwhile */
+            let created = fs::metadata(&self.root)
+                .map(|meta| meta.creation_time())
+                .unwrap_or(0);
+            let others: Vec<_> = process_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|pid| {
+                    let process =
+                        owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+                            .ok()?;
+                    let image = image_path(process.as_raw_handle()).ok()?;
+                    let name = image.file_name()?.to_string_lossy().into_owned();
+                    (started(process.as_raw_handle()).ok()? >= created && name != "amesh.exe")
+                        .then_some((pid, name))
+                })
+                .collect();
+            let waited = Instant::now();
+            let mut seen = Vec::<(u32, Option<String>)>::new();
+            let freed = loop {
+                for pid in process_ids().unwrap_or_default() {
+                    if seen.iter().all(|(known, _)| *known != pid) {
+                        if let Some(process) = owned_process(&self.root, pid) {
+                            seen.push((pid, command_line(&process)));
+                        }
+                    }
+                }
+                if fs::remove_dir_all(&self.root).is_ok() {
+                    break Some(waited.elapsed());
+                }
+                if waited.elapsed() > Duration::from_secs(10) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             let detail = format!(
-                "sandbox cleanup {:?}: {error}; listeners {:?}; {blockers}",
+                "sandbox cleanup {:?}: {error}; listeners {:?}; {blockers}; freed after {freed:?}; sandbox processes seen while waiting {seen:?}; processes started since the root was made {others:?}",
                 self.root,
                 tcp_pids(self.bind.parse::<std::net::SocketAddr>().unwrap().port())
             );

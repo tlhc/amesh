@@ -209,34 +209,59 @@ mod native {
 
     pub(crate) struct ClaudeListener {
         path: PathBuf,
-        next: Mutex<File>,
+        next: Mutex<Vec<File>>,
     }
+
+    /* a Unix listener takes its backlog from the kernel: every delivery can queue before the
+    test accepts one. A pipe listener with one pending instance makes the next delivery wait
+    for the accept, so it keeps a backlog of its own */
+    const PENDING_INSTANCES: usize = 8;
 
     impl ClaudeListener {
         pub(crate) fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
             let path = path.as_ref().to_owned();
-            let next = Mutex::new(pipe(&path, PIPE_UNLIMITED_INSTANCES)?);
-            Ok(Self { path, next })
+            let mut pending = Vec::with_capacity(PENDING_INSTANCES);
+            for _ in 0..PENDING_INSTANCES {
+                pending.push(pipe(&path, PIPE_UNLIMITED_INSTANCES)?);
+            }
+            Ok(Self {
+                path,
+                next: Mutex::new(pending),
+            })
         }
 
         pub(crate) fn set_nonblocking(&self, value: bool) -> io::Result<()> {
-            set_pipe_mode(&self.next.lock().unwrap(), value)
+            for instance in self.next.lock().unwrap().iter() {
+                set_pipe_mode(instance, value)?;
+            }
+            Ok(())
         }
 
         pub(crate) fn accept_raw(&self) -> io::Result<ClaudeStream> {
-            let mut next = self.next.lock().unwrap();
-            // In PIPE_NOWAIT, a successful ConnectNamedPipe can mean the instance
-            // is merely ready for a client. Only the connected/closed-client codes count.
-            if unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) } != 0 {
+            let mut pending = self.next.lock().unwrap();
+            let mut connected = None;
+            for (index, instance) in pending.iter().enumerate() {
+                // In PIPE_NOWAIT, a successful ConnectNamedPipe can mean the instance
+                // is merely ready for a client. Only the connected/closed-client codes count.
+                if unsafe { ConnectNamedPipe(instance.as_raw_handle(), std::ptr::null_mut()) } != 0
+                {
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error().map(|code| code as u32) {
+                    Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => {
+                        connected = Some(index);
+                        break;
+                    }
+                    Some(ERROR_PIPE_LISTENING) => continue,
+                    _ => return Err(error),
+                }
+            }
+            let Some(index) = connected else {
                 return Err(io::ErrorKind::WouldBlock.into());
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => {}
-                Some(ERROR_PIPE_LISTENING) => return Err(io::ErrorKind::WouldBlock.into()),
-                _ => return Err(error),
-            }
-            let file = std::mem::replace(&mut *next, pipe(&self.path, PIPE_UNLIMITED_INSTANCES)?);
+            };
+            let file = pending.remove(index);
+            pending.push(pipe(&self.path, PIPE_UNLIMITED_INSTANCES)?);
             Ok(ClaudeStream(BufReader::new(file)))
         }
 

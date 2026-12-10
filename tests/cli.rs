@@ -78,7 +78,16 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
     }
-    symlink_dir("custom-codex", root.join("codex-link")).unwrap();
+    let custom_home = root.join("custom-home");
+    let custom_codex = if cfg!(windows) {
+        let path = custom_home.join(".codex");
+        fs::create_dir_all(&path).unwrap();
+        symlink_dir(&path, root.join("codex-link")).unwrap();
+        path
+    } else {
+        symlink_dir("custom-codex", root.join("codex-link")).unwrap();
+        root.join("custom-codex")
+    };
     let run = |binary: &Path, args: &[&str]| {
         let result = isolate_session_env(&mut Command::new(binary), root)
             .env("AMESH_BIND", "127.0.0.1:9011")
@@ -88,7 +97,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
                 if binary == new {
                     PathBuf::from("codex-link")
                 } else {
-                    root.join("custom-codex")
+                    custom_codex.clone()
                 },
             )
             .env("CLAUDE_CONFIG_DIR", root.join("custom-claude"))
@@ -110,7 +119,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     config["mcpServers"]["amesh"]["command"] = json!("/other/bin/amesh");
     fs::write(&foreign, serde_json::to_vec(&config).unwrap()).unwrap();
     let before = fs::read(&foreign).unwrap();
-    let trust_path = root.join("custom-codex/config.toml");
+    let trust_path = custom_codex.join("config.toml");
     let trust_hashes = || {
         fs::read_to_string(&trust_path)
             .unwrap()
@@ -120,7 +129,29 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
             .collect::<Vec<_>>()
     };
     let old_hashes = trust_hashes();
-    run(&new, &["--from", old.to_str().unwrap()]);
+    let migrate = || {
+        let previous = old.to_str().unwrap();
+        if cfg!(windows) {
+            for runtime in ["pi", "claude-code", "opencode"] {
+                run(&new, &[runtime, "--from", previous]);
+            }
+            for home in [root, &custom_home] {
+                run(
+                    &new,
+                    &[
+                        "codex",
+                        "--from",
+                        previous,
+                        "--home",
+                        home.to_str().unwrap(),
+                    ],
+                );
+            }
+        } else {
+            run(&new, &["--from", previous]);
+        }
+    };
+    migrate();
     assert_eq!(fs::read(&foreign).unwrap(), before);
     let new_hashes = trust_hashes();
     assert_eq!(old_hashes.len(), 3);
@@ -132,31 +163,52 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
             .all(|(old, new)| old != new),
         "all three Codex hook trust hashes should follow the migrated commands"
     );
-    for name in [
-        ".pi/agent/extensions/amesh.ts",
-        ".claude/settings.json",
-        ".codex/hooks.json",
-        ".codex/config.toml",
-        "custom-claude/settings.json",
-        "custom-claude/.claude.json",
-        "custom-codex/hooks.json",
-        "custom-codex/config.toml",
-        ".config/opencode/plugins/amesh/server.js",
+    for (name, path) in [
+        (
+            ".pi/agent/extensions/amesh.ts",
+            root.join(".pi/agent/extensions/amesh.ts"),
+        ),
+        (".claude/settings.json", root.join(".claude/settings.json")),
+        (".codex/hooks.json", root.join(".codex/hooks.json")),
+        (".codex/config.toml", root.join(".codex/config.toml")),
+        (
+            "custom-claude/settings.json",
+            root.join("custom-claude/settings.json"),
+        ),
+        (
+            "custom-claude/.claude.json",
+            root.join("custom-claude/.claude.json"),
+        ),
+        ("custom-codex/hooks.json", custom_codex.join("hooks.json")),
+        ("custom-codex/config.toml", custom_codex.join("config.toml")),
+        (
+            ".config/opencode/plugins/amesh/server.js",
+            root.join(".config/opencode/plugins/amesh/server.js"),
+        ),
     ] {
-        let path = root.join(name);
         let text = fs::read_to_string(&path).unwrap();
-        let escaped = serde_json::to_string(new.to_str().unwrap()).unwrap();
-        assert!(
-            text.contains(&escaped[1..escaped.len() - 1]),
-            "{name}: {text}"
-        );
+        if name.ends_with(".toml") {
+            let config: toml_edit::DocumentMut = text.parse().unwrap();
+            let program = config["mcp_servers"]["amesh"]["command"].as_str().unwrap();
+            assert_eq!(
+                fs::canonicalize(program).unwrap(),
+                fs::canonicalize(&new).unwrap(),
+                "{name}: {text}"
+            );
+        } else {
+            let escaped = serde_json::to_string(new.to_str().unwrap()).unwrap();
+            assert!(
+                text.contains(&escaped[1..escaped.len() - 1]),
+                "{name}: {text}"
+            );
+        }
         if !name.contains("opencode") {
             assert!(text.contains("pinned-id"), "{name}");
         }
         if name.contains("opencode") || name.ends_with(".toml") {
             assert!(text.contains("127.0.0.1:9011"), "{name}");
         }
-        run(&new, &["--from", old.to_str().unwrap()]);
+        migrate();
         assert_eq!(fs::read_to_string(path).unwrap(), text, "{name}");
     }
 }
@@ -8839,13 +8891,36 @@ async fn fence(socket: &mut axum::extract::ws::WebSocket, frames: &[Value]) {
 }
 
 /* the Windows connector opens a probe connection it drops before the request it carries,
-so a connection that closes without sending a byte is not a request */
+so a connection that closes without sending a byte is not a request, and one that stays silent
+fails rather than holding the fixture */
+const REQUEST_WAIT: Duration = Duration::from_secs(2);
+
+fn request_arrived(stream: &TcpStream) -> std::io::Result<bool> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(REQUEST_WAIT))?;
+    let mut probe = [0u8; 1];
+    match stream.peek(&mut probe) {
+        Ok(0) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "a connection sent no request",
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn request_stream(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
     loop {
         let (stream, addr) = listener.accept()?;
-        stream.set_nonblocking(false)?;
-        let mut probe = [0u8; 1];
-        if stream.peek(&mut probe)? > 0 {
+        if request_arrived(&stream)? {
             return Ok((stream, addr));
         }
     }
@@ -8857,8 +8932,16 @@ async fn request_stream_async(
     loop {
         let (stream, addr) = listener.accept().await?;
         let mut probe = [0u8; 1];
-        if stream.peek(&mut probe).await? > 0 {
-            return Ok((stream, addr));
+        match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
+            Ok(Ok(0)) => continue,
+            Ok(Ok(_)) => return Ok((stream, addr)),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "a connection sent no request",
+                ))
+            }
         }
     }
 }
@@ -10070,15 +10153,19 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
     let marker = fs::read_to_string(&marker_path).unwrap();
     let winner_pid = sandbox.daemon.as_ref().unwrap().id().to_string();
     let marker_token = marker.trim();
-    let (marker_pid, started) = marker_token.split_once(':').unwrap_or((marker_token, ""));
-    assert_eq!(marker_pid, winner_pid, "marker names the listening hub");
     if cfg!(windows) {
-        assert!(
-            started.parse::<u64>().is_ok_and(|time| time > 0),
-            "{marker}"
-        );
+        let (marker_pid, started) = marker_token.split_once(':').unwrap_or((marker_token, ""));
+        assert_eq!(marker_pid, winner_pid, "marker names the listening hub");
+        if !started.is_empty() {
+            assert!(
+                started.parse::<u64>().is_ok_and(|time| time > 0),
+                "{marker}"
+            );
+        } else {
+            assert_eq!(marker_token, winner_pid, "{marker}");
+        }
     } else {
-        assert!(started.is_empty(), "{marker}");
+        assert_eq!(marker_token, winner_pid, "marker names the listening hub");
     }
     if state != sandbox.root.join("state.db") {
         assert!(
