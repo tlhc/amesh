@@ -62,7 +62,7 @@ fn hook_ws_waits_for_identity_then_flushes_fifo_and_restarts_with_new_binding() 
             })).with_state(state);
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
         let hub_task = tokio::spawn(async move { axum::serve(listener, hub).await.unwrap(); });
-        let listener = tokio::net::UnixListener::bind(home.join("app-server-control/app-server-control.sock")).unwrap();
+        let listener = AsyncCodexListener::bind(home.join("app-server-control/app-server-control.sock")).unwrap();
         let (request_tx, mut requests) = unbounded_channel();
         let app_connections = connections.clone();
         let cwd = sandbox.root.to_string_lossy().into_owned();
