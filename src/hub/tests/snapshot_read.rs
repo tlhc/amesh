@@ -456,3 +456,254 @@ async fn a_snapshot_being_derived_leaves_the_runtime_to_other_tasks() {
         "the snapshot was derived on the runtime's own thread"
     );
 }
+
+async fn read_http(app: &App, uri: &str) -> (StatusCode, Value) {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        json_req(router(app.clone()), "GET", uri, Value::Null),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{uri} waited for the hub lock"))
+}
+
+#[tokio::test]
+async fn a_job_list_during_a_write_shows_the_state_before_it() {
+    let (app, _state) = app();
+    let first = job("first", "a");
+    app.inner
+        .lock()
+        .await
+        .jobs
+        .insert("first".into(), first.clone());
+    let mut hub = app.inner.lock().await;
+    hub.jobs.get_mut("first").unwrap().title = "changed".into();
+    hub.jobs.insert("second".into(), job("second", "b"));
+    assert_eq!(
+        read_http(&app, "/jobs").await,
+        (StatusCode::OK, json!([first]))
+    );
+    let expected = json!(hub.jobs.values().cloned().collect::<Vec<_>>());
+    drop(hub);
+    assert_eq!(read_http(&app, "/jobs").await, (StatusCode::OK, expected));
+}
+
+#[tokio::test]
+async fn a_job_detail_during_a_write_shows_the_state_before_it() {
+    let (app, _state) = app();
+    let first = job("first", "a");
+    app.inner
+        .lock()
+        .await
+        .jobs
+        .insert("first".into(), first.clone());
+    let mut hub = app.inner.lock().await;
+    hub.jobs.get_mut("first").unwrap().prompt = "changed prompt".into();
+    hub.jobs.insert("second".into(), job("second", "b"));
+    assert_eq!(
+        read_http(&app, "/jobs/first").await,
+        (StatusCode::OK, json!(first))
+    );
+    assert_eq!(
+        read_http(&app, "/jobs/second").await,
+        (
+            StatusCode::NOT_FOUND,
+            json!({"error": "unknown job \"second\""})
+        )
+    );
+    let expected = json!(hub.jobs["first"]);
+    drop(hub);
+    assert_eq!(
+        read_http(&app, "/jobs/first").await,
+        (StatusCode::OK, expected)
+    );
+    assert_eq!(
+        read_http(&app, "/jobs/second").await,
+        (StatusCode::OK, json!(job("second", "b")))
+    );
+}
+
+#[tokio::test]
+async fn events_during_a_write_show_the_state_before_it() {
+    let (app, _state) = online().await;
+    push_event(
+        &mut *app.inner.lock().await,
+        json!({"id": "first", "from_peer": "p"}),
+    );
+    let mut hub = app.inner.lock().await;
+    let first = Value::clone(&hub.events[0]);
+    push_event(&mut hub, json!({"id": "second", "from_peer": "p"}));
+    let since = hub.event_seq;
+    let uri = format!("/events?circle=c&since={since}");
+    assert_eq!(
+        read_http(&app, "/events?circle=c").await,
+        (StatusCode::OK, json!([first]))
+    );
+    assert_eq!(
+        read_http(&app, &uri).await,
+        (StatusCode::OK, json!([first])),
+        "a cursor from an unpublished write is outside the reader's range"
+    );
+    let expected = json!(hub
+        .events
+        .iter()
+        .map(|event| Value::clone(event))
+        .collect::<Vec<_>>());
+    drop(hub);
+    assert_eq!(
+        read_http(&app, "/events?circle=c").await,
+        (StatusCode::OK, expected)
+    );
+    assert_eq!(read_http(&app, &uri).await, (StatusCode::OK, json!([])));
+}
+
+#[tokio::test]
+async fn a_peer_timeline_during_a_write_shows_the_state_before_it() {
+    let (app, _state) = online().await;
+    let first = ask("first", "old");
+    {
+        let mut hub = app.inner.lock().await;
+        hub.asks.insert("first".into(), first.clone());
+        push_event(&mut hub, json!({"id": "old", "type": "chat", "peer": "p"}));
+    }
+    let mut hub = app.inner.lock().await;
+    let old = Value::clone(&hub.events[0]);
+    hub.asks.get_mut("first").unwrap().text = "changed".into();
+    push_event(&mut hub, json!({"id": "new", "type": "chat", "peer": "p"}));
+    for uri in ["/peers/p/timeline", "/peers/p/transcript"] {
+        assert_eq!(
+            read_http(&app, uri).await,
+            (
+                StatusCode::OK,
+                json!({"peer": "p", "events": [old], "asks": [first]})
+            )
+        );
+    }
+    let expected = json!({
+        "peer": "p",
+        "events": hub.events.iter().map(|event| Value::clone(event)).collect::<Vec<_>>(),
+        "asks": [hub.asks["first"]]
+    });
+    drop(hub);
+    for uri in ["/peers/p/timeline", "/peers/p/transcript"] {
+        assert_eq!(
+            read_http(&app, uri).await,
+            (StatusCode::OK, expected.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn job_reads_follow_successful_responses_and_not_failed_writes() {
+    let (app, _state) = app();
+    let (status, opened) = json_req(
+        router(app.clone()),
+        "POST",
+        "/jobs",
+        json!({"title": "kept"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let uri = format!("/jobs/{}", opened["job_id"].as_str().unwrap());
+    assert_eq!(
+        read_http(&app, "/jobs").await,
+        (StatusCode::OK, json!([opened]))
+    );
+    assert_eq!(
+        read_http(&app, &uri).await,
+        (StatusCode::OK, opened.clone())
+    );
+    app.inner.lock().await.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
+         CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+    ).unwrap();
+    let (status, _) = json_req(
+        router(app.clone()),
+        "POST",
+        "/jobs",
+        json!({"title": "lost"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        read_http(&app, "/jobs").await,
+        (StatusCode::OK, json!([opened]))
+    );
+    assert_eq!(
+        read_http(&app, &uri).await,
+        (StatusCode::OK, opened.clone())
+    );
+    let (status, _) = json_req(
+        router(app.clone()),
+        "PATCH",
+        &uri,
+        json!({"state": "done", "result_summary": "lost"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        read_http(&app, "/jobs").await,
+        (StatusCode::OK, json!([opened]))
+    );
+    assert_eq!(read_http(&app, &uri).await, (StatusCode::OK, opened));
+}
+
+#[tokio::test]
+async fn event_and_timeline_reads_follow_successful_responses_and_not_failed_writes() {
+    let (app, _state) = app();
+    for id in ["a", "b"] {
+        register(router(app.clone()), id, "pi", "c").await;
+    }
+    let (status, opened) = json_req(
+        router(app.clone()),
+        "POST",
+        "/ask",
+        json!({"from_peer": "a", "to_peer": "b", "text": "hello", "watch": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let (status, ask_events) = read_http(&app, "/events").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ask_events.as_array().unwrap().len(), 1);
+    assert_eq!(ask_events[0]["correlation_id"], opened["correlation_id"]);
+    let (status, before_chat) = read_http(&app, "/peers/a/timeline").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before_chat["events"], json!([]));
+    assert_eq!(before_chat["asks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        before_chat["asks"][0]["correlation_id"],
+        opened["correlation_id"]
+    );
+    let (status, chat) = json_req(
+        router(app.clone()),
+        "POST",
+        "/events/chat_delta",
+        json!({"peer": "a", "role": "assistant", "text": "message"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let (status, events) = read_http(&app, "/events").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(events[0], ask_events[0]);
+    assert_eq!(events[1]["id"], chat["id"]);
+    let (status, timeline) = read_http(&app, "/peers/a/timeline").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(timeline["events"], json!([events[1]]));
+    assert_eq!(timeline["asks"], before_chat["asks"]);
+    app.inner.lock().await.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_write BEFORE INSERT ON asks BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+    ).unwrap();
+    let (status, _) = json_req(
+        router(app.clone()),
+        "POST",
+        "/ask",
+        json!({"from_peer": "a", "to_peer": "b", "text": "lost", "watch": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(read_http(&app, "/events").await, (StatusCode::OK, events));
+    assert_eq!(
+        read_http(&app, "/peers/a/timeline").await,
+        (StatusCode::OK, timeline)
+    );
+}

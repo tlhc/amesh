@@ -104,7 +104,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 ## Events
 
 - `GET /events` is the in-memory ring (last 500, cleared on restart). Each entry carries `seq` (rising by one per entry, starting at the clock in microseconds, so a restart on a clock that moves forward starts above every earlier entry), `at` (unix seconds) and, when it concerns an ask or a job, `topic` (that id):
-  - `?since=<seq>` returns the entries after that seq; an event id is taken too and stands for its entry. An id the ring no longer holds, or a seq above the newest entry's, returns everything held. A seq inside the current run's own range is read as this run's: a clock set back to the previous start, within as many microseconds as the two runs pushed entries, can hide the entries up to it.
+  - `?since=<seq>` returns the entries after that seq; an event id is taken too and stands for its entry. An id the ring no longer holds, or a seq above the last issued seq, returns everything held. A seq inside the current run's own range is read as this run's: a clock set back to the previous start, within as many microseconds as the two runs pushed entries, can hide the entries up to it.
   - `?circle=NAME` keeps events whose `from_circle` or `to_circle` matches
 - An ask's or job's events leave the ring when the hub deletes it, at the cleanup pass that deletes it.
 - The MCP tool `amesh_events` without `since` lists the last 24 hours; it shows `seq` as text and takes a string or a number for `since`.
@@ -122,6 +122,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
   - `event_count` is the number of events `GET /events` would list for the same `circle`.
   - `hub_epoch` changes when the hub restarts; `capabilities` says which optional fields are filled (`roster`, `event_count`, `peer_activity`, ...); `ask_list` marks hubs that send the asks no job points at and each ask's `text`.
   - `schema_version` 2: every row also carries what the hub decides once for every reader, with one clock reading per snapshot. An ask has `state` (open with its recipient's `progress`, or closed with `outcome` and `failed_effective`), `actions`, `closed_just_now`, `opened_just_now` and `from_peer_id`. A job has `relation` to its ask, `progress` while it runs, `dispatch_state` while it is queued (the scheduler uses the same assessment), `worker`, `assignee_id` and `actions`. A peer has `liveness` and `delivery` (`condition`, and `stuck` once the oldest queued record has waited two seconds). The rules live in `src/hub/derive.rs`, the types in `src/wire.rs`; a version 1 reader ignores them, and `wire::decode_snapshot` reads a version 1 snapshot as neutral and a later one as unsupported.
+- `GET /jobs`, `GET /jobs/{id}`, `GET /events` and `GET /peers/{name}/timeline` (also `/transcript`) read the same published state without taking the hub lock.
 
 ## Activity
 

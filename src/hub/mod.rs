@@ -4328,15 +4328,15 @@ fn event_in_circle(event: &Value, circle: &str) -> bool {
 entry, anything else that reads as a number is a seq. What the ring cannot place, an id it
 dropped or a seq this run never issued, starts from the oldest entry, since everything held
 is newer than it */
-fn event_cursor(hub: &Hub, since: &str) -> u64 {
-    let by_id = hub
+fn event_cursor(facts: &facts::Facts, since: &str) -> u64 {
+    let by_id = facts
         .events
         .iter()
         .find(|event| event["id"].as_str() == Some(since))
         .and_then(|event| event["seq"].as_u64());
     by_id
         .or_else(|| since.parse::<u64>().ok())
-        .filter(|seq| *seq <= hub.event_seq)
+        .filter(|seq| *seq <= facts.event_seq)
         .unwrap_or(0)
 }
 
@@ -4346,15 +4346,13 @@ async fn list_events(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    let hub = app.inner.lock().await;
+    let facts = app.inner.facts();
     let cursor = q
         .get("since")
         .filter(|s| !s.is_empty())
-        .map(|since| event_cursor(&hub, since));
-    /* the TUI reads the whole ring every second: only what is returned is copied under the
-    lock, and only once */
+        .map(|since| event_cursor(&facts, since));
     let circle = q.get("circle").filter(|s| !s.is_empty());
-    let events: Vec<Value> = hub
+    let events: Vec<Value> = facts
         .events
         .iter()
         .filter(|event| cursor.is_none_or(|seq| event["seq"].as_u64().unwrap_or(0) > seq))
@@ -4405,14 +4403,14 @@ async fn peer_timeline(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    let hub = app.inner.lock().await;
-    let events: Vec<Value> = hub
+    let facts = app.inner.facts();
+    let events: Vec<Value> = facts
         .events
         .iter()
         .filter(|e| e.get("peer").and_then(Value::as_str) == Some(name.as_str()))
         .map(|event| Value::clone(event))
         .collect();
-    let asks: Vec<Ask> = hub
+    let asks: Vec<Ask> = facts
         .asks
         .values()
         .filter(|a| a.from_peer == name || a.to_peer == name || a.to_peer_id == name)
@@ -5105,8 +5103,12 @@ async fn list_jobs(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    let hub = app.inner.lock().await;
-    Ok(Json(json!(hub.jobs.values().cloned().collect::<Vec<_>>())))
+    let facts = app.inner.facts();
+    Ok(Json(json!(facts
+        .jobs
+        .values()
+        .cloned()
+        .collect::<Vec<_>>())))
 }
 
 fn unknown_job(id: &str) -> (StatusCode, Json<Value>) {
@@ -5122,8 +5124,9 @@ async fn show_job(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    let hub = app.inner.lock().await;
-    hub.jobs
+    let facts = app.inner.facts();
+    facts
+        .jobs
         .get(&id)
         .cloned()
         .map(|j| Json(json!(j)))

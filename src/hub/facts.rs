@@ -55,6 +55,7 @@ pub(super) struct Facts {
     pub(super) asks: Rows<Ask>,
     pub(super) jobs: Rows<Job>,
     pub(super) events: Arc<Vec<Arc<Value>>>,
+    pub(super) event_seq: u64,
     pub(super) epoch: String,
     pub(super) activity: Arc<HashMap<String, Activity>>,
     pub(super) builds: Arc<HashMap<String, String>>,
@@ -73,6 +74,7 @@ impl Hub {
             asks: self.asks.share(),
             jobs: self.jobs.share(),
             events: self.events.share(Clone::clone),
+            event_seq: self.event_seq,
             epoch: self.epoch.clone(),
             activity: self.activity.share(Clone::clone),
             builds: self.builds.share(Clone::clone),
@@ -165,6 +167,7 @@ runs each time a guard hands out facts and after every write that lands, so ever
 checks it. */
 #[cfg(test)]
 pub(super) fn assert_same_views(hub: &Hub, facts: &Facts) {
+    assert_eq!(hub.event_seq, facts.event_seq);
     let now = super::now_unix();
     assert_same_views_at(hub, facts, now);
     assert_same_views_at(hub, facts, now + 86400);

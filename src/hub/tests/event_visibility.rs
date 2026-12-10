@@ -508,3 +508,30 @@ async fn a_cursor_inside_the_current_runs_own_range_is_read_as_this_runs() {
          run's range hides what precedes it; documented in protocol-design.md"
     );
 }
+
+#[tokio::test]
+async fn a_seq_cursor_survives_pruning_the_newest_entry() {
+    let f = Fixture::new();
+    f.peer("a", "one", "pi").await;
+    let newest = {
+        let mut hub = f.0.inner.lock().await;
+        push_event(&mut hub, json!({"id": "kept", "from_peer": "a"}));
+        push_event(
+            &mut hub,
+            json!({"id": "gone", "from_peer": "a", "topic": "ask-gone"}),
+        );
+        hub.event_seq
+    };
+    prune_events(&mut *f.0.inner.lock().await);
+    let all = f.events("/events").await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["id"], "kept");
+    assert_eq!(
+        f.events(&format!("/events?since={newest}")).await,
+        json!([])
+    );
+    assert_eq!(
+        f.events(&format!("/events?since={}", newest + 1)).await,
+        all
+    );
+}
