@@ -35,7 +35,7 @@ impl LostResponse {
             let stop = stop.clone();
             move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let (stream, _) = match listener.accept() {
+                    let (stream, _) = match request_stream(&listener) {
                         Ok(pair) => pair,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -177,14 +177,6 @@ fn lost_response_reads_a_request_after_accepting_the_connection() {
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while hub.accepted.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "fixture must accept the connection"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
     client
         .write_all(b"POST /ack HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
         .unwrap();
@@ -192,6 +184,11 @@ fn lost_response_reads_a_request_after_accepting_the_connection() {
     client.read_to_string(&mut response).unwrap();
     assert!(response.ends_with("\r\n\r\n{}"), "{response:?}");
     assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hub.accepted.load(Ordering::SeqCst),
+        1,
+        "the fixture answers the request it read, once"
+    );
 }
 
 #[test]

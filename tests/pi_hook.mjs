@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { WriteExecutable } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -70,6 +71,21 @@ globalThis.WebSocket = class {
   }
 };
 const [extensionPath, executable, cwd, sessionManagerModule] = process.argv.slice(2);
+function NativeForward(body) {
+  return `const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const run = () => {
+  const result = spawnSync(${JSON.stringify(executable)}, args, { stdio: "inherit" });
+  if (result.error) throw result.error;
+  return result.status ?? 1;
+};
+${body}
+process.exit(run());
+`;
+}
+
 /* the accept log lives under the agent directory, so every instance in this run writes into
 the sandbox rather than the home that started the harness */
 process.env.PI_CODING_AGENT_DIR = join(cwd, `.pi-agent-${process.pid}`);
@@ -648,14 +664,13 @@ await test("a settled agent reports idle when pi still says so a second later", 
   const waiting = { ...context, isIdle: () => true, hasPendingMessages: () => true };
   /* The previous test armed an idle report for this same session. */
   await handlers.get("before_agent_start")({}, busy);
-  const { writeFileSync, chmodSync, existsSync, readFileSync, rmSync } = await import("node:fs");
+  const { existsSync, readFileSync, rmSync } = await import("node:fs");
   const real = JSON.stringify(executable);
-  const wrapper = (name, body) => {
-    const path = `${cwd}/${name}`;
-    writeFileSync(path, `#!/bin/sh\n${body}\nexec ${real} "$@"\n`);
-    chmodSync(path, 0o755);
-    return path;
-  };
+  const wrapper = (name, body, windowsBody) => WriteExecutable(
+    `${cwd}/${name}`,
+    `#!/bin/sh\n${body}\nexec ${real} "$@"\n`,
+    NativeForward(windowsBody),
+  );
 
   const live = await instance(executable);
   await live("before_agent_start");
@@ -677,7 +692,8 @@ await test("a settled agent reports idle when pi still says so a second later", 
   /* measured on pi: its run flag is already down at agent_settled and a queued prompt starts
   a run right after, so isIdle() alone reads idle mid-work */
   const idles = `${cwd}/idle-reports`;
-  const counted = await instance(wrapper("counting-amesh", `[ "$2" = idle ] && echo idle >> ${JSON.stringify(idles)}`));
+  const counted = await instance(wrapper("counting-amesh", `[ "$2" = idle ] && echo idle >> ${JSON.stringify(idles)}`,
+    `if (args[1] === "idle") fs.appendFileSync(${JSON.stringify(idles)}, "idle\\n");`));
   await counted("before_agent_start");
   await counted("agent_settled", done);
   await counted("agent_start");
@@ -693,7 +709,8 @@ await test("a settled agent reports idle when pi still says so a second later", 
   checked after both reports, however slow the machine */
   const landed = `${cwd}/slow-idle-landed`;
   const late = await instance(
-    wrapper("slow-amesh", `if [ "$2" = idle ]; then sleep 0.4; ${real} "$@"; s=$?; touch ${JSON.stringify(landed)}; exit $s; fi`),
+    wrapper("slow-amesh", `if [ "$2" = idle ]; then sleep 0.4; ${real} "$@"; s=$?; touch ${JSON.stringify(landed)}; exit $s; fi`,
+      `if (args[1] === "idle") { sleep(400); const status = run(); fs.writeFileSync(${JSON.stringify(landed)}, ""); process.exit(status); }`),
   );
   await late("before_agent_start");
   await late("agent_end");
@@ -711,7 +728,8 @@ await test("a settled agent reports idle when pi still says so a second later", 
   const after = `${cwd}/reports-after-shutdown`;
   for (const start of ["agent_start", "before_agent_start"]) {
     const closing = await instance(
-      wrapper(`closing-${start}`, `[ "$2" = idle ] && sleep 0.7; [ "$2" != idle ] && echo "$2" >> ${JSON.stringify(after)}`),
+      wrapper(`closing-${start}`, `[ "$2" = idle ] && sleep 0.7; [ "$2" != idle ] && echo "$2" >> ${JSON.stringify(after)}`,
+        `if (args[1] === "idle") sleep(700); else fs.appendFileSync(${JSON.stringify(after)}, args[1] + "\\n");`),
     );
     await closing("before_agent_start");
     await closing("agent_settled", done);
@@ -1522,10 +1540,10 @@ await test("a report that fails on connect is logged, never thrown", async () =>
 
 await test("a hook child that exits before reading its input is logged, never thrown", async () => {
   const state = InboxSession();
-  const { writeFileSync, chmodSync } = await import("node:fs");
-  const early = `${cwd}/early-hook-amesh`;
-  writeFileSync(early, `#!/bin/sh\n[ "$1" = hook ] && [ "$2" != hold ] && { echo hook-refused >&2; exit 1; }\nexec ${JSON.stringify(executable)} "$@"\n`);
-  chmodSync(early, 0o755);
+  const early = WriteExecutable(`${cwd}/early-hook-amesh`,
+    `#!/bin/sh\n[ "$1" = hook ] && [ "$2" != hold ] && { echo hook-refused >&2; exit 1; }\nexec ${JSON.stringify(executable)} "$@"\n`,
+    NativeForward('if (args[0] === "hook" && args[1] !== "hold") { console.error("hook-refused"); process.exit(1); }'));
+
   const text = source.split(JSON.stringify(executable)).join(JSON.stringify(early));
   const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);
   const instance = InboxInstance(state, false, hooks);
@@ -1544,10 +1562,10 @@ await test("a hook child that exits before reading its input is logged, never th
 });
 
 await test("a tool child that exits before reading its input rejects, never throws", async () => {
-  const { writeFileSync, chmodSync } = await import("node:fs");
-  const early = `${cwd}/early-mcp-amesh`;
-  writeFileSync(early, `#!/bin/sh\n[ "$1" = mcp ] && { echo mcp-refused >&2; exit 3; }\nexec ${JSON.stringify(executable)} "$@"\n`);
-  chmodSync(early, 0o755);
+  const early = WriteExecutable(`${cwd}/early-mcp-amesh`,
+    `#!/bin/sh\n[ "$1" = mcp ] && { echo mcp-refused >&2; exit 3; }\nexec ${JSON.stringify(executable)} "$@"\n`,
+    NativeForward('if (args[0] === "mcp") { console.error("mcp-refused"); process.exit(3); }'));
+
   const text = source.split(JSON.stringify(executable)).join(JSON.stringify(early));
   const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);
   const registered = {};
@@ -1735,15 +1753,15 @@ await test("a late ack drops the reminder but keeps the inbox the read took", as
 });
 
 await test("a session switch during the re-read keeps the reminder out", async () => {
-  const { writeFileSync, chmodSync, existsSync, rmSync } = await import("node:fs");
+  const { writeFileSync, existsSync, rmSync } = await import("node:fs");
   const statePath = `${cwd}/parity-stop-state.json`;
-  const fake = `${cwd}/parity-stop-amesh`;
+  const fakePath = `${cwd}/parity-stop-amesh`;
   const started = `${cwd}/parity-stop-started`;
   const release = `${cwd}/parity-stop-release`;
   rmSync(started, { force: true });
   rmSync(release, { force: true });
-  writeFileSync(
-    fake,
+  const fake = WriteExecutable(
+    fakePath,
     `#!/usr/bin/env node
 const fs = require("node:fs");
 const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
@@ -1759,7 +1777,6 @@ if (verb === "stop" && state.gate) {
 process.stdout.write(JSON.stringify(state[verb] ?? {}));
 `,
   );
-  chmodSync(fake, 0o755);
   const answers = {
     stop: { peer_id: "parity-fake", context: "reminder text", pending: [{ correlation_id: "ask-fake" }], inbox: [] },
     prompt: { peer_id: "parity-fake", context: "", inbox: [] },
@@ -2128,9 +2145,10 @@ function InboxSessionAt(directory) {
 let inboxExecIndex = 0;
 function InboxExec(marker) {
   const path = join(cwd, `pi-exec-${process.pid}-${++inboxExecIndex}.sh`);
-  writeFileSync(path, `#!/bin/sh\n[ "$2" = session ] && echo session >> '${marker}'\nexec '${executable}' "$@"\n`);
-  chmodSync(path, 0o755);
-  return path;
+  return WriteExecutable(path,
+    `#!/bin/sh\n[ "$2" = session ] && echo session >> '${marker}'\nexec '${executable}' "$@"\n`,
+    NativeForward(`if (args[1] === "session") fs.appendFileSync(${JSON.stringify(marker)}, "session\\n");`));
+
 }
 
 async function InboxWithExec(bin, state, failPrimer = false) {
@@ -2573,9 +2591,10 @@ await test("a failed owner helper keeps the socket closed and retries", async ()
   InboxLog(cwd);
   const state = InboxSession();
   const marker = join(cwd, `pi-owner-allow-${process.pid}`);
-  const bin = join(cwd, `pi-owner-retry-${process.pid}.sh`);
-  writeFileSync(bin, `#!/bin/sh\nif [ "$2" = hold ] && [ ! -e '${marker}' ]; then exit 1; fi\nexec '${executable}' "$@"\n`);
-  chmodSync(bin, 0o755);
+  const bin = WriteExecutable(join(cwd, `pi-owner-retry-${process.pid}.sh`),
+    `#!/bin/sh\nif [ "$2" = hold ] && [ ! -e '${marker}' ]; then exit 1; fi\nexec '${executable}' "$@"\n`,
+    NativeForward(`if (args[1] === "hold" && !fs.existsSync(${JSON.stringify(marker)})) process.exit(1);`));
+
   const text = source.split(JSON.stringify(executable)).join(JSON.stringify(bin))
     .replace("  RegisterTools();", "  globalThis.OwnerChild = () => owner?.child;\n  RegisterTools();");
   const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);

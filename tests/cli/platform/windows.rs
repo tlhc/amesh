@@ -4,10 +4,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::Threading::{
@@ -17,8 +17,11 @@ use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::IpHelper::*,
     Networking::WinSock::*,
-    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+    Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
+    System::{Diagnostics::ToolHelp::*, JobObjects::*, RestartManager::*, Threading::*},
     UI::Shell::CommandLineToArgvW,
 };
 
@@ -276,7 +279,7 @@ fn owns_image(root: &Path, image: &Path) -> bool {
 fn owned_process(root: &Path, pid: u32) -> Option<OwnedHandle> {
     let process = owned(unsafe {
         OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             0,
             pid,
         )
@@ -285,18 +288,36 @@ fn owned_process(root: &Path, pid: u32) -> Option<OwnedHandle> {
     let handle = process.as_raw_handle();
     let image = image_path(handle).ok()?;
     let root_created = fs::metadata(root).ok()?.creation_time();
-    (started(handle).ok()? >= root_created && owns_image(root, &image)).then_some(process)
+    (started(handle).ok()? >= root_created
+        && owns_image(root, &image)
+        && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT)
+        .then_some(process)
 }
 
 fn stop(process: &OwnedHandle) -> io::Result<()> {
-    let handle = process.as_raw_handle();
-    if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+    let query = process.as_raw_handle();
+    if unsafe { WaitForSingleObject(query, 0) } == WAIT_OBJECT_0 {
         return Ok(());
     }
-    if unsafe { TerminateProcess(handle, 1) } == 0
-        && unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0
-    {
-        return Err(io::Error::last_os_error());
+    /* The verified query handle stays open, so the PID cannot identify a different process. */
+    let pid = unsafe { GetProcessId(query) };
+    let control =
+        match owned(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) }) {
+            Ok(handle) => handle,
+            Err(_) if unsafe { WaitForSingleObject(query, 0) } == WAIT_OBJECT_0 => return Ok(()),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("owned process {pid} cannot be opened for control: {error}"),
+                ))
+            }
+        };
+    let handle = control.as_raw_handle();
+    if unsafe { TerminateProcess(handle, 1) } == 0 {
+        let error = io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+            return Err(error);
+        }
     }
     if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
         return Err(io::Error::new(
@@ -415,6 +436,9 @@ fn command_line(process: &OwnedHandle) -> Option<String> {
             &mut bytes,
         )
     };
+    if status == STATUS_PROCESS_IS_TERMINATING {
+        return None;
+    }
     if !matches!(
         status,
         STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
@@ -435,6 +459,9 @@ fn command_line(process: &OwnedHandle) -> Option<String> {
             &mut bytes,
         )
     };
+    if status == STATUS_PROCESS_IS_TERMINATING {
+        return None;
+    }
     if status < 0 {
         if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
             return None;
@@ -479,6 +506,161 @@ pub(crate) fn hook_ws_alive(peer_id: &str) -> bool {
     hook_ws_pid(peer_id).is_some()
 }
 
+#[test]
+fn windows_query_finds_and_reaps_a_live_owned_child() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let helper = sandbox.root.join("owned.exe");
+    build_fixture(&helper, "sleep_30");
+    let peer = sandbox.id("owned-probe");
+    let mut child = super::super::KillChild(Some(
+        Command::new(helper)
+            .args(["hook", "ws", "--peer-id", peer])
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = child.0.as_ref().unwrap().id();
+    let query = owned_process(&sandbox.root, pid).expect("live child is owned");
+    assert_eq!(hook_ws_pid(peer), Some(pid.to_string()));
+    assert!(owned_process(&other, pid).is_none());
+    stop(&query).unwrap();
+    child.0.as_mut().unwrap().wait().unwrap();
+    assert!(!hook_ws_alive(peer));
+}
+
+struct RestartSession(u32);
+
+impl Drop for RestartSession {
+    fn drop(&mut self) {
+        unsafe {
+            RmEndSession(self.0);
+        }
+    }
+}
+
+fn locking_apps(files: &[PathBuf]) -> io::Result<Vec<(u32, u64, String)>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let mut session = 0;
+    let check = |code| {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code as i32))
+        }
+    };
+    check(unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) })?;
+    let session = RestartSession(session);
+    let names: Vec<_> = files.iter().map(|file| wide(file.as_os_str())).collect();
+    let pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+    check(unsafe {
+        RmRegisterResources(
+            session.0,
+            pointers.len() as u32,
+            pointers.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    })?;
+    let mut apps = Vec::<RM_PROCESS_INFO>::new();
+    loop {
+        let mut needed = 0;
+        let mut count = apps.len() as u32;
+        let mut reasons = 0;
+        let result = unsafe {
+            RmGetList(
+                session.0,
+                &mut needed,
+                &mut count,
+                if apps.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    apps.as_mut_ptr()
+                },
+                &mut reasons,
+            )
+        };
+        if result == ERROR_MORE_DATA {
+            apps.resize(needed as usize, RM_PROCESS_INFO::default());
+            continue;
+        }
+        check(result)?;
+        apps.truncate(count as usize);
+        return Ok(apps
+            .iter()
+            .map(|app| {
+                let time = app.Process.ProcessStartTime;
+                let name = app.strAppName.split(|ch| *ch == 0).next().unwrap();
+                (
+                    app.Process.dwProcessId,
+                    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime),
+                    String::from_utf16_lossy(name),
+                )
+            })
+            .collect());
+    }
+}
+
+fn cleanup_diagnostics(root: &Path) -> String {
+    /* A DELETE-access open identifies the remaining sharing violation without deleting anything. */
+    let mut paths = vec![root.to_owned()];
+    let mut blocked = Vec::new();
+    let mut files = Vec::new();
+    while let Some(path) = paths.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            paths.extend(
+                fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            );
+        }
+        if fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+        {
+            if meta.is_file() {
+                files.push(path.clone());
+            }
+            blocked.push(path);
+        }
+    }
+    format!(
+        "sharing blockers {blocked:?}; Restart Manager holders {:?}",
+        locking_apps(&files)
+    )
+}
+
+#[test]
+fn windows_cleanup_names_a_file_held_without_delete_sharing() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.root.join("locked");
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)
+        .unwrap();
+    let detail = cleanup_diagnostics(&sandbox.root);
+    assert!(detail.contains("locked"), "{detail}");
+    drop(file);
+}
+
 fn clean_root(root: &Path) -> io::Result<()> {
     if !unlinked_dir(root) {
         return Err(io::Error::new(
@@ -515,8 +697,13 @@ impl Drop for Sandbox {
             let _ = child.wait();
         }
         if let Err(error) = clean_root(&self.root) {
+            let blockers = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                cleanup_diagnostics(&self.root)
+            } else {
+                String::new()
+            };
             let detail = format!(
-                "sandbox cleanup {:?}: {error}; listeners {:?}",
+                "sandbox cleanup {:?}: {error}; listeners {:?}; {blockers}",
                 self.root,
                 tcp_pids(self.bind.parse::<std::net::SocketAddr>().unwrap().port())
             );
@@ -543,6 +730,76 @@ pub(crate) fn build_fixture(path: &Path, mode: &str) {
     assert!(output.status.success(), "fixture rustc: {:?}", output);
 }
 
+#[test]
+fn windows_node_fixture_forwards_streams_and_reaps_its_child() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let sandbox = Sandbox::new();
+    let helper = sandbox.root.join("node-probe.exe");
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    let node = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+    build_fixture(&helper, "node_script");
+    let script = helper.with_extension("cjs");
+    fs::write(&script, "process.stdout.write(process.argv[2] + ':' + require('fs').readFileSync(0, 'utf8')); process.exit(7)").unwrap();
+    let mut child = Command::new(&helper)
+        .arg("with space")
+        .env("AMESH_TEST_NODE", &node)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"stdin").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"with space:stdin");
+
+    fs::write(
+        &script,
+        "console.log(process.pid); setInterval(() => {}, 1000)",
+    )
+    .unwrap();
+    let mut child = super::super::KillChild(Some(
+        Command::new(&helper)
+            .env("AMESH_TEST_NODE", &node)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let mut line = String::new();
+    std::io::BufReader::new(child.0.as_mut().unwrap().stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid = line.trim().parse().unwrap();
+    let query = owned(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        image_path(query.as_raw_handle())
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        node.canonicalize().unwrap()
+    );
+    child.stop();
+    let gone = unsafe { WaitForSingleObject(query.as_raw_handle(), 5000) } == WAIT_OBJECT_0;
+    if !gone {
+        stop(&query).unwrap();
+    }
+    assert!(
+        gone,
+        "the fixture's Node child must die with the native wrapper"
+    );
+}
+
 pub(crate) fn harness_output(command: &mut Command) -> Output {
     let name = format!("Local\\amesh-cli-{}", uuid::Uuid::new_v4());
     let job =
@@ -566,11 +823,11 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
         .find(|(key, _)| *key == "AMESH_STATE")
         .and_then(|(_, value)| value)
         .unwrap();
-    let helper = Path::new(state)
-        .parent()
-        .unwrap()
-        .join("harness-launch.exe");
+    let root = Path::new(state).parent().unwrap();
+    let helper = root.join("harness-launch.exe");
     build_fixture(&helper, "job_launcher");
+    let node_fixture = root.join("node-fixture.exe");
+    build_fixture(&node_fixture, "node_script");
     let mut launcher = Command::new(helper);
     launcher
         .arg(name)
@@ -586,23 +843,60 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
     if let Some(dir) = command.get_current_dir() {
         launcher.current_dir(dir);
     }
-    let child = launcher
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    launcher.env("AMESH_TEST_NODE_FIXTURE", node_fixture);
+    /* Regular-file streams let us observe launcher exit even if a descendant still
+    holds a standard handle. Terminate and drain the contained job before reading. */
+    let stdout = root.join("harness.stdout");
+    let stderr = root.join("harness.stderr");
+    let mut child = launcher
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output().unwrap());
-    });
-    rx.recv_timeout(Duration::from_secs(600))
-        .unwrap_or_else(|_| {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status, false);
+        }
+        if Instant::now() >= deadline {
             unsafe {
                 TerminateJobObject(job.as_raw_handle(), 1);
             }
-            panic!(
-                "harness still running after 600s: {:?}",
-                rx.recv_timeout(Duration::from_secs(10))
-            );
-        })
+            let _ = child.kill();
+            break (child.wait().unwrap(), true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_ne!(unsafe { TerminateJobObject(job.as_raw_handle(), 1) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        assert_ne!(
+            unsafe {
+                QueryInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of_val(&accounting) as u32,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        if accounting.ActiveProcesses == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "contained harness job did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = Output {
+        status,
+        stdout: fs::read(stdout).unwrap(),
+        stderr: fs::read(stderr).unwrap(),
+    };
+    assert!(!timed_out, "harness still running after 600s: {:?}", output);
+    output
 }

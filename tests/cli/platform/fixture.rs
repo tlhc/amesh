@@ -1,27 +1,81 @@
-#[cfg(job_launcher)]
+#[cfg(any(job_launcher, node_script))]
 fn main() {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
+
+    #[repr(C)]
+    struct BasicLimits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+    }
+    #[repr(C)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        memory_limits: [usize; 4],
+    }
+    const ASSIGN_PROCESS: u32 = 1;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
     let mut args = std::env::args_os().skip(1);
-    let name: Vec<_> = args.next().unwrap().encode_wide().chain(Some(0)).collect();
+    let (job, mut command) = if cfg!(job_launcher) {
+        let name: Vec<_> = args.next().unwrap().encode_wide().chain(Some(0)).collect();
+        let job = unsafe { OpenJobObjectW(ASSIGN_PROCESS, 0, name.as_ptr()) };
+        (job, Command::new(args.next().unwrap()))
+    } else {
+        /* Windows cannot exec over this native wrapper; its descendants must go
+        when the wrapper is killed, just as the Unix shell's exec target would. */
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null());
+        let mut limits: ExtendedLimits = unsafe { std::mem::zeroed() };
+        limits.basic.flags = KILL_ON_JOB_CLOSE;
+        assert_ne!(
+            unsafe {
+                SetInformationJobObject(
+                    job,
+                    EXTENDED_LIMIT_INFORMATION,
+                    (&limits as *const ExtendedLimits).cast(),
+                    std::mem::size_of_val(&limits) as u32,
+                )
+            },
+            0
+        );
+        let mut command = Command::new(std::env::var_os("AMESH_TEST_NODE").unwrap());
+        command.arg(std::env::current_exe().unwrap().with_extension("cjs"));
+        (job, command)
+    };
     unsafe {
-        let job = OpenJobObjectW(1, 0, name.as_ptr());
         assert!(!job.is_null());
         assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
-        CloseHandle(job);
+        if cfg!(job_launcher) {
+            /* Parent retains the named job; an unnamed wrapper's job dies with this process. */
+            CloseHandle(job);
+        }
     }
-    let status = Command::new(args.next().unwrap())
-        .args(args)
-        .status()
-        .unwrap();
+    let status = command.args(args).status().unwrap();
     std::process::exit(status.code().unwrap_or(1));
 }
 

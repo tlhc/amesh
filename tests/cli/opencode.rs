@@ -470,7 +470,15 @@ fn opencode_config_path_precedence_and_home_isolation() {
     );
     let dry = sandbox.run_text(&["uninstall", "opencode"], "", &vars);
     assert!(dry.status.success());
-    assert!(String::from_utf8_lossy(&dry.stdout).contains(configured.to_str().unwrap()));
+    let dry: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        dry["would_remove"].as_array().unwrap().iter().any(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == configured.join("plugins/amesh/server.js"))
+        }),
+        "{dry}"
+    );
     assert!(configured.join("plugins/amesh/server.js").exists());
     let remove = sandbox.run_text(&["uninstall", "opencode", "--apply", "true"], "", &vars);
     assert!(remove.status.success());
@@ -558,7 +566,7 @@ fn opencode_subprocess_faults() {
     );
     assert!(output.status.success());
     let mut node = Command::new("node");
-    let result = isolate_session_env(&mut node, &sandbox.root)
+    isolate_session_env(&mut node, &sandbox.root)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/opencode_faults.mjs"
@@ -569,8 +577,13 @@ fn opencode_subprocess_faults() {
                 .join(".config/opencode/plugins/amesh/server.js"),
         )
         .arg(&sandbox.root)
-        .output()
-        .unwrap();
+        .env("AMESH_STATE", sandbox.root.join("state.json"))
+        .env("AMESH_BIND", &sandbox.bind)
+        .env("AMESH_TOKEN", "cli-test-token");
+    #[cfg(unix)]
+    let result = node.output().unwrap();
+    #[cfg(windows)]
+    let result = harness_output(&mut node);
     assert!(
         result.status.success(),
         "{}\n{}",

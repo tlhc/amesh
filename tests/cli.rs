@@ -12,12 +12,48 @@ mod opencode_tests;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn previous_amesh(root: &Path) -> String {
+    if cfg!(windows) {
+        root.join("old dir")
+            .join("amesh")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    } else {
+        "/old dir/amesh".to_owned()
+    }
+}
+
+fn checked_hook_line(line: &str, executable: &Path, words: &str) -> String {
+    let word = line
+        .strip_suffix(&format!(" hook {words}"))
+        .unwrap_or_else(|| panic!("unexpected hook line: {line}"));
+    let program = if cfg!(windows) {
+        word.strip_prefix("& '")
+            .and_then(|word| word.strip_suffix("'"))
+            .map(|word| word.replace("''", "'"))
+            .unwrap_or_else(|| word.to_owned())
+    } else {
+        assert_eq!(word, format!("'{}'", executable.display()));
+        word.strip_prefix("'")
+            .and_then(|word| word.strip_suffix("'"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        fs::canonicalize(&program).unwrap(),
+        fs::canonicalize(executable).unwrap(),
+        "{line}"
+    );
+    line.to_owned()
+}
 
 #[test]
 fn cli_reports_the_build_version_without_a_hub() {
@@ -37,7 +73,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
     let old = root.join("old ' path/amesh");
-    let new = root.join("new/amesh");
+    let new = root.join("new").join("amesh");
     for path in [&old, &new] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
@@ -109,7 +145,11 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     ] {
         let path = root.join(name);
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains(new.to_str().unwrap()), "{name}");
+        let escaped = serde_json::to_string(new.to_str().unwrap()).unwrap();
+        assert!(
+            text.contains(&escaped[1..escaped.len() - 1]),
+            "{name}: {text}"
+        );
         if !name.contains("opencode") {
             assert!(text.contains("pinned-id"), "{name}");
         }
@@ -166,7 +206,9 @@ them back in the same form, word for word */
 fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
@@ -174,11 +216,11 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let handler = |command: &str| json!({"type": "command", "command": command, "timeout": 10});
     let settings = json!({"hooks": {
         "UserPromptSubmit": [{"hooks": [
-            handler("'/old dir/amesh' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            handler(&format!("'{}' hook prompt --backend=claude-code --peer-id='pinned-id'", previous)),
             handler("'/other/amesh' hook prompt --backend=claude-code"),
-            handler("'/old dir/amesh' hook prompt --backend=codex"),
+            handler(&format!("'{}' hook prompt --backend=codex", previous)),
         ]}],
-        "Stop": [{"hooks": [handler("'/old dir/amesh' hook stop --backend=claude-code")]}],
+        "Stop": [{"hooks": [handler(&format!("'{}' hook stop --backend=claude-code", previous))]}],
     }});
     fs::write(
         &settings_path,
@@ -188,7 +230,7 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "claude-code", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -202,19 +244,24 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
             .map(|handler| handler["command"].as_str().unwrap().to_owned())
             .collect()
     };
-    let new = new.display();
+    let prompt = commands("UserPromptSubmit");
+    let words = if cfg!(windows) {
+        "prompt --backend=claude-code --peer-id=pinned-id"
+    } else {
+        "prompt --backend=claude-code --peer-id='pinned-id'"
+    };
+    let moved = checked_hook_line(&prompt[0], &new, words);
     assert_eq!(
-        commands("UserPromptSubmit"),
+        prompt,
         [
-            format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"),
+            moved,
             "'/other/amesh' hook prompt --backend=claude-code".to_owned(),
-            "'/old dir/amesh' hook prompt --backend=codex".to_owned(),
+            format!("'{}' hook prompt --backend=codex", previous)
         ]
     );
-    assert_eq!(
-        commands("Stop"),
-        [format!("'{new}' hook stop --backend=claude-code")]
-    );
+    let stop = commands("Stop");
+    let moved = checked_hook_line(&stop[0], &new, "stop --backend=claude-code");
+    assert_eq!(stop, [moved]);
 }
 
 /* an installation from before the compact source keeps its program but takes the trigger the
@@ -224,10 +271,12 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let handler = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -244,20 +293,22 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let old = "startup|resume|clear";
     fs::write(
         &hooks_path,
-        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler("/old dir/amesh")]}]}}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [handler(previous)]}]}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let key = format!("{}:session_start:0:0", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
-        trust_records(&[(key.as_str(), trust("/old dir/amesh", old).as_str(), None)]),
+        trust_records(&[(key.as_str(), trust(previous, old).as_str(), None)]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -269,10 +320,10 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
         json!("startup|resume|clear|compact"),
         "{after}"
     );
-    assert_eq!(
-        group["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{after}"
+    let moved = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
         .unwrap()
@@ -281,7 +332,6 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let written = config["hooks"]["state"][&key]["trusted_hash"]
         .as_str()
         .unwrap();
-    let moved = format!("'{}' hook session --backend=codex", new.display());
     let mut moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     moved_handler["async"] = json!(false);
     let identity = json!({"matcher": "startup|resume|clear|compact", "event_name": "session_start", "hooks": [moved_handler]});
@@ -302,10 +352,12 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -323,7 +375,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let old = "startup|resume|clear";
     fs::write(
         &hooks_path,
-        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh("/old dir/amesh"), other.clone()]}]}}))
+        serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"matcher": old, "hooks": [amesh(previous), other.clone()]}]}}))
             .unwrap(),
     )
     .unwrap();
@@ -331,11 +383,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
-            (
-                key(0).as_str(),
-                trust(&amesh("/old dir/amesh"), old).as_str(),
-                None,
-            ),
+            (key(0).as_str(), trust(&amesh(previous), old).as_str(), None),
             (key(1).as_str(), "sha256:other", None),
         ]),
     )
@@ -343,7 +391,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -361,7 +409,13 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
         Some("sha256:other"),
         "{config}"
     );
-    let moved = amesh(new.to_str().unwrap());
+    let line = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
+    );
+    let mut moved = amesh(new.to_str().unwrap());
+    moved["command"] = json!(line);
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved, old).as_str()),
@@ -373,7 +427,9 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
 fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
@@ -385,11 +441,11 @@ fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
         "--backend=claude-code",
         "--peer-id=pinned-id",
     ];
-    let mut tool = handler("/old dir/amesh", &["hook", "tool", "--backend=claude-code"]);
+    let mut tool = handler(previous, &["hook", "tool", "--backend=claude-code"]);
     tool["async"] = json!(true);
     let settings = json!({"hooks": {
         "UserPromptSubmit": [{"hooks": [
-            handler("/old dir/amesh", &prompt),
+            handler(previous, &prompt),
             handler("/other/amesh", &prompt),
         ]}],
         "PostToolUse": [{"matcher": "*", "hooks": [tool.clone()]}],
@@ -402,20 +458,48 @@ fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "claude-code", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "claude-code", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let after: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-    let new = new.to_str().unwrap();
+    let prompt_handler = &after["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+    let tool_handler = &after["hooks"]["PostToolUse"][0]["hooks"][0];
+    let moved_prompt = if cfg!(windows) {
+        let program = prompt_handler["command"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(&new).unwrap()
+        );
+        handler(program, &prompt)
+    } else {
+        let command = checked_hook_line(
+            prompt_handler["command"].as_str().unwrap(),
+            &new,
+            "prompt --backend=claude-code --peer-id='pinned-id'",
+        );
+        json!({"type": "command", "command": command, "timeout": 10})
+    };
     assert_eq!(
         after["hooks"]["UserPromptSubmit"][0]["hooks"],
-        json!([{"type": "command", "command": format!("'{new}' hook prompt --backend=claude-code --peer-id='pinned-id'"), "timeout": 10},
-               handler("/other/amesh", &prompt)])
+        json!([moved_prompt, handler("/other/amesh", &prompt)])
     );
-    tool.as_object_mut().unwrap().remove("args");
-    tool["command"] = json!(format!("'{new}' hook tool --backend=claude-code"));
+    if cfg!(windows) {
+        let program = tool_handler["command"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(&new).unwrap()
+        );
+        tool["command"] = json!(program);
+    } else {
+        tool.as_object_mut().unwrap().remove("args");
+        tool["command"] = json!(checked_hook_line(
+            tool_handler["command"].as_str().unwrap(),
+            &new,
+            "tool --backend=claude-code"
+        ));
+    }
     assert_eq!(
         after["hooks"]["PostToolUse"],
         json!([{"matcher": "*", "hooks": [tool]}])
@@ -430,10 +514,12 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let other = json!({"type": "command", "command": "/usr/bin/true", "timeout": 5});
@@ -447,31 +533,36 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
             Sha256::digest(serde_json::to_vec(&identity).unwrap())
         )
     };
-    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [other.clone(), amesh("/old dir/amesh")]}]}});
+    let hooks =
+        json!({"hooks": {"UserPromptSubmit": [{"hooks": [other.clone(), amesh(previous)]}]}});
     fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks).unwrap()).unwrap();
     let key = |index: usize| format!("{}:user_prompt_submit:0:{index}", hooks_path.display());
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
             (key(0).as_str(), "sha256:other", None),
-            (
-                key(1).as_str(),
-                trust(&amesh("/old dir/amesh")).as_str(),
-                None,
-            ),
+            (key(1).as_str(), trust(&amesh(previous)).as_str(), None),
         ]),
     )
     .unwrap();
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let after: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
-    let moved = amesh(new.to_str().unwrap());
+    let line = checked_hook_line(
+        after["hooks"]["UserPromptSubmit"][0]["hooks"][1]["command"]
+            .as_str()
+            .unwrap(),
+        &new,
+        "prompt --backend=codex",
+    );
+    let mut moved = amesh(new.to_str().unwrap());
+    moved["command"] = json!(line);
     assert_eq!(
         after["hooks"]["UserPromptSubmit"][0]["hooks"],
         json!([other, moved])
@@ -501,7 +592,7 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
         let output = sandbox.run(args, None);
         assert!(output.status.success(), "{output:?}");
     };
-    let codex = fs::canonicalize(&sandbox.root).unwrap().join(".codex");
+    let codex = resolved_path(&sandbox.root).join(".codex");
     let hooks_path = codex.join("hooks.json");
     let config_path = codex.join("config.toml");
     let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
@@ -548,14 +639,13 @@ fn codex_trust_follows_the_hooks_setup_and_uninstall_move() {
     let setup_trust = fs::read_to_string(&config_path).unwrap();
     /* setup wrote amesh's prompt hook at group 0, now group 1 behind the placeholder; the
     test moves amesh's record with it, as Codex would have asked the user to approve again */
-    let amesh_record = setup_trust.replace(
-        &format!("\"{}\"", key("user_prompt_submit", 0)),
-        &format!("\"{}\"", key("user_prompt_submit", 1)),
-    );
-    assert_ne!(
-        amesh_record, setup_trust,
-        "setup keyed amesh's record at group 0"
-    );
+    let mut document: toml_edit::DocumentMut = setup_trust.parse().unwrap();
+    let records = document["hooks"]["state"].as_table_like_mut().unwrap();
+    let record = records
+        .remove(&key("user_prompt_submit", 0))
+        .expect("setup keyed amesh's record at group 0");
+    records.insert(&key("user_prompt_submit", 1), record);
+    let amesh_record = document.to_string();
     fs::write(
         &config_path,
         format!(
@@ -668,7 +758,7 @@ fn codex_trust_keys_follow_a_linked_codex_home_through_uninstall() {
         assert!(output.status.success(), "{output:?}");
     };
     run(&["setup", "codex"]);
-    let hooks_path = fs::canonicalize(&real).unwrap().join("hooks.json");
+    let hooks_path = resolved_path(&real).join("hooks.json");
     let key = |label: &str, group: usize| format!("{}:{label}:{group}:0", hooks_path.display());
     let mut hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     hooks["hooks"]["UserPromptSubmit"]
@@ -2274,7 +2364,7 @@ fn doctor_pi_case(case: &str) {
         _ => {
             assert_eq!(extension["stale"], true, "{result}");
             let exe = sandbox.amesh();
-            let canonical_home = fs::canonicalize(&home).unwrap();
+            let canonical_home = resolved_path(&home);
             let mut expected = vec![
                 exe.to_str().unwrap(),
                 "setup",
@@ -2363,10 +2453,14 @@ fn codex_setup_trusts_hooks_at_the_resolved_profile_path() {
         }
         let output = sandbox.run_text(&["setup", "codex"], "", &[("CODEX_HOME", configured)]);
         assert!(output.status.success(), "{output:?}");
-        let config = fs::read_to_string(profile.join("config.toml")).unwrap();
-        let hooks = profile.canonicalize().unwrap().join("hooks.json");
+        let config: toml_edit::DocumentMut = fs::read_to_string(profile.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hooks = resolved_path(&profile).join("hooks.json");
+        let records = config["hooks"]["state"].as_table_like().unwrap();
         for label in ["session_start", "user_prompt_submit", "stop"] {
-            if !config.contains(&format!("{}:{label}:0:0", hooks.display())) {
+            if !records.contains_key(&format!("{}:{label}:0:0", hooks.display())) {
                 failed.push((configured, label));
             }
         }
@@ -2815,15 +2909,14 @@ fn setup_pi_creates_the_target_of_a_dangling_mcp_link() {
     fs::create_dir_all(sandbox.root.join("dotfiles")).unwrap();
     let link = sandbox.root.join(".pi/agent/mcp.json");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
-    symlink_file("../../dotfiles/mcp.json", &link).unwrap();
+    let target = Path::new("..").join("..").join("dotfiles").join("mcp.json");
+    symlink_file(target, &link).unwrap();
     let shared = sandbox.root.join(".config/mcp/mcp.json");
     fs::create_dir_all(shared.parent().unwrap()).unwrap();
     fs::write(&shared, "{}").unwrap();
 
-    assert!(sandbox
-        .run(&["setup", "pi", "--home", root], None)
-        .status
-        .success());
+    let setup = sandbox.run(&["setup", "pi", "--home", root], None);
+    assert!(setup.status.success(), "{setup:?}");
     assert!(fs::symlink_metadata(&link)
         .unwrap()
         .file_type()
@@ -3887,12 +3980,12 @@ fn cli_peer_wait_gives_up_at_the_deadline_and_on_hub_errors() {
         let dropped = dropped.clone();
         tokio::spawn(async move {
             /* the first request is read and dropped at once, the second is held past the budget */
-            let (first, _) = listener.accept().await.unwrap();
+            let (first, _) = request_stream_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             first.readable().await.unwrap();
             let _ = first.try_read(&mut [0; 4096]);
             drop(first);
-            let (second, _) = listener.accept().await.unwrap();
+            let (second, _) = request_stream_async(&listener).await.unwrap();
             dropped.fetch_add(1, Ordering::SeqCst);
             second.readable().await.unwrap();
             let _ = second.try_read(&mut [0; 4096]);
@@ -4518,10 +4611,12 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -4540,7 +4635,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [
-            {"matcher": old, "hooks": [amesh("/old dir/amesh")]},
+            {"matcher": old, "hooks": [amesh(previous)]},
             elsewhere.clone()
         ]}}))
         .unwrap(),
@@ -4551,11 +4646,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     fs::write(
         codex.join("config.toml"),
         trust_records(&[
-            (
-                key(0).as_str(),
-                trust(&amesh("/old dir/amesh"), old).as_str(),
-                None,
-            ),
+            (key(0).as_str(), trust(&amesh(previous), old).as_str(), None),
             (key(1).as_str(), elsewhere_hash.as_str(), None),
         ]),
     )
@@ -4563,7 +4654,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -4580,10 +4671,10 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
         json!("startup|resume|clear|compact"),
         "{after}"
     );
-    assert_eq!(
-        group["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{after}"
+    let moved = checked_hook_line(
+        group["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     assert_eq!(after["hooks"]["SessionStart"][1], elsewhere, "{after}");
     let config: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
@@ -4595,7 +4686,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
         Some(elsewhere_hash.as_str()),
         "{config}"
     );
-    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    let moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved_handler, "startup|resume|clear|compact").as_str()),
@@ -4610,10 +4701,12 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let amesh = |program: &str| json!({"type": "command", "command": format!("'{program}' hook session --backend=codex"), "timeout": 10});
@@ -4629,7 +4722,7 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     };
     let old = "startup|resume|clear";
     let theirs = amesh("/other dir/amesh");
-    let group = json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), theirs.clone()]});
+    let group = json!({"matcher": old, "hooks": [amesh(previous), theirs.clone()]});
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
@@ -4652,7 +4745,7 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -4675,7 +4768,12 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
         Some(theirs_hash.as_str()),
         "{config}"
     );
-    let moved_handler = json!({"type": "command", "command": format!("'{}' hook session --backend=codex", new.display()), "timeout": 10});
+    let moved = checked_hook_line(
+        group_after["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
+    );
+    let moved_handler = json!({"type": "command", "command": moved, "timeout": 10});
     assert_eq!(
         config["hooks"]["state"][&key(0)]["trusted_hash"].as_str(),
         Some(trust(&moved_handler, old).as_str()),
@@ -5228,10 +5326,12 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     use sha2::{Digest, Sha256};
     let sandbox = Sandbox::new();
     let root = &sandbox.root;
-    let new = root.join("new/amesh");
+    let previous = previous_amesh(root);
+    let previous = previous.as_str();
+    let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
-    let codex = fs::canonicalize(root).unwrap().join(".codex");
+    let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
     let config_path = codex.join("config.toml");
@@ -5247,8 +5347,7 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
         )
     };
     let old = "startup|resume|clear";
-    let group =
-        json!({"matcher": old, "hooks": [amesh("/old dir/amesh"), amesh("/other dir/amesh")]});
+    let group = json!({"matcher": old, "hooks": [amesh(previous), amesh("/other dir/amesh")]});
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [group.clone()]}})).unwrap(),
@@ -5273,7 +5372,7 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     let result = isolate_session_env(&mut Command::new(&new), root)
         .env("HOME", root)
         .current_dir(root)
-        .args(["setup", "codex", "--from", "/old dir/amesh", "--home"])
+        .args(["setup", "codex", "--from", previous, "--home"])
         .arg(root)
         .output()
         .unwrap();
@@ -5293,10 +5392,10 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
     let group_after = &hooks["hooks"]["SessionStart"][0];
     assert_eq!(group_after["matcher"], json!(old), "{hooks}");
-    assert_eq!(
-        group_after["hooks"][0]["command"],
-        json!(format!("'{}' hook session --backend=codex", new.display())),
-        "{hooks}"
+    checked_hook_line(
+        group_after["hooks"][0]["command"].as_str().unwrap(),
+        &new,
+        "session --backend=codex",
     );
     assert_eq!(group_after["hooks"][1], group["hooks"][1], "{hooks}");
 }
@@ -5446,6 +5545,16 @@ fn assert_harness_env_guard(script: &str, state: bool, bind: bool) {
                 .join("tests")
                 .join(script),
         );
+    #[cfg(windows)]
+    node.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("SystemRoot"),
+    )
+    .env("USERPROFILE", &home)
+    .env("APPDATA", home.join("AppData/Roaming"))
+    .env("LOCALAPPDATA", home.join("AppData/Local"))
+    .env("TEMP", &tmp)
+    .env("TMP", &tmp);
     if state {
         node.env("AMESH_STATE", home.join("state.db"));
     }
@@ -5597,6 +5706,7 @@ fn a_waiting_hook_holder_exits_when_its_pipe_closes() {
     );
 }
 
+#[cfg(unix)] // Older Unix Claude runs only the shell command.
 #[test]
 fn claude_hook_runs_when_the_host_uses_only_command() {
     let mut sandbox = Sandbox::new();
@@ -5680,8 +5790,16 @@ fn installed_hooks_execute_against_the_daemon() {
                 program
             }
             None => {
-                let mut shell = Command::new("sh");
-                shell.args(["-c", command]);
+                let mut shell = if cfg!(windows) {
+                    Command::new("powershell.exe")
+                } else {
+                    Command::new("sh")
+                };
+                if cfg!(windows) {
+                    shell.args(["-NoProfile", "-Command", command]);
+                } else {
+                    shell.args(["-c", command]);
+                }
                 shell
             }
         };
@@ -8720,6 +8838,50 @@ async fn fence(socket: &mut axum::extract::ws::WebSocket, frames: &[Value]) {
     }
 }
 
+/* the Windows connector opens a probe connection it drops before the request it carries,
+so a connection that closes without sending a byte is not a request */
+fn request_stream(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        let (stream, addr) = listener.accept()?;
+        stream.set_nonblocking(false)?;
+        let mut probe = [0u8; 1];
+        if stream.peek(&mut probe)? > 0 {
+            return Ok((stream, addr));
+        }
+    }
+}
+
+async fn request_stream_async(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    loop {
+        let (stream, addr) = listener.accept().await?;
+        let mut probe = [0u8; 1];
+        if stream.peek(&mut probe).await? > 0 {
+            return Ok((stream, addr));
+        }
+    }
+}
+
+#[test]
+fn request_stream_skips_a_connection_that_closes_without_a_byte() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let probe = std::thread::spawn(move || {
+        drop(TcpStream::connect(addr).unwrap());
+        let mut request = TcpStream::connect(addr).unwrap();
+        request.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+    });
+    let (mut stream, _peer) = request_stream(&listener).unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+    assert_eq!(
+        line, "GET /health HTTP/1.1\r\n",
+        "the probe is not a request"
+    );
+    probe.join().unwrap();
+}
+
 /* a hub whose first connection sends `first`, ending once the drainer has taken its frame;
 its second signals the returned receiver, sends `before` and signals again once the drainer
 has settled them, then waits for the release and does the same with `after`. GET /peers
@@ -9907,7 +10069,17 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
     let marker_path = PathBuf::from(marker_path);
     let marker = fs::read_to_string(&marker_path).unwrap();
     let winner_pid = sandbox.daemon.as_ref().unwrap().id().to_string();
-    assert_eq!(marker.trim(), winner_pid, "marker names the listening hub");
+    let marker_token = marker.trim();
+    let (marker_pid, started) = marker_token.split_once(':').unwrap_or((marker_token, ""));
+    assert_eq!(marker_pid, winner_pid, "marker names the listening hub");
+    if cfg!(windows) {
+        assert!(
+            started.parse::<u64>().is_ok_and(|time| time > 0),
+            "{marker}"
+        );
+    } else {
+        assert!(started.is_empty(), "{marker}");
+    }
     if state != sandbox.root.join("state.db") {
         assert!(
             !sandbox.root.join("state.db.pid").exists(),
@@ -11668,11 +11840,19 @@ fn setup_installs_activity_hooks_for_claude_only() {
     let tool = &claude["hooks"]["PostToolUse"][0];
     assert_eq!(tool["matcher"], "*");
     assert_eq!(tool["hooks"][0]["async"], true, "Claude never waits for it");
-    assert!(tool["hooks"][0]["args"].is_null());
-    assert!(tool["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .ends_with(" hook tool --backend=claude-code"));
+    if cfg!(windows) {
+        assert_eq!(
+            tool["hooks"][0]["args"],
+            json!(["hook", "tool", "--backend=claude-code"])
+        );
+        assert_eq!(tool["hooks"][0]["command"], json!(sandbox.amesh()));
+    } else {
+        assert!(tool["hooks"][0]["args"].is_null());
+        assert!(tool["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook tool --backend=claude-code"));
+    }
     let codex: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".codex/hooks.json")).unwrap()).unwrap();
     assert!(
@@ -12006,7 +12186,7 @@ fn hook_ws_backs_off_a_503_then_connects() {
     let responder = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            let Ok((mut stream, _)) = stub.accept() else {
+            let Ok((mut stream, _)) = request_stream(&stub) else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
@@ -12086,7 +12266,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     sandbox.start();
     register_drain_peer(&sandbox, "claude-code");
     let sock = claude_socket_path(&sandbox);
-    let _listener = ClaudeListener::bind(&sock).unwrap();
+    let listener = ClaudeListener::bind(&sock).unwrap();
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -12114,11 +12294,17 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     let stub = TcpListener::bind(&sandbox.bind).unwrap();
     stub.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while stub.accept().is_err() {
+    /* a request rather than the probe: only the drainer's own reconnect means it has seen the
+    hub down, so the socket goes after the bytes it sends, not after its probe */
+    while request_stream(&stub).is_err() {
         assert!(Instant::now() < deadline, "the drainer tries the hub again");
         std::thread::sleep(Duration::from_millis(10));
     }
-    fs::remove_file(&sock).unwrap();
+    if cfg!(windows) {
+        drop(listener);
+    } else {
+        fs::remove_file(&sock).unwrap();
+    }
     drop(stub);
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -12699,8 +12885,9 @@ fn slow_git_hook(grandchild: bool) {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
     let error = String::from_utf8_lossy(&output.stderr);
+    let canonical = fs::canonicalize(&sandbox.root).unwrap();
     assert!(
-        error.contains("1") && error.contains(sandbox.root.to_str().unwrap()),
+        error.contains("1") && error.contains(canonical.to_str().unwrap()),
         "{error}"
     );
     let peers = sandbox.json(&["peer", "list"], None);
@@ -12902,7 +13089,7 @@ fn doctor_pi_configured_profile_keeps_pin_without_home_flag() {
 fn doctor_pi_refresh_argv_keeps_executable_with_spaces() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let executable = sandbox.root.join("tool with spaces/amesh");
+    let executable = sandbox.root.join("tool with spaces").join("amesh");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     fs::copy(sandbox.amesh(), &executable).unwrap();
     let out = sandbox

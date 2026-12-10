@@ -7,7 +7,7 @@ fn hub_once(bind: &str, status: &str, reply: Value) -> std::sync::mpsc::Receiver
     let (tx, rx) = std::sync::mpsc::channel();
     let status = status.to_string();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let (mut stream, _) = request_stream(&listener).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut request_line = String::new();
         reader.read_line(&mut request_line).unwrap();

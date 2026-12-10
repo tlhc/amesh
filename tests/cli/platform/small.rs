@@ -1,4 +1,19 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn resolved_path(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let text = path.to_str().unwrap();
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(drive);
+        }
+    }
+    path
+}
 
 #[cfg(unix)]
 pub(crate) use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
