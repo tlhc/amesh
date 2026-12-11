@@ -1994,6 +1994,11 @@ fn doctor(args: &Args) -> Result<Value> {
             runtime["extension"] = extension;
         }
         if backend == Backend::Codex {
+            let socket = crate::bridge::app_server_socket();
+            let error = crate::bridge::app_server_socket_error(&socket);
+            runtime["app_server_socket"] = json!({
+                "path": socket.display().to_string(), "ok": error.is_none(), "error": error
+            });
             let mcp = read_optional(&codex.join("config.toml"))
                 .ok()
                 .and_then(|text| text.parse::<DocumentMut>().ok())
@@ -4551,7 +4556,9 @@ async fn hook_ws_once(
                         }
                     }
                 } else if !warned && !queued.is_empty() {
-                    eprintln!("amesh hook ws: no verified App Server thread for inject, queued={}", queued.len());
+                    let reason = crate::bridge::app_server_socket_error(&crate::bridge::app_server_socket())
+                        .unwrap_or_else(|| "no verified App Server thread for inject".into());
+                    eprintln!("amesh hook ws: {reason}, queued={}", queued.len());
                     warned = true;
                 }
             }

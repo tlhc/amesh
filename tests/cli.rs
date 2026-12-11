@@ -2401,6 +2401,101 @@ fn doctor_reports_checks_when_the_daemon_is_down() {
     assert_eq!(report["runtimes"]["codex"]["mcp_installed"], false);
 }
 
+fn doctor_socket_length_case(overlong: bool, multibyte: bool) {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let socket = |home: &Path| {
+        home.join("app-server-control")
+            .join("app-server-control.sock")
+    };
+    let base = socket(&sandbox.root.join("x"));
+    let room = limit - base.as_os_str().as_encoded_bytes().len();
+    let bytes = limit + usize::from(overlong);
+    let name = if multibyte {
+        format!("{}中", "x".repeat(room - 1))
+    } else {
+        "x".repeat(room + 1 + usize::from(overlong))
+    };
+    let home = sandbox.root.join(name);
+    let path = socket(&home);
+    assert_eq!(path.as_os_str().as_encoded_bytes().len(), bytes);
+    let output = sandbox.run_text(&["doctor"], "", &[("CODEX_HOME", home.to_str().unwrap())]);
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["daemon"]["ok"], true);
+    let check = &report["runtimes"]["codex"]["app_server_socket"];
+    assert_eq!(check["path"], path.to_str().unwrap());
+    assert_eq!(check["ok"], !overlong, "{path:?}: {check}");
+    if overlong {
+        assert_eq!(
+            check["error"],
+            format!(
+                "App Server socket path '{}' is {bytes} bytes (limit {limit})",
+                path.display()
+            )
+        );
+    } else {
+        assert!(check["error"].is_null(), "{check}");
+    }
+}
+
+#[test]
+fn doctor_socket_length_accepts_the_limit() {
+    doctor_socket_length_case(false, false);
+}
+
+#[test]
+fn doctor_socket_length_rejects_one_byte_over() {
+    doctor_socket_length_case(true, false);
+}
+
+#[test]
+fn doctor_socket_length_counts_multibyte_names() {
+    doctor_socket_length_case(true, true);
+}
+
+#[test]
+fn codex_delivery_reports_an_overlong_app_server_socket() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let worker = sandbox.id("worker");
+    register_drain_peer(&sandbox, "codex");
+    let home = sandbox.root.join("x".repeat(120));
+    let path = home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let expected = format!(
+        "App Server socket path '{}' is {} bytes (limit {limit})",
+        path.display(),
+        path.as_os_str().as_encoded_bytes().len()
+    );
+    let log = sandbox.root.join("overlong.log");
+    let _hook = KillChild(Some(
+        sandbox
+            .command()
+            .args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
+            .env("CODEX_HOME", &home)
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    ));
+    sandbox.json(&["peer", "notify", worker, "socket-path-marker"], None);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let output = fs::read_to_string(&log).unwrap();
+        if output.contains(&expected) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected}; got {output}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn doctor_pi_case(case: &str) {
     let mut sandbox = Sandbox::new();
     sandbox.start();

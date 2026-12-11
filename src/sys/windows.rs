@@ -178,6 +178,13 @@ fn is_pipe(path: &Path) -> bool {
         .starts_with(r"\\.\pipe\")
 }
 
+pub(crate) const LOCAL_SOCKET_PATH_LIMIT: usize = std::mem::size_of::<
+    windows_sys::Win32::Networking::WinSock::SOCKADDR_UN,
+>() - std::mem::offset_of!(
+    windows_sys::Win32::Networking::WinSock::SOCKADDR_UN,
+    sun_path
+) - 1;
+
 /* tokio has no AF_UNIX here, so async-io drives the socket and tokio-util hands it to tokio */
 pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     use tokio_util::compat::FuturesAsyncReadCompatExt;

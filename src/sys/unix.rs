@@ -49,6 +49,10 @@ pub(crate) fn starter_token() -> String {
 /* a stream to the socket file a local host listens on */
 pub(crate) type LocalStream = tokio::net::UnixStream;
 
+pub(crate) const LOCAL_SOCKET_PATH_LIMIT: usize = std::mem::size_of::<libc::sockaddr_un>()
+    - std::mem::offset_of!(libc::sockaddr_un, sun_path)
+    - 1;
+
 pub(crate) async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
 }

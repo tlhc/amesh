@@ -102,6 +102,17 @@ pub fn app_server_socket() -> PathBuf {
         .join("app-server-control.sock")
 }
 
+pub fn app_server_socket_error(path: &Path) -> Option<String> {
+    let bytes = path.as_os_str().as_encoded_bytes().len();
+    let limit = crate::sys::LOCAL_SOCKET_PATH_LIMIT;
+    (bytes > limit).then(|| {
+        format!(
+            "App Server socket path '{}' is {bytes} bytes (limit {limit})",
+            path.display()
+        )
+    })
+}
+
 /* the account's home as Codex finds it for its own directory */
 fn dirs_home() -> PathBuf {
     crate::sys::account_home_dir().unwrap_or_else(|| PathBuf::from("."))
