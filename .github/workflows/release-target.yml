@@ -40,6 +40,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # on the hosted Windows runners single synchronous writes on the system volume were seen to take
+      # seconds under the tests' load: the tests' sandboxes follow the temporary directory to the workspace volume
+      - if: inputs.os == 'windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          printf '%s\n' "TMP=$RUNNER_TEMP\\t" "TEMP=$RUNNER_TEMP\\t" >> "$GITHUB_ENV"
       - run: cargo test --locked
       # a passing test's output is captured: run this one again so the log keeps the sandbox cleanup time
       - if: inputs.os != 'windows'
