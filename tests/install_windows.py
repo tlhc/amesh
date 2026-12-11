@@ -2,7 +2,8 @@
 
 Usage: python tests/install_windows.py AMESH_EXE [--archive RELEASE_ZIP]
 The product script is rendered only into the test's private directory. Both shells run
-serially because the real HKCU Path value is shared.
+serially because the real HKCU Path value is shared. Upgrades also visit the actual
+account's Codex profile; run only on a disposable CI account.
 """
 import argparse
 from contextlib import closing
@@ -126,6 +127,147 @@ def pack_zip(path, executable, version):
     bundle = f"amesh-v{version}-windows-x86_64"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
         z.write(executable, f"{bundle}/amesh.exe")
+
+
+class PathSafetyTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="amesh-installer-safety-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.local = self.root / "local"
+        self.local.mkdir()
+        self.source = INSTALLER.read_text(encoding="ascii").replace("@AMESH_RELEASE_TAG@", f"v{VERSION}")
+        self.assertTrue(self.source.rstrip().endswith("Install-Amesh"))
+        self.functions = self.source.rsplit("\nInstall-Amesh", 1)[0]
+        self.env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT") if key in os.environ}
+        system = Path(self.env["SYSTEMROOT"])
+        self.env.update(PATH=os.pathsep.join([str(system / "System32"), str(system)]),
+                        HOME=str(self.home), USERPROFILE=str(self.home),
+                        LOCALAPPDATA=str(self.local), APPDATA=str(self.root / "appdata"),
+                        TEMP=str(self.root), TMP=str(self.root), OS="Windows_NT",
+                        AMESH_STATE=str(self.root / "state.db"))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.env["AMESH_BIND"] = f"127.0.0.1:{self.port}"
+
+    def powershell(self, body, env=None):
+        script = self.root / f"probe-{time.time_ns()}.ps1"
+        script.write_text(self.functions + "\n" + body, encoding="ascii")
+        return subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-File", script],
+                              cwd=self.root, env=env or self.env, capture_output=True,
+                              text=True, timeout=60)
+
+    def image(self):
+        directory = self.root / "Install Directory With Spaces"
+        directory.mkdir()
+        executable = directory / "amesh.exe"
+        shutil.copyfile(BINARY, executable)
+        get_short = ctypes.windll.kernel32.GetShortPathNameW
+        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_short.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        count = get_short(str(executable), buffer, len(buffer))
+        self.assertTrue(count and count < len(buffer), "GetShortPathNameW failed")
+        short = buffer.value
+        self.assertNotEqual(short.casefold(), str(executable).casefold(), "8.3 alias unavailable")
+        return executable, short
+
+    def start_hub(self, image):
+        child = subprocess.Popen([str(image), "serve"], cwd=self.root, env=self.env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        def stop():
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+        self.addCleanup(stop)
+        def healthy():
+            try:
+                with HTTP.open(f"http://127.0.0.1:{self.port}/health", timeout=1) as response:
+                    return json.load(response).get("ok") is True and (self.root / "state.db.pid").exists()
+            except OSError:
+                return False
+        self.assertTrue(wait_for(healthy), "private hub did not start")
+        return child
+
+    def get_hub(self, path, before=""):
+        env = dict(self.env, AMESH_TEST_EXECUTABLE=str(path))
+        return self.powershell(before + '''$profile = Get-Profile
+$probe = Get-MarkerProcess $profile.Marker
+try { Write-Output ("running image: " + $probe.Process.MainModule.FileName) }
+finally { $probe.Process.Dispose() }
+try { $hub = Get-Hub $profile $env:AMESH_TEST_EXECUTABLE }
+catch { Write-Output $_.Exception.Message; exit 1 }
+if (!$hub) { throw "expected the private hub" }
+try { Write-Output ("verified image: " + $hub.Process.MainModule.FileName) }
+finally { $hub.Process.Dispose() }
+''', env)
+
+    def test_long_image_short_executable_verifies(self):
+        long, short = self.image()
+        self.start_hub(long)
+        result = self.get_hub(short)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_short_image_long_executable_verifies(self):
+        # Windows reports the long image path even after a short-path launch.
+        long, short = self.image()
+        self.start_hub(short)
+        result = self.get_hub(long)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_identical_copy_is_not_the_running_image(self):
+        long, _ = self.image()
+        copy = self.root / "copy.exe"
+        shutil.copyfile(long, copy)
+        self.start_hub(long)
+        result = self.get_hub(copy)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cannot verify hub identity", result.stdout + result.stderr)
+
+    def test_type_load_failure_has_identity_guidance(self):
+        image, _ = self.image()
+        self.start_hub(image)
+        result = self.get_hub(image, 'function Add-Type { throw "test type-loader failure" }\n')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Stop the correct hub and rerun", result.stdout + result.stderr)
+        self.assertIn("test type-loader failure", result.stdout + result.stderr)
+
+    def assert_path_rejected_before_any_change(self, local_name, reason):
+        local = self.root / local_name
+        env = dict(self.env, LOCALAPPDATA=str(local), AMESH_AUDIT_SENTINEL="EXPANDED")
+        body = '''$script:downloads = 0
+$script:pathWrites = 0
+$script:pathValue = "original"
+$script:pathKind = "ExpandString"
+function Invoke-WebRequest { $script:downloads++; throw "download reached" }
+function Update-UserPath { $script:pathWrites++; $script:pathValue = "changed"; $script:pathKind = "String" }
+$message = ""
+try { Install-Amesh; $message = "accepted" } catch { $message = $_.Exception.Message }
+[pscustomobject]@{ message=$message; downloads=$script:downloads; writes=$script:pathWrites;
+                  value=$script:pathValue; kind=$script:pathKind } | ConvertTo-Json -Compress
+'''
+        result = self.powershell(body, env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(result.stdout.strip().splitlines()[-1])
+        expected = str(local / "Programs/amesh")
+        self.assertIn(expected.casefold(), data["message"].casefold())
+        self.assertIn("path", data["message"].lower())
+        self.assertIn("zip", data["message"].lower())
+        self.assertIn(reason, data["message"].lower())
+        self.assertEqual(data["downloads"], 0, data)
+        self.assertEqual(data["writes"], 0, data)
+        self.assertEqual((data["value"], data["kind"]), ("original", "ExpandString"))
+        self.assertFalse(local.exists(), "installer created a directory before refusing")
+
+    def test_expandable_directory_is_rejected_before_any_change(self):
+        self.assert_path_rejected_before_any_change("local-%AMESH_AUDIT_SENTINEL%", "environment")
+
+    def test_semicolon_directory_is_rejected_before_any_change(self):
+        self.assert_path_rejected_before_any_change("local;semicolon", "semicolon")
 
 
 class InstallTests(unittest.TestCase):
@@ -953,6 +1095,32 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
         self.assert_success(self.install())
         self.assertEqual(get_path(), self.seed_path)
 
+    def test_literal_percent_directory_installs_without_duplicate_path(self):
+        self.local = self.root / "local%"
+        self.target = self.local / "Programs/amesh/amesh.exe"
+        self.receipt = self.target.with_name(".amesh-release-install")
+        self.env["LOCALAPPDATA"] = str(self.local)
+        # Use the nondefault kind to catch an updater that resets it to ExpandString.
+        self.seed_path = (self.seed_path[0], winreg.REG_SZ)
+        set_path(self.seed_path)
+        self.assert_success(self.install())
+        directory = str(self.target.parent)
+        expected = (f"{self.seed_path[0]};{directory}", self.seed_path[1])
+        self.assertEqual(get_path(), expected)
+
+        def update_again(text):
+            self.assertTrue(text.rstrip().endswith("Install-Amesh"))
+            return text.rsplit("\nInstall-Amesh", 1)[0] + """
+$directory = Join-Path $env:LOCALAPPDATA 'Programs\\amesh'
+Update-UserPath $directory
+if (!(Test-PathEntry $env:Path $directory)) { throw "Missing installed process Path entry" }
+"""
+
+        result = self.install(transform=update_again)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(get_path(), expected)
+        self.assertEqual(self.server.requests, [])
+
 
 def main():
     global SHELL, BINARY, ARCHIVE, VERSION
@@ -970,7 +1138,11 @@ def main():
     failed = False
     for SHELL in ([opts.shell] if opts.shell else ["powershell.exe", "pwsh"]):
         print(f"Testing native installer with {SHELL}", flush=True)
-        suite = unittest.TestSuite(InstallTests(name) for name in opts.case) if opts.case else unittest.defaultTestLoader.loadTestsFromTestCase(InstallTests)
+        classes = (PathSafetyTests, InstallTests)
+        if opts.case:
+            suite = unittest.TestSuite(next(cls(name) for cls in classes if hasattr(cls, name)) for name in opts.case)
+        else:
+            suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in classes)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         failed |= not result.wasSuccessful()
     return int(failed)

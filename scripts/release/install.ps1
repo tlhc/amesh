@@ -174,14 +174,54 @@ function Get-Hub($Profile, [string]$Executable) {
     $candidate = Get-MarkerProcess $Profile.Marker
     if (!$listeners.Count -and !$candidate) { return $null }
     try {
+        $identityError = "Cannot verify hub identity at $($Profile.Url) from $($Profile.Marker). Stop the correct hub and rerun."
         if ($listeners.Count -ne 1 -or !$candidate -or !$candidate.Complete -or
             $listeners[0].OwningProcess -ne $candidate.Process.Id -or
             ![Net.IPAddress]::Parse($listeners[0].LocalAddress).Equals($Profile.Address) -or
-            ![IO.File]::Exists($Executable) -or
-            ![string]::Equals([IO.Path]::GetFullPath($candidate.Process.MainModule.FileName),
-                             $Executable, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Cannot verify hub identity at $($Profile.Url) from $($Profile.Marker). Stop the correct hub and rerun."
+            ![IO.File]::Exists($Executable)) {
+            throw $identityError
         }
+        try {
+            if (!('AmeshInstallFile' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class AmeshInstallFile {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileId {
+        public ulong Volume, Low, High;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle file, int infoClass, out FileId info, uint size);
+
+    private static FileId ReadId(FileStream file) {
+        FileId id;
+        if (!GetFileInformationByHandleEx(file.SafeFileHandle, 18, out id, 24))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return id;
+    }
+
+    public static bool Same(string left, string right) {
+        using (var a = File.Open(left, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var b = File.Open(right, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            FileId x = ReadId(a), y = ReadId(b);
+            return (x.Low != 0 || x.High != 0) &&
+                x.Volume == y.Volume && x.Low == y.Low && x.High == y.High;
+        }
+    }
+}
+'@
+            }
+            $same = [AmeshInstallFile]::Same($candidate.Process.MainModule.FileName, $Executable)
+        }
+        catch { throw "$identityError $($_.Exception.Message)" }
+        if (!$same) { throw $identityError }
         $health = Get-LocalReply $Profile '/health' '' $true
         if ($health.Status -ne 200 -or $health.Body.ok -ne $true -or
             $health.Body.name -cne 'amesh' -or !$health.Body.build) {
@@ -300,6 +340,12 @@ function Install-Amesh {
     if (!$tag.StartsWith('v') -or !(Test-NoNewer $target $target)) { throw 'Use install.ps1 from a GitHub release.' }
     $release = "https://github.com/tlhc/amesh/releases/download/$tag"
     $directory = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\amesh'))
+    if ([Environment]::ExpandEnvironmentVariables($directory) -cne $directory) {
+        throw "The user Path cannot hold '$directory': environment variable expansion changes the directory. Use the release zip and configure your own Path."
+    }
+    if ($directory.Contains(';')) {
+        throw "The user Path cannot hold '$directory': semicolon separates Path entries. Use the release zip and configure your own Path."
+    }
     $executable = Join-Path $directory 'amesh.exe'
     $receipt = Join-Path $directory '.amesh-release-install'
     $receiptText = 'amesh release installer v1'
