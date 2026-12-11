@@ -78,6 +78,338 @@ fn cli_reports_the_build_version_without_a_hub() {
     );
 }
 
+fn refused_agent_dir(sandbox: &Sandbox, value: &str) {
+    let agent = sandbox.root.join("agent");
+    fs::create_dir_all(agent.join("extensions")).unwrap();
+    fs::create_dir_all(agent.join("amesh-inbox")).unwrap();
+    fs::write(agent.join("extensions/amesh.ts"), "existing extension").unwrap();
+    fs::write(agent.join("mcp.json"), "existing config").unwrap();
+    fs::write(agent.join("amesh-inbox/held.jsonl"), "existing inbox").unwrap();
+    let before = tree_of(&sandbox.root);
+    let output = sandbox.run_text(&["setup", "pi"], "", &[("PI_CODING_AGENT_DIR", value)]);
+    assert!(
+        !output.status.success(),
+        "{value} must be refused: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    /* the message quotes the value with Debug, which is what shows a tab or a newline at its
+    ends; on Windows that doubles the backslashes, so compare that form */
+    assert!(
+        stderr.contains("PI_CODING_AGENT_DIR") && stderr.contains(&format!("{value:?}")),
+        "{value}: {stderr}"
+    );
+    assert_eq!(
+        tree_of(&sandbox.root),
+        before,
+        "{value} wrote something under the sandbox"
+    );
+}
+
+fn tree_of(root: &Path) -> Vec<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    fn walk(path: &Path, seen: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let child = entry.path();
+            let kind = entry.file_type().unwrap();
+            let content = if kind.is_symlink() {
+                format!("link:{:?}", fs::read_link(&child).unwrap())
+            } else if kind.is_file() {
+                format!("file:{:x}", Sha256::digest(fs::read(&child).unwrap()))
+            } else {
+                "directory".to_string()
+            };
+            seen.push((child.clone(), content));
+            if kind.is_dir() {
+                walk(&child, seen);
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    walk(root, &mut seen);
+    seen.sort();
+    seen
+}
+
+#[test]
+fn setup_pi_writes_where_pi_looks_for_an_absolute_agent_dir() {
+    let sandbox = Sandbox::new();
+    let agent = sandbox.root.join("agent");
+    let output = sandbox.run_text(
+        &["setup", "pi"],
+        "",
+        &[("PI_CODING_AGENT_DIR", agent.to_str().unwrap())],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(agent.join("extensions/amesh.ts").is_file());
+}
+
+fn gc_with_unusable_agent_dir(sandbox: &Sandbox) -> (Output, PathBuf, TcpListener) {
+    let dir = sandbox.root.join(".amesh");
+    fs::create_dir_all(&dir).unwrap();
+    let candidate = dir.join("hook-ws-amesh-cli-audit.log");
+    fs::write(&candidate, "stale").unwrap();
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    hub.set_nonblocking(true).unwrap();
+    let bind = hub.local_addr().unwrap().to_string();
+    let output = sandbox
+        .command()
+        .args(["gc", "--apply", "true"])
+        .env_remove("AMESH_STATE")
+        .env("AMESH_BIND", &bind)
+        .env("PI_CODING_AGENT_DIR", "relative-agent")
+        .output()
+        .unwrap();
+    (output, candidate, hub)
+}
+
+#[test]
+fn gc_rejects_unusable_agent_dir_before_removing() {
+    let sandbox = Sandbox::new();
+    let (output, candidate, _hub) = gc_with_unusable_agent_dir(&sandbox);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("PI_CODING_AGENT_DIR"), "{stderr}");
+    assert_eq!(fs::read(&candidate).unwrap(), b"stale");
+}
+
+#[test]
+fn gc_rejects_unusable_agent_dir_before_contacting_hub() {
+    let sandbox = Sandbox::new();
+    let (output, _candidate, hub) = gc_with_unusable_agent_dir(&sandbox);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("PI_CODING_AGENT_DIR"), "{stderr}");
+    assert_eq!(
+        hub.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn doctor_rejects_unusable_agent_dir_before_contacting_hub() {
+    let sandbox = Sandbox::new();
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    hub.set_nonblocking(true).unwrap();
+    let output = sandbox
+        .command()
+        .arg("doctor")
+        .env("AMESH_BIND", hub.local_addr().unwrap().to_string())
+        .env("PI_CODING_AGENT_DIR", "relative-agent")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("PI_CODING_AGENT_DIR"), "{stderr}");
+    assert_eq!(
+        hub.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+fn all_runtimes_with_invalid_pi(action: &str) {
+    let sandbox = Sandbox::new();
+    let old = sandbox
+        .root
+        .join("old")
+        .join(sandbox.amesh().file_name().unwrap());
+    fs::create_dir(old.parent().unwrap()).unwrap();
+    stage_executable(&sandbox.amesh(), &old).unwrap();
+    let hooks = sandbox.root.join(".claude/settings.json");
+    let extension = sandbox.root.join(".pi/agent/extensions/amesh.ts");
+    assert!(sandbox
+        .command_for(&old)
+        .args(["setup", "pi"])
+        .status()
+        .unwrap()
+        .success());
+    let pi = fs::read(&extension).unwrap();
+    if action != "setup" {
+        assert!(sandbox
+            .command_for(&old)
+            .args(["setup", "claude-code"])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let args = match action {
+        "setup" => vec!["setup"],
+        "update" => vec!["setup", "--from", old.to_str().unwrap()],
+        "uninstall" => vec!["uninstall", "--apply", "true"],
+        _ => unreachable!(),
+    };
+    let output = sandbox.run_text(&args, "", &[("PI_CODING_AGENT_DIR", "relative-agent")]);
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("PI_CODING_AGENT_DIR") && warning.contains("amesh setup pi"),
+        "{warning}"
+    );
+    assert_eq!(fs::read(extension).unwrap(), pi);
+    assert!(!sandbox.root.join("relative-agent").exists());
+    let settings = fs::read_to_string(hooks).unwrap();
+    assert!(!settings.contains("old"), "{settings}");
+    assert_eq!(
+        settings.contains("--backend=claude-code"),
+        action != "uninstall",
+        "{settings}"
+    );
+}
+
+#[test]
+fn setup_all_skips_invalid_pi() {
+    all_runtimes_with_invalid_pi("setup");
+}
+
+/* Windows setup --from also visits the account's known Codex profile. */
+#[cfg(unix)]
+#[test]
+fn update_all_skips_invalid_pi() {
+    all_runtimes_with_invalid_pi("update");
+}
+
+#[test]
+fn uninstall_all_skips_invalid_pi() {
+    all_runtimes_with_invalid_pi("uninstall");
+}
+
+#[test]
+fn setup_from_rejects_unusable_agent_dir_before_writing() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    assert!(sandbox
+        .run(&["setup", "pi", "--home", root], None)
+        .status
+        .success());
+    let before = tree_of(&sandbox.root);
+    let binary = sandbox.amesh();
+    let output = sandbox.run_text(
+        &["setup", "pi", "--from", binary.to_str().unwrap()],
+        "",
+        &[("PI_CODING_AGENT_DIR", "relative-agent")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("PI_CODING_AGENT_DIR"));
+    assert_eq!(tree_of(&sandbox.root), before);
+}
+
+#[test]
+fn uninstall_rejects_unusable_agent_dir_before_writing() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    assert!(sandbox
+        .run(&["setup", "pi", "--home", root], None)
+        .status
+        .success());
+    let before = tree_of(&sandbox.root);
+    let output = sandbox.run_text(
+        &["uninstall", "pi", "--apply", "true"],
+        "",
+        &[("PI_CODING_AGENT_DIR", "relative-agent")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("PI_CODING_AGENT_DIR"));
+    assert_eq!(tree_of(&sandbox.root), before);
+}
+
+#[test]
+fn hub_reports_unusable_agent_dir_and_keeps_serving() {
+    let sandbox = Sandbox::new();
+    let inbox = sandbox.root.join(".pi/agent/amesh-inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let record = inbox.join("held.jsonl");
+    fs::write(&record, "").unwrap();
+    let mut child = sandbox
+        .command()
+        .arg("serve")
+        .env_remove("AMESH_STATE")
+        .env("PI_CODING_AGENT_DIR", "relative-agent")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let healthy = health_name(&sandbox.bind).is_some();
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(healthy, "{stderr}");
+    assert!(
+        stderr.contains("not sweeping the pi inbox") && stderr.contains("PI_CODING_AGENT_DIR"),
+        "{stderr}"
+    );
+    assert!(record.exists());
+}
+
+#[test]
+fn setup_pi_refuses_an_agent_dir_with_trailing_bom() {
+    let sandbox = Sandbox::new();
+    refused_agent_dir(
+        &sandbox,
+        &format!("{}\u{feff}", sandbox.root.join("agent").display()),
+    );
+}
+
+#[test]
+fn setup_pi_refuses_an_agent_dir_with_surrounding_whitespace() {
+    let sandbox = Sandbox::new();
+    refused_agent_dir(
+        &sandbox,
+        &format!("{} ", sandbox.root.join("agent").display()),
+    );
+}
+
+#[test]
+fn setup_pi_refuses_a_relative_agent_dir() {
+    let sandbox = Sandbox::new();
+    refused_agent_dir(&sandbox, "relative-agent");
+}
+
+#[test]
+fn setup_pi_refuses_a_file_url_agent_dir() {
+    let sandbox = Sandbox::new();
+    refused_agent_dir(
+        &sandbox,
+        &format!("file://{}", sandbox.root.join("agent").display()),
+    );
+}
+
+#[test]
+fn setup_pi_refuses_a_user_tilde_agent_dir() {
+    let sandbox = Sandbox::new();
+    refused_agent_dir(&sandbox, "~someone/agent");
+}
+
+#[test]
+fn setup_pi_refuses_a_parent_step_in_the_agent_dir() {
+    let sandbox = Sandbox::new();
+    let inside = sandbox.root.join("inside");
+    fs::create_dir(&inside).unwrap();
+    refused_agent_dir(&sandbox, &format!("{}/../agent", inside.display()));
+}
+
+#[test]
+fn setup_pi_refuses_a_tilde_form_the_adapter_does_not_read() {
+    let sandbox = Sandbox::new();
+    let target = sandbox.root.join("agent");
+    #[cfg(unix)]
+    let rooted = target.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let rooted = target
+        .components()
+        .skip(1)
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .replace('\\', "/");
+    refused_agent_dir(&sandbox, &format!("~/{rooted}"));
+}
+
 #[test]
 fn setup_from_refreshes_only_the_installation_being_moved() {
     let sandbox = Sandbox::new();
@@ -2511,6 +2843,30 @@ fn doctor_pi_case(case: &str) {
     let original = fs::read_to_string(&path).unwrap();
     let source = match case {
         "current" => original,
+        "legacy" => original
+            .lines()
+            .filter(|line| !line.starts_with("const agentDir = "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "legacy-missing" => original
+            .lines()
+            .filter(|line| {
+                !line.starts_with("const agentDir = ") && !line.starts_with("const build = ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "legacy-invalid" => original
+            .lines()
+            .filter(|line| !line.starts_with("const agentDir = "))
+            .map(|line| {
+                if line.starts_with("const build = ") {
+                    "const build = broken;"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         "unowned" => "export default function NotAmesh() {}\n".to_string(),
         "missing" => original
             .lines()
@@ -2630,6 +2986,68 @@ fn doctor_pi_case(case: &str) {
 #[test]
 fn doctor_pi_current() {
     doctor_pi_case("current");
+}
+#[test]
+fn doctor_pi_legacy_extension_requires_refresh() {
+    doctor_pi_case("legacy");
+}
+
+#[test]
+fn doctor_pi_legacy_without_build_requires_refresh() {
+    doctor_pi_case("legacy-missing");
+}
+
+#[test]
+fn doctor_pi_legacy_with_invalid_build_requires_refresh() {
+    doctor_pi_case("legacy-invalid");
+}
+
+#[test]
+fn setup_from_refreshes_a_legacy_pi_extension() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let home = sandbox.root.join("legacy home");
+    fs::create_dir_all(&home).unwrap();
+    let home_arg = home.to_str().unwrap();
+    let setup = sandbox.run(
+        &["setup", "pi", "--home", home_arg, "--peer-id", "pinned-id"],
+        None,
+    );
+    assert!(setup.status.success(), "{setup:?}");
+    let extension = home.join(".pi/agent/extensions/amesh.ts");
+    let source = fs::read_to_string(&extension).unwrap();
+    let legacy = source
+        .lines()
+        .filter(|line| !line.starts_with("const agentDir = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&extension, legacy).unwrap();
+    let executable = sandbox.amesh();
+    let result = sandbox.run(
+        &[
+            "setup",
+            "pi",
+            "--home",
+            home_arg,
+            "--from",
+            executable.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(result.status.success(), "{result:?}");
+    let refreshed = fs::read_to_string(&extension).unwrap();
+    let directory = refreshed
+        .lines()
+        .find_map(|line| line.strip_prefix("const agentDir = ")?.strip_suffix(';'))
+        .unwrap();
+    let directory: String = serde_json::from_str(directory).unwrap();
+    assert_eq!(
+        fs::canonicalize(directory).unwrap(),
+        fs::canonicalize(home.join(".pi/agent")).unwrap()
+    );
+    assert!(refreshed.contains("const peerId = \"pinned-id\";"));
+    let report = sandbox.json(&["doctor", "--home", home_arg], None);
+    assert_eq!(report["runtimes"]["pi"]["extension"]["stale"], false);
 }
 #[test]
 fn doctor_pi_stale_pinned() {
@@ -3274,7 +3692,8 @@ fn setup_pi_follows_pi_coding_agent_dir() {
     let setup = sandbox.run_text(&["setup", "pi", "--home", home], "", &env);
     assert!(setup.status.success());
     assert!(sandbox.root.join(".pi/agent/extensions/amesh.ts").exists());
-    assert!(String::from_utf8_lossy(&setup.stderr).contains("PI_CODING_AGENT_DIR"));
+    /* --home is looked at first, so the variable is not read at all - not even to warn */
+    assert!(!String::from_utf8_lossy(&setup.stderr).contains("PI_CODING_AGENT_DIR"));
 }
 
 #[test]

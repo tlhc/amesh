@@ -5,6 +5,36 @@ use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
+/* Unix paths can contain bytes that are not UTF-8. */
+#[cfg(unix)]
+#[test]
+fn pi_hook_rejects_an_unrepresentable_agent_directory() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/agent-\xff".to_vec()));
+    let result = render_pi_hook("/tmp/amesh", None, &dir);
+    assert!(result.is_err(), "an unrepresentable path must fail");
+    let error = result.err().unwrap().to_string();
+    assert!(
+        error.contains("agent directory") && error.contains("UTF-8"),
+        "{error}"
+    );
+}
+
+/* Unix environment values can contain bytes that are not UTF-8. */
+#[cfg(unix)]
+#[test]
+fn pi_agent_dir_error_preserves_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let value = std::ffi::OsStr::from_bytes(b"/tmp/agent-\xff");
+    let error = pi_agent_dir_from(value, Path::new("/tmp"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("PI_CODING_AGENT_DIR") && error.contains(r"\xFF"),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn inject_claude_inbox_writes_user_frame() {
@@ -1975,14 +2005,189 @@ fn codex_paths_take_the_profile_windows_keeps() {
     );
 }
 
+/* Pi core and its adapter read PI_CODING_AGENT_DIR by different rules, so amesh takes only the
+forms where both name one directory and refuses the rest before it writes */
+#[test]
+fn pi_agent_dir_takes_the_forms_pi_and_the_adapter_share() {
+    let root = std::env::temp_dir().join("pi-home");
+    let absolute = std::env::temp_dir().join("pi-agent");
+    for (given, want) in [
+        (absolute.clone(), absolute.clone()),
+        (PathBuf::from("~"), root.clone()),
+        (PathBuf::from("~/pi-agent"), root.join("pi-agent")),
+    ] {
+        assert_eq!(
+            pi_agent_dir_from(given.as_os_str(), &root).unwrap(),
+            want,
+            "{}",
+            given.display()
+        );
+    }
+}
+
+#[test]
+fn pi_agent_dir_refuses_the_forms_the_two_read_differently() {
+    let root = std::env::temp_dir().join("pi-home");
+    let absolute = std::env::temp_dir().join("pi-agent");
+    let absolute = absolute.to_string_lossy().into_owned();
+    let forms = [
+        format!(" {absolute}"),
+        format!("{absolute} "),
+        "pi-agent".to_string(),
+        format!("file://{absolute}"),
+        format!("FILE://{absolute}"),
+        "~pi".to_string(),
+        "~/".to_string(),
+        "~//pi-agent".to_string(),
+        format!("{absolute}/../other"),
+        "~/alias/../agent".to_string(),
+    ];
+    for given in forms.as_slice() {
+        let refused = pi_agent_dir_from(std::ffi::OsStr::new(given), &root)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("PI_CODING_AGENT_DIR") && refused.contains(&format!("{given:?}")),
+            "{given}: {refused}"
+        );
+        assert!(refused.contains("amesh accepts"), "{given}: {refused}");
+    }
+    #[cfg(windows)]
+    {
+        for given in [r"/c/amesh-audit/agent", "/mnt/c/amesh-audit/agent"] {
+            let refused = pi_agent_dir_from(std::ffi::OsStr::new(given), &root)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("PI_CODING_AGENT_DIR"),
+                "{given}: {refused}"
+            );
+        }
+        assert!(pi_agent_dir_from(std::ffi::OsStr::new(r"C:\\pi"), &root).is_ok());
+    }
+}
+
 #[cfg(windows)]
 #[test]
-fn pi_agent_dir_expands_a_windows_tilde_path() {
+fn pi_agent_dir_refuses_the_windows_only_tilde_form() {
+    /* Pi core expands ~\ on win32 (paths.js:122-124); the adapter only knows ~ and ~/ and
+    resolves ~\… as a literal name under the working directory */
+    let refused = pi_agent_dir_from(std::ffi::OsStr::new(r"~\pi-alt"), &std::env::temp_dir())
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("PI_CODING_AGENT_DIR"), "{refused}");
+    assert!(refused.contains("amesh accepts"), "{refused}");
+}
+
+#[cfg(windows)]
+fn assert_pi_agent_dir_error(value: &str, reason: &str) {
+    let error = pi_agent_dir_from(std::ffi::OsStr::new(value), &std::env::temp_dir())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(reason), "{value:?}: {error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_reports_drive_less_shell_path() {
+    assert_pi_agent_dir_error("/c/work/agent", "without a drive or UNC root");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_reports_drive_less_mnt_path() {
+    assert_pi_agent_dir_error("/mnt/c/work/agent", "without a drive or UNC root");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_reports_drive_less_backslash_path() {
+    assert_pi_agent_dir_error(r"\agent", "without a drive or UNC root");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_reports_a_relative_path() {
+    assert_pi_agent_dir_error("relative/agent", "a relative path");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_refuses_a_rooted_tilde_child() {
+    assert_pi_agent_dir_error(r"~/\agent", "~/ form");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_refuses_a_drive_relative_tilde_child() {
+    assert_pi_agent_dir_error("~/C:agent", "~/ form");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_refuses_a_drive_absolute_tilde_child() {
+    assert_pi_agent_dir_error("~/C:/agent", "~/ form");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_refuses_a_unc_tilde_child() {
+    assert_pi_agent_dir_error(r"~/\\server\share", "~/ form");
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_accepts_forward_slash_unc() {
+    let value = "//server/share/agent";
+    assert_eq!(
+        pi_agent_dir_from(std::ffi::OsStr::new(value), &std::env::temp_dir()).unwrap(),
+        PathBuf::from(value)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_refuses_verbatim_and_device_prefixes() {
+    for value in [
+        r"\\?\C:\agent",
+        r"\\?\UNC\server\share\agent",
+        r"\\.\C:\agent",
+    ] {
+        assert_pi_agent_dir_error(value, "verbatim or device path");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn review_pi_refuses_slash_spelled_verbatim_prefixes() {
+    let root = std::env::temp_dir();
+    let mut accepted = Vec::new();
+    for value in [
+        r"//?/C:/agent",
+        r"/\?\C:\agent",
+        r"\\?/C:\agent",
+        r"//?/UNC/server/share/agent",
+    ] {
+        if let Ok(path) = pi_agent_dir_from(std::ffi::OsStr::new(value), &root) {
+            accepted.push((value, path));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted slash-spelled verbatim forms: {accepted:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pi_agent_dir_expands_the_tilde_form_both_readers_share() {
     if let Some(profile) = std::env::var_os("AMESH_TEST_PI_PROFILE").map(PathBuf::from) {
         let args = Args::parse(&[], &[]).unwrap();
         let root = home(&args).unwrap();
         assert_eq!(
-            pi_agent_dir(&args, &root).join("extensions/amesh.ts"),
+            pi_agent_dir(&args, &root)
+                .unwrap()
+                .join("extensions/amesh.ts"),
             crate::sys::canonical(profile)
                 .unwrap()
                 .join("pi-alt/extensions/amesh.ts")
@@ -1993,14 +2198,14 @@ fn pi_agent_dir_expands_a_windows_tilde_path() {
     let profile = std::env::temp_dir().join(format!("amesh-pi-profile-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&profile).unwrap();
     let filter = format!(
-        "{}::pi_agent_dir_expands_a_windows_tilde_path",
+        "{}::pi_agent_dir_expands_the_tilde_form_both_readers_share",
         module_path!().split_once("::").unwrap().1
     );
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &filter, "--nocapture"])
         .env("AMESH_TEST_PI_PROFILE", &profile)
         .env("USERPROFILE", &profile)
-        .env("PI_CODING_AGENT_DIR", r"~\pi-alt")
+        .env("PI_CODING_AGENT_DIR", "~/pi-alt")
         .output()
         .unwrap();
     let _ = fs::remove_dir_all(&profile);

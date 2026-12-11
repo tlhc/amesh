@@ -1849,22 +1849,95 @@ fn claude_profile(args: &Args, root: &Path) -> (PathBuf, PathBuf) {
     }
 }
 
-/* the extension path follows Pi core's getAgentDir tilde rules; pi-mcp-adapter 7.0.1
-does not expand tilde-backslash. An explicit --home wins */
-fn pi_agent_dir(args: &Args, root: &Path) -> PathBuf {
-    let configured = std::env::var("PI_CODING_AGENT_DIR").unwrap_or_default();
-    let configured = configured.trim();
-    if configured.is_empty() || args.flags.contains_key("home") {
-        if !configured.is_empty() {
-            eprintln!("amesh: --home is set, so PI_CODING_AGENT_DIR={configured} is ignored");
+/* Pi and its MCP adapter must resolve the configured directory to the same profile. */
+const PI_AGENT_DIR_FORMS: &str =
+    "an absolute path without surrounding whitespace, or ~ and ~/…, all of which Pi and its adapter read alike";
+
+fn pi_agent_dir(args: &Args, root: &Path) -> Result<PathBuf> {
+    /* --home wins, and then the variable is not read at all */
+    if args.flags.contains_key("home") {
+        return Ok(root.join(".pi/agent"));
+    }
+    let default = || root.join(".pi/agent");
+    let Some(raw) = std::env::var_os("PI_CODING_AGENT_DIR") else {
+        return Ok(default());
+    };
+    if raw.is_empty() {
+        return Ok(default());
+    }
+    pi_agent_dir_from(&raw, root)
+}
+
+fn pi_agent_dir_from(raw: &std::ffi::OsStr, root: &Path) -> Result<PathBuf> {
+    let refused = |why: &str| -> Box<dyn std::error::Error> {
+        format!(
+            "PI_CODING_AGENT_DIR={:?} is not a directory Pi and its adapter read alike: {why}; \
+             amesh accepts {PI_AGENT_DIR_FORMS}",
+            raw
+        )
+        .into()
+    };
+    let Some(text) = raw.to_str() else {
+        return Err(refused("it is not valid UTF-8"));
+    };
+    if text.starts_with(|c: char| c.is_whitespace() || c == '\u{feff}')
+        || text.ends_with(|c: char| c.is_whitespace() || c == '\u{feff}')
+    {
+        return Err(refused("it has surrounding whitespace"));
+    }
+    if text
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return Err(refused(
+            "a file: URL, which Pi decodes and the adapter reads as a literal name",
+        ));
+    }
+    if let Some(std::path::Component::Prefix(prefix)) = Path::new(text).components().next() {
+        let allowed = match prefix.kind() {
+            std::path::Prefix::Disk(_) => true,
+            std::path::Prefix::UNC(server, _) => server != std::ffi::OsStr::new("?"),
+            _ => false,
+        };
+        if !allowed {
+            return Err(refused("a verbatim or device path"));
         }
-        return root.join(".pi/agent");
     }
-    match configured.strip_prefix('~') {
-        Some("") => root.to_path_buf(),
-        Some(rest) if rest.starts_with(std::path::is_separator) => root.join(&rest[1..]),
-        _ => PathBuf::from(configured),
+    /* Pi and its adapter fold .. lexically before they look, while amesh goes through the OS, so
+    the two name different directories as soon as a .. step crosses a link - after a tilde too */
+    if Path::new(text)
+        .components()
+        .any(|step| matches!(step, std::path::Component::ParentDir))
+    {
+        return Err(refused(
+            "a .. step, which Pi folds before it looks and the OS resolves through links",
+        ));
     }
+    if text == "~" {
+        return Ok(root.to_path_buf());
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        let mut components = Path::new(rest).components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || !components.all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(refused("a ~/ form that names no directory under the home"));
+        }
+        return Ok(root.join(rest));
+    }
+    if text.starts_with('~') {
+        return Err(refused(
+            "a tilde form other than ~ and ~/…, which Pi expands and the adapter does not",
+        ));
+    }
+    let path = PathBuf::from(text);
+    if path.has_root() && !path.is_absolute() {
+        return Err(refused("a path without a drive or UNC root"));
+    }
+    if !path.is_absolute() {
+        return Err(refused("a relative path"));
+    }
+    Ok(path)
 }
 
 fn opencode_dir(args: &Args, root: &Path) -> Result<PathBuf> {
@@ -1887,9 +1960,29 @@ fn opencode_dir(args: &Args, root: &Path) -> Result<PathBuf> {
     Ok(root.join(".config/opencode"))
 }
 
+fn validate_host_paths<'a>(
+    args: &Args,
+    root: &Path,
+    mut runtimes: &'a [Backend],
+) -> Result<&'a [Backend]> {
+    if runtimes.contains(&Backend::Pi) {
+        match (pi_agent_dir(args, root), runtimes) {
+            (Err(error), [Backend::Pi, rest @ ..]) if args.pos.is_empty() => {
+                eprintln!("amesh: skipping Pi: {error}. Fix PI_CODING_AGENT_DIR and run `amesh setup pi`.");
+                runtimes = rest;
+            }
+            (dir, _) => {
+                dir?;
+            }
+        }
+    }
+    Ok(runtimes)
+}
+
 fn doctor(args: &Args) -> Result<Value> {
     args.count(0, 0)?;
     let root = home(args)?;
+    let pi_agent = pi_agent_dir(args, &root)?;
     let mut output = status()
         .unwrap_or_else(|error| json!({"daemon": {"ok": false, "error": error.to_string()}}));
     output["curl"] = json!(crate::sys::on_path("curl"));
@@ -1905,11 +1998,7 @@ fn doctor(args: &Args) -> Result<Value> {
     let (claude_hooks, claude_mcp) = claude_profile(args, &root);
     let codex = codex_profile(args, &root);
     for (backend, binary, path) in [
-        (
-            Backend::Pi,
-            "pi",
-            pi_agent_dir(args, &root).join("extensions/amesh.ts"),
-        ),
+        (Backend::Pi, "pi", pi_agent.join("extensions/amesh.ts")),
         (Backend::ClaudeCode, "claude", claude_hooks),
         (Backend::Codex, "codex", codex.join("hooks.json")),
         (
@@ -1954,9 +2043,14 @@ fn doctor(args: &Args) -> Result<Value> {
             let executable = setup_update::setting::<String>(source, "const executable = ");
             let peer = setup_update::setting::<Option<String>>(source, "const peerId = ");
             let build = setup_update::setting::<String>(source, "const build = ");
-            let stale = build
-                .as_deref()
-                .map(|build| build != crate::hub::pi_extension_build());
+            let agent_dir = setup_update::setting::<String>(source, "const agentDir = ");
+            let stale = if agent_dir.is_none() {
+                Some(true)
+            } else {
+                build
+                    .as_deref()
+                    .map(|build| build != crate::hub::pi_extension_build())
+            };
             let mut extension = json!({"path": path, "executable": executable, "stale": stale});
             let same = executable.as_deref().is_some_and(|name| {
                 Path::new(name).is_absolute()
@@ -2248,13 +2342,17 @@ pub(crate) struct PiInboxSweep {
 /* where pi keeps amesh's accept journals for this user, the directory `setup pi` targets. Only
 a hub or gc on this home's default state owns it: one on its own AMESH_STATE, a test's or a
 sandbox's, may still share HOME with a real user */
-pub(crate) fn pi_inbox_dir(state: &Path) -> Option<PathBuf> {
+/* Ok(None) is this home with no inbox to sweep; an unusable PI_CODING_AGENT_DIR is an error, so
+neither the hub nor gc reports it as something else */
+pub(crate) fn pi_inbox_dir(state: &Path) -> Result<Option<PathBuf>> {
     if state != default_state_file() {
-        return None;
+        return Ok(None);
     }
-    let home = crate::sys::home_dir().filter(|home| !home.as_os_str().is_empty())?;
-    let args = Args::parse(&[], &[]).ok()?;
-    Some(pi_agent_dir(&args, &home).join("amesh-inbox"))
+    let Some(home) = crate::sys::home_dir().filter(|home| !home.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let args = Args::parse(&[], &[])?;
+    Ok(Some(pi_agent_dir(&args, &home)?.join("amesh-inbox")))
 }
 
 /* one pass over a pi agent's amesh-inbox, name by name. A name whose lock a live window holds,
@@ -2380,6 +2478,13 @@ fn gc(args: &Args) -> Result<Value> {
     } else {
         state_file()
     };
+    /* the agent directory is checked before anything is removed or requested, so a value no
+    reader can use leaves the run untouched */
+    let agent_inbox = if home_set {
+        None
+    } else {
+        pi_inbox_dir(&state_path)?
+    };
     let mut keep = HashSet::new();
     let mut peers_probed = false;
     let daemon = if home_set {
@@ -2426,9 +2531,9 @@ fn gc(args: &Args) -> Result<Value> {
             .unwrap_or_else(|error| json!({"error": error.to_string()})),
     };
     let pi_inbox = if home_set {
-        Some(pi_agent_dir(args, &home(args)?).join("amesh-inbox"))
+        Some(pi_agent_dir(args, &home(args)?)?.join("amesh-inbox"))
     } else {
-        pi_inbox_dir(&state_file())
+        agent_inbox
     };
     let pi_inbox = pi_inbox.map_or_else(
         || json!("not run: AMESH_STATE is not this home's default"),
@@ -2678,13 +2783,17 @@ pub(crate) fn refresh_opencode_plugin() -> Result<()> {
     Ok(())
 }
 
-fn render_pi_hook(executable: &str, peer_id: Option<&str>) -> Result<String> {
+fn render_pi_hook(executable: &str, peer_id: Option<&str>, agent_dir: &Path) -> Result<String> {
     let executable = serde_json::to_string(executable)?;
     let peer_id = serde_json::to_string(&peer_id)?;
     let build = serde_json::to_string(crate::hub::pi_extension_build())?;
+    let agent_dir =
+        serde_json::to_string(agent_dir.to_str().ok_or(
+            "Pi agent directory (HOME / --home / PI_CODING_AGENT_DIR) is not valid UTF-8",
+        )?)?;
     let catalog = crate::hub::mcp_catalog_json();
     Ok(format!(
-        "const executable = {executable};\nconst peerId = {peer_id};\nconst build = {build};\nconst catalog = {catalog};\n\n{PI_HOOK_JS}"
+        "const executable = {executable};\nconst peerId = {peer_id};\nconst build = {build};\nconst agentDir = {agent_dir};\nconst catalog = {catalog};\n\n{PI_HOOK_JS}"
     ))
 }
 
@@ -2724,6 +2833,7 @@ fn setup(args: &Args) -> Result<()> {
         return Ok(());
     }
     let root = home(args)?;
+    let runtimes = validate_host_paths(args, &root, runtimes)?;
     let opencode_paths = if runtimes.contains(&Backend::OpenCode) {
         Some(opencode_plugin_paths(
             &opencode_dir(args, &root)?.join("plugins"),
@@ -2741,8 +2851,8 @@ fn setup(args: &Args) -> Result<()> {
     for &backend in runtimes {
         match backend {
             Backend::Pi => {
-                let pi_dir = pi_agent_dir(args, &root);
-                let script = render_pi_hook(&executable, peer_id)?;
+                let pi_dir = pi_agent_dir(args, &root)?;
+                let script = render_pi_hook(&executable, peer_id, &pi_dir)?;
                 write_atomic(&pi_dir.join("extensions/amesh.ts"), script.as_bytes())?;
                 disable_pi_mcp(&root, &pi_dir)?;
                 println!("installed {backend} hooks under {}", pi_dir.display());
@@ -3246,6 +3356,7 @@ fn uninstall(args: &Args) -> Result<Value> {
         .as_ref()
         .map_or(&Backend::ALL[..], std::slice::from_ref);
     let root = home(args)?;
+    let runtimes = validate_host_paths(args, &root, runtimes)?;
     let mut would_remove = Vec::new();
     let mut skipped = Vec::new();
     let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -3270,7 +3381,7 @@ fn uninstall(args: &Args) -> Result<Value> {
         }
     }
     if runtimes.contains(&Backend::Pi) {
-        let path = pi_agent_dir(args, &root).join("extensions/amesh.ts");
+        let path = pi_agent_dir(args, &root)?.join("extensions/amesh.ts");
         match fs::read_to_string(&path) {
             Ok(text) if text.contains(AMESH_PI_HOOK_MARK) => {
                 would_remove.push(json!({"path": path.display().to_string(), "kind": "file"}));

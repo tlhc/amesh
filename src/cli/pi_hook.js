@@ -136,15 +136,9 @@ const heldSeconds = 24 * 3600;
 const doneKeep = 512;
 const logLimit = 8 * 1024 * 1024;
 
+/* The installed profile owns this log even when Pi loads a copy elsewhere. */
 function LogDir() {
-  let agent =
-    process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-  if (agent === "~") {
-    agent = homedir();
-  } else if (agent.startsWith("~/") || (process.platform === "win32" && agent.startsWith("~\\"))) {
-    agent = join(homedir(), agent.slice(2));
-  }
-  return join(agent, "amesh-inbox");
+  return join(agentDir, "amesh-inbox");
 }
 
 function LogFile(peer, directory) {

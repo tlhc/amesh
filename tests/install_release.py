@@ -695,8 +695,21 @@ class InstallReleaseTests(unittest.TestCase):
         expected.mkdir()
         cli("setup", "pi", "--home", str(expected), "--peer-id", "historical-worker")
         self.assertIn('const peerId = "historical-worker"', extension.read_text())
-        self.assertTrue(extension.read_bytes() == (expected / ".pi/agent/extensions/amesh.ts").read_bytes(),
-                        "the upgraded Pi extension must match a fresh setup by the new binary")
+
+        # each extension carries the directory it was installed into, checked for the upgraded one;
+        # the rest is one text
+        def apart(path):
+            lines = path.read_text().splitlines(keepends=True)
+            named = [line for line in lines if line.startswith("const agentDir = ")]
+            self.assertEqual(len(named), 1, f"{path} names its agent directory once")
+            directory = json.loads(named[0].removeprefix("const agentDir = ").rstrip().removesuffix(";"))
+            return "".join(line for line in lines if line != named[0]), Path(directory)
+
+        upgraded, directory = apart(extension)
+        fresh, _ = apart(expected / ".pi/agent/extensions/amesh.ts")
+        self.assertEqual(directory.resolve(), extension.parents[1].resolve(),
+                         "the upgraded Pi extension names its own agent directory")
+        self.assertTrue(upgraded == fresh, "the upgraded Pi extension must match a fresh setup by the new binary")
 
         daemon.terminate()
         daemon.wait(timeout=10)

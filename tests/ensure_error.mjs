@@ -34,6 +34,7 @@ function renderHook(executable) {
   return `const executable = ${JSON.stringify(executable)};
 const peerId = null;
 const build = null;
+const agentDir = ${JSON.stringify(process.env.PI_CODING_AGENT_DIR)};
 const catalog = [];
 
 ${rawSrc}`;

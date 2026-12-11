@@ -5,6 +5,7 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
         return Err("setup --from requires the previous absolute amesh path".into());
     }
     let root = home(args)?;
+    let runtimes = validate_host_paths(args, &root, runtimes)?;
     let executable = std::env::current_exe()?;
     let executable = executable.to_str().ok_or("amesh executable is not UTF-8")?;
     let owned = |path: &str| {
@@ -16,7 +17,8 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
     for &backend in runtimes {
         match backend {
             Backend::Pi => {
-                let path = pi_agent_dir(args, &root).join("extensions/amesh.ts");
+                let dir = pi_agent_dir(args, &root)?;
+                let path = dir.join("extensions/amesh.ts");
                 let source = read_optional(&path)?;
                 if !source.contains(AMESH_PI_HOOK_MARK) {
                     continue;
@@ -27,7 +29,7 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
                 if owned(&old) {
                     let peer = setting::<Option<String>>(&source, "const peerId = ")
                         .ok_or("could not read the installed Pi peerId")?;
-                    let script = render_pi_hook(executable, peer.as_deref())?;
+                    let script = render_pi_hook(executable, peer.as_deref(), &dir)?;
                     if script != source {
                         write_atomic(&path, script.as_bytes())?;
                     }

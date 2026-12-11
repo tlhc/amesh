@@ -88,12 +88,12 @@ process.exit(run());
 
 /* the accept log lives under the agent directory, so every instance in this run writes into
 the sandbox rather than the home that started the harness */
-process.env.PI_CODING_AGENT_DIR = join(cwd, `.pi-agent-${process.pid}`);
-mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
 const NativeSessionManager = sessionManagerModule ? (await import(sessionManagerModule)).SessionManager : null;
-const source = await readFile(extensionPath, "utf8");
+const installedSource = await readFile(extensionPath, "utf8");
+let source = installedSource;
+process.env.PI_CODING_AGENT_DIR = JSON.parse(source.match(/^const agentDir = (.*);$/m)[1]);
 const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.meta.url), "utf8"));
-const { default: ExtensionFactory, ExecError } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+let { default: ExtensionFactory, ExecError } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 /* every instance keeps timers, a socket and a hold child alive, and node waits on them after
 a failure that skipped the instance's own shutdown. node:test cannot clean up for us: run as
 a plain script it ends its root at the first idle moment between subtests, so a root after
@@ -118,7 +118,13 @@ function Tracked(factory) {
     },
   });
 }
-const AmeshHooks = Tracked(ExtensionFactory);
+let AmeshHooks = Tracked(ExtensionFactory);
+
+async function UseAgentDir(directory) {
+  source = installedSource.replace(/^const agentDir = .*;$/m, `const agentDir = ${JSON.stringify(directory)};`);
+  ({ default: ExtensionFactory } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`));
+  AmeshHooks = Tracked(ExtensionFactory);
+}
 try {
 const handlers = new Map();
 const messages = [];
@@ -655,7 +661,9 @@ await test("a settled agent reports idle when pi still says so a second later", 
   });
   const instance = async (bin) => {
     process.env.PI_CODING_AGENT_DIR = join(cwd, `pi-idle-owner-${++idleIndex}`);
+    await UseAgentDir(process.env.PI_CODING_AGENT_DIR);
     const text = source.split(JSON.stringify(executable)).join(JSON.stringify(bin));
+    assert.ok(text.includes(`const agentDir = ${JSON.stringify(process.env.PI_CODING_AGENT_DIR)};`), "each idle instance owns its log directory");
     if (bin !== executable) {
       assert.notEqual(text, source, "the extension names its executable as a JSON string");
     }
@@ -1025,8 +1033,8 @@ function InboxInstance(state, failPrimer = false, hooks = ExtensionFactory) {
   return { handlers, primers, users, order, sockets, failNextUser() { failUser = true; } };
 }
 
-async function PinnedInbox(state) {
-  const pinned = source.replace(/^const peerId = .*;$/m, `const peerId = ${JSON.stringify(state.id)};`);
+async function PinnedInbox(state, installed = source) {
+  const pinned = installed.replace(/^const peerId = .*;$/m, `const peerId = ${JSON.stringify(state.id)};`);
   const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(pinned).toString("base64")}`);
   return InboxInstance(state, false, hooks);
 }
@@ -1139,6 +1147,7 @@ for (const kind of ["connected", "bound"]) {
   await test(`an unbound queue waits for ${kind} and is then delivered`, async () => {
     process.env.PI_CODING_AGENT_DIR = join(cwd, `.pi-agent-unbound-${kind}`);
     mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+    await UseAgentDir(process.env.PI_CODING_AGENT_DIR);
     const state = InboxSession();
     const instance = await PinnedInbox(state);
     try {
@@ -1154,6 +1163,7 @@ for (const kind of ["connected", "bound"]) {
       fire(socket, { ...wsFrames.connected, session_id: "" });
       fire(socket, { ...wsFrames.ask, replay: false });
       assert.deepEqual(recvsOf(socket).map((frame) => frame.id), [wsFrames.ask.id]);
+      assert.ok(existsSync(InboxLogFile(process.env.PI_CODING_AGENT_DIR, state.id)), "the log belongs to this instance");
       await instance.handlers.get("agent_settled")({}, state.ctx);
       assert.equal(instance.users.length, 1, "unbound messages must wait");
       if (kind === "connected") {
@@ -1865,10 +1875,11 @@ process.stdout.write(JSON.stringify(state[verb] ?? {}));
 /* the accept log must survive a crash between the socket ack and the injection, and must be
 the one place both ingresses dedupe against */
 let inboxLogIndex = 0;
-function InboxLog(cwd) {
+async function InboxLog(cwd) {
   const dir = join(cwd, `.pi-agent-log-${process.pid}-${++inboxLogIndex}`);
   mkdirSync(dir, { recursive: true });
   process.env.PI_CODING_AGENT_DIR = dir;
+  await UseAgentDir(dir);
   return dir;
 }
 
@@ -1905,8 +1916,10 @@ await test("the accept log expands a tilde agent directory", async () => {
     process.env[homeKey] = home;
     process.env.PI_CODING_AGENT_DIR = "~/tilde-agent";
     process.chdir(working);
+    execFileSync(executable, ["setup", "pi"], { cwd: working, stdio: "ignore" });
+    const extension = readFileSync(join(home, "tilde-agent", "extensions", "amesh.ts"), "utf8");
     state = InboxSession();
-    instance = await PinnedInbox(state);
+    instance = await PinnedInbox(state, extension);
     await instance.handlers.get("session_start")({}, state.ctx);
     await waitCount(instance.sockets, 1, 2000);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
@@ -1928,8 +1941,51 @@ await test("the accept log expands a tilde agent directory", async () => {
   }
 });
 
+await test("the accept log follows the directory the extension was installed into", async () => {
+  const home = join(cwd, "installed-home");
+  mkdirSync(home, { recursive: true });
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const saved = { [homeKey]: process.env[homeKey], PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+  const installed = join(cwd, "installed-agent");
+  execFileSync(executable, ["setup", "pi"], {
+    env: { ...process.env, [homeKey]: home, PI_CODING_AGENT_DIR: installed },
+    stdio: "ignore",
+  });
+  const extension = readFileSync(join(installed, "extensions", "amesh.ts"), "utf8");
+  assert.ok(
+    extension.includes(`const agentDir = ${JSON.stringify(installed)};`),
+    "the install writes the directory it resolved",
+  );
+  let state, instance;
+  try {
+    /* the extension is loaded from the installed directory, so its log goes there whatever the
+    variable says now: a URL of the same directory, and an unrelated relative value */
+    for (const value of [`file://${installed}`, "relative-agent"]) {
+      process.env.PI_CODING_AGENT_DIR = value;
+      process.env[homeKey] = home;
+      state = InboxSession();
+      instance = await PinnedInbox(state, extension);
+      await instance.handlers.get("session_start")({}, state.ctx);
+      await waitCount(instance.sockets, 1, 2000);
+      fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
+      fire(instance.sockets[0], { type: "notify", message: `installed ${value}`, id: `evt-${value.length}` });
+      const file = InboxLogFile(installed, state.id);
+      assert.ok(existsSync(file), `the accept log belongs under the installed directory for ${value}`);
+      assert.ok(!existsSync(join(cwd, "relative-agent")), "nothing lands under a relative value");
+      await instance.handlers.get("session_shutdown")({}, state.ctx);
+      instance = undefined;
+    }
+  } finally {
+    if (instance) await instance.handlers.get("session_shutdown")({}, state.ctx);
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 await test("a record acknowledged before the crash is replayed from the accept log exactly once", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const first = await PinnedInbox(state);
   await first.handlers.get("session_start")({}, state.ctx);
@@ -1960,7 +2016,7 @@ await test("a record acknowledged before the crash is replayed from the accept l
 });
 
 await test("one record drained over HTTP and pushed over the socket is injected once", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const instance = await PinnedInbox(state);
   try {
@@ -1984,7 +2040,7 @@ await test("one record drained over HTTP and pushed over the socket is injected 
 });
 
 await test("a record for another session is held and injected when that session returns", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const a = InboxSession();
   const b = InboxSession();
   const instance = await PinnedInbox(a);
@@ -2006,7 +2062,7 @@ await test("a record for another session is held and injected when that session 
 });
 
 await test("a held ask past the retention window is closed with a failed ack", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const ask = SendInbox(state, "ask", "held ask");
   assert.equal(
@@ -2052,7 +2108,7 @@ await test("a held ask past the retention window is closed with a failed ack", a
 });
 
 await test("connect retries back off up to a cap instead of every second", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const probe = `
 export const delays = [];
 let retryPending = false;
@@ -2100,7 +2156,7 @@ function setTimeout(callback, delay, ...args) {
 });
 
 await test("a socket connect without an identity names it once", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const handlers = new Map();
   const missing = join(cwd, "missing-cwd-for-identity");
   const before = ameshLogs.length;
@@ -2140,7 +2196,7 @@ function writeSync(fd, text, ...rest) {
 }
 
 await test("a record whose log write fails is not acknowledged", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const hooks = await FailingWrite('"id":"evt-nolog"', false);
   const state = InboxSession();
   const instance = InboxInstance(state, false, hooks);
@@ -2207,7 +2263,7 @@ async function InboxWithExec(bin, state, failPrimer = false) {
 }
 
 await test("a torn tail does not swallow the record accepted after it", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const file = InboxLogFile(dir, state.id);
   mkdirSync(dirname(file), { recursive: true });
@@ -2232,7 +2288,7 @@ await test("a torn tail does not swallow the record accepted after it", async ()
 });
 
 await test("a new peer id writes its own log and keeps it across a restart", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const a = await InboxSessionAt(join(cwd, "pi-identity-a"));
   const b = await InboxSessionAt(join(cwd, "pi-identity-b"));
   assert.notEqual(a.id, b.id, "two folders are two peers");
@@ -2269,7 +2325,7 @@ await test("a new peer id writes its own log and keeps it across a restart", asy
 });
 
 await test("a session claimed before a crash stays that session's", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const a = InboxSession();
   const b = InboxSession();
   const first = await PinnedInbox(a);
@@ -2294,7 +2350,7 @@ await test("a session claimed before a crash stays that session's", async () => 
 });
 
 await test("an unknown peer puts the registration back", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const marker = join(cwd, `pi-exec-${process.pid}.marker`);
   writeFileSync(marker, "");
   const state = InboxSession();
@@ -2315,7 +2371,7 @@ await test("an unknown peer puts the registration back", async () => {
 });
 
 await test("a done row alone keeps its record out", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const file = InboxLogFile(dir, state.id);
   mkdirSync(dirname(file), { recursive: true });
@@ -2338,7 +2394,7 @@ await test("a done row alone keeps its record out", async () => {
 });
 
 await test("a stale staged file is never renamed into the log", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const file = InboxLogFile(dir, state.id);
   mkdirSync(dirname(file), { recursive: true });
@@ -2360,7 +2416,7 @@ await test("a stale staged file is never renamed into the log", async () => {
 });
 
 await test("a migration replaces the target by rename and keeps what it held", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const a = await InboxSessionAt(join(cwd, "pi-f2-rename-a"));
   const b = await InboxSessionAt(join(cwd, "pi-f2-rename-b"));
   const instance = await InboxWithExec(executable, a);
@@ -2387,7 +2443,7 @@ await test("a migration replaces the target by rename and keeps what it held", a
 });
 
 await test("a rewrite never leaves more done ids than the bound", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const file = InboxLogFile(dir, state.id);
   mkdirSync(dirname(file), { recursive: true });
@@ -2409,7 +2465,7 @@ await test("a rewrite never leaves more done ids than the bound", async () => {
 });
 
 await test("a claim that cannot be written leaves the record unbound", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const hooks = await FailingWrite('"t":"s"', true);
   const instance = InboxInstance(state, false, hooks);
@@ -2434,7 +2490,7 @@ await test("a claim that cannot be written leaves the record unbound", async () 
 });
 
 await test("a re-registration connects at once instead of waiting out the backoff", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   process.env.AMESH_CONNECT_BACKOFF_MS = "12000";
   process.env.AMESH_CONNECT_BACKOFF_MAX_MS = "12000";
   const state = InboxSession();
@@ -2461,7 +2517,7 @@ function OwnerSleep(ms) {
 }
 
 await test("a second log instance waits for the owner and replays after release", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const one = await PinnedInbox(state);
   let two;
@@ -2489,7 +2545,7 @@ await test("a second log instance waits for the owner and replays after release"
 });
 
 await test("a slow live owner keeps its log past the old stale timeout", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const one = await PinnedInbox(state);
   let two;
@@ -2510,7 +2566,7 @@ await test("a slow live owner keeps its log past the old stale timeout", async (
 });
 
 await test("an identity change waits for B ownership before writing as B", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const a = InboxSessionAt(join(cwd, "pi-owner-a"));
   const b = InboxSessionAt(join(cwd, "pi-owner-b"));
   let one;
@@ -2541,7 +2597,7 @@ await test("an identity change waits for B ownership before writing as B", async
 });
 
 await test("a failed accept recovers on its own while the hub remains healthy", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const hooks = await FailingWrite('"id":"evt-io-retry"', true);
   const instance = InboxInstance(state, false, hooks);
@@ -2579,7 +2635,7 @@ async function HubQueued(peer) {
 }
 
 await test("an HTTP inbox record leaves the hub only once its accept is on disk", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const hooks = await FailingWrite("held until accepted", true);
   const instance = InboxInstance(state, false, hooks);
@@ -2609,7 +2665,7 @@ await test("an HTTP inbox record leaves the hub only once its accept is on disk"
 });
 
 await test("a standby instance cannot erase the owner's durable claim", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const one = await PinnedInbox(state);
   let two;
@@ -2637,7 +2693,7 @@ await test("a standby instance cannot erase the owner's durable claim", async ()
 });
 
 await test("a failed owner helper keeps the socket closed and retries", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const state = InboxSession();
   const marker = join(cwd, `pi-owner-allow-${process.pid}`);
   const bin = WriteExecutable(join(cwd, `pi-owner-retry-${process.pid}.sh`),
@@ -2672,7 +2728,7 @@ await test("a failed owner helper keeps the socket closed and retries", async ()
 });
 
 await test("an in-flight connect rechecks ownership after an identity change", async () => {
-  InboxLog(cwd);
+  await InboxLog(cwd);
   const a = InboxSessionAt(join(cwd, "pi-connect-owner-a"));
   const b = InboxSessionAt(join(cwd, "pi-connect-owner-b"));
   const two = await PinnedInbox(b);
@@ -2700,7 +2756,7 @@ await test("an in-flight connect rechecks ownership after an identity change", a
 });
 
 await test("a log read failure retries before the log becomes authoritative", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = InboxSession();
   const file = InboxLogFile(dir, state.id);
   mkdirSync(dirname(file), { recursive: true });
@@ -3479,7 +3535,7 @@ await test("reinjection stops after three attempts and other messages still deli
 });
 
 await test("a replay whose journal was swept is checked against the session it was owed to", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = VerifySession();
   const first = VerifyInstance(state);
   let second = null;
@@ -3525,7 +3581,7 @@ await test("a replay whose journal was swept is checked against the session it w
 });
 
 await test("a replay is matched against the whole session file, in user messages only", async () => {
-  const dir = InboxLog(cwd);
+  const dir = await InboxLog(cwd);
   const state = VerifySession();
   const first = VerifyInstance(state);
   let second = null;

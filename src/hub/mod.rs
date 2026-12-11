@@ -2287,8 +2287,13 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     ));
-    if let Some(dir) = crate::cli::pi_inbox_dir(&app.state_path) {
-        let _ = PI_INBOX.set(dir);
+    match crate::cli::pi_inbox_dir(&app.state_path) {
+        Ok(Some(dir)) => {
+            let _ = PI_INBOX.set(dir);
+        }
+        Ok(None) => {}
+        /* a bad value stops the sweep, not the hub; say so rather than sweep nothing quietly */
+        Err(error) => eprintln!("amesh: not sweeping the pi inbox: {error}"),
     }
     let sweep_app = app.clone();
     tokio::spawn(async move {
