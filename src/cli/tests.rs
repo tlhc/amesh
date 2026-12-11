@@ -2767,3 +2767,253 @@ fn a_failed_replace_leaves_the_target_and_no_temporary_file() {
     assert_eq!(left, [std::ffi::OsString::from("server.js")]);
     assert!(kept);
 }
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink as config_test_symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as config_test_symlink;
+
+fn config_link_fixture() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("amesh-link-{}", uuid::Uuid::new_v4().simple()));
+    let first = dir.join("first");
+    let second = dir.join("second");
+    let target = dir.join("target");
+    fs::create_dir_all(&dir).unwrap();
+    (dir, first, second, target)
+}
+
+fn config_link_chain_case(absolute: bool, exists: bool) {
+    let (dir, first, second, target) = config_link_fixture();
+    let first_dest = if absolute {
+        second.clone()
+    } else {
+        PathBuf::from("second")
+    };
+    let second_dest = if absolute {
+        target.clone()
+    } else {
+        PathBuf::from("target")
+    };
+    if exists {
+        fs::write(&target, b"old").unwrap();
+    }
+    config_test_symlink(&first_dest, &first).unwrap();
+    config_test_symlink(&second_dest, &second).unwrap();
+    write_atomic(&first, b"new").unwrap();
+    assert_eq!(fs::read_link(&first).unwrap(), first_dest);
+    assert_eq!(fs::read_link(&second).unwrap(), second_dest);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn atomic_write_follows_relative_dangling_link_chain() {
+    config_link_chain_case(false, false);
+}
+#[test]
+fn atomic_write_follows_absolute_dangling_link_chain() {
+    config_link_chain_case(true, false);
+}
+#[test]
+fn atomic_write_follows_existing_link_chain() {
+    config_link_chain_case(false, true);
+}
+
+#[test]
+fn atomic_write_rejects_link_loop() {
+    let (dir, first, second, _) = config_link_fixture();
+    config_test_symlink("second", &first).unwrap();
+    config_test_symlink("first", &second).unwrap();
+    let error = write_atomic(&first, b"new").unwrap_err().to_string();
+    assert!(error.contains(&first.display().to_string()), "{error}");
+    assert_eq!(fs::read_link(&first).unwrap(), PathBuf::from("second"));
+    assert_eq!(fs::read_link(&second).unwrap(), PathBuf::from("first"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn atomic_write_rejects_long_link_chain() {
+    let (dir, first, _, _) = config_link_fixture();
+    config_test_symlink("0", &first).unwrap();
+    for i in 0..40 {
+        config_test_symlink((i + 1).to_string(), dir.join(i.to_string())).unwrap();
+    }
+    let error = write_atomic(&first, b"new").unwrap_err().to_string();
+    assert!(error.contains(&first.display().to_string()), "{error}");
+    for i in 0..40 {
+        assert_eq!(
+            fs::read_link(dir.join(i.to_string())).unwrap(),
+            PathBuf::from((i + 1).to_string())
+        );
+    }
+    assert_eq!(fs::read_link(&first).unwrap(), PathBuf::from("0"));
+    assert!(!dir.join("40").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn atomic_write_accepts_forty_file_links() {
+    let (dir, first, _, _) = config_link_fixture();
+    config_test_symlink("0", &first).unwrap();
+    for i in 0..39 {
+        config_test_symlink((i + 1).to_string(), dir.join(i.to_string())).unwrap();
+    }
+    write_atomic(&first, b"new").unwrap();
+    assert_eq!(fs::read(dir.join("39")).unwrap(), b"new");
+    assert_eq!(fs::read_link(first).unwrap(), PathBuf::from("0"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn multi_file_rollback_preserves_dangling_link_chain() {
+    let (dir, first, second, target) = config_link_fixture();
+    config_test_symlink("second", &first).unwrap();
+    config_test_symlink("target", &second).unwrap();
+    let result = write_together(&[
+        (first.clone(), b"new".to_vec()),
+        (target.join("bad"), b"bad".to_vec()),
+    ]);
+    assert!(result.is_err());
+    assert_eq!(fs::read_link(&first).unwrap(), PathBuf::from("second"));
+    assert_eq!(fs::read_link(&second).unwrap(), PathBuf::from("target"));
+    assert!(!target.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn atomic_write_failure_preserves_link_chain() {
+    let (dir, first, second, target) = config_link_fixture();
+    fs::write(&target, b"parent is a file").unwrap();
+    config_test_symlink("second", &first).unwrap();
+    config_test_symlink(Path::new("target").join("missing"), &second).unwrap();
+    assert!(write_atomic(&first, b"new").is_err());
+    assert_eq!(fs::read_link(&first).unwrap(), PathBuf::from("second"));
+    assert_eq!(
+        fs::read_link(&second).unwrap(),
+        PathBuf::from("target/missing")
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"parent is a file");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn atomic_write_through_directory_alias_case(dangling: bool) {
+    let (dir, _, _, _) = config_link_fixture();
+    let physical = dir.join("real");
+    let sub = physical.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let alias = dir.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sub, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&sub, &alias).unwrap();
+    let link = sub.join("link");
+    config_test_symlink(Path::new("..").join("target"), &link).unwrap();
+    fs::write(physical.join("target"), b"physical").unwrap();
+    fs::write(dir.join("target"), b"lexical").unwrap();
+    let via = alias.join("link");
+    let real = fs::canonicalize(&via).unwrap();
+    let before = fs::read(&real).unwrap();
+    let other = if before == b"physical" {
+        dir.join("target")
+    } else {
+        assert_eq!(before, b"lexical");
+        physical.join("target")
+    };
+    let other_before = fs::read(&other).unwrap();
+    if dangling {
+        fs::remove_file(&real).unwrap();
+    }
+    let result = write_atomic(&via, b"new");
+    let actual = fs::read(&real);
+    let other_after = fs::read(&other);
+    let read_via = fs::read(&via);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(actual.unwrap(), b"new");
+    assert_eq!(other_after.unwrap(), other_before);
+    assert_eq!(read_via.unwrap(), b"new");
+    assert!(fs::symlink_metadata(&alias)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    #[cfg(unix)]
+    fs::remove_file(alias).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(alias).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn atomic_write_through_directory_alias_existing() {
+    atomic_write_through_directory_alias_case(false);
+}
+
+#[test]
+fn atomic_write_through_directory_alias_dangling() {
+    atomic_write_through_directory_alias_case(true);
+}
+
+#[test]
+fn atomic_write_follows_alias_inside_relative_link_target() {
+    let (dir, _, _, _) = config_link_fixture();
+    let sub = dir.join("real/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let alias = dir.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sub, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&sub, &alias).unwrap();
+    let link = dir.join("link");
+    config_test_symlink(Path::new("alias").join("..").join("target"), &link).unwrap();
+    fs::write(dir.join("target"), b"lexical").unwrap();
+    fs::write(dir.join("real/target"), b"physical").unwrap();
+    let real = fs::canonicalize(&link).unwrap();
+    let other = if fs::read(&real).unwrap() == b"physical" {
+        dir.join("target")
+    } else {
+        dir.join("real/target")
+    };
+    let other_before = fs::read(&other).unwrap();
+    write_atomic(&link, b"new").unwrap();
+    assert_eq!(fs::read(&real).unwrap(), b"new");
+    assert_eq!(fs::read(&other).unwrap(), other_before);
+    #[cfg(unix)]
+    fs::remove_file(alias).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(alias).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_write_preserves_verbatim_relative_target() {
+    let (dir, _, _, _) = config_link_fixture();
+    let verbatim = fs::canonicalize(&dir).unwrap();
+    let odd = verbatim.join("target.");
+    let ordinary = verbatim.join("target");
+    fs::write(&odd, b"odd").unwrap();
+    fs::write(&ordinary, b"ordinary").unwrap();
+    let link = verbatim.join("link");
+    config_test_symlink("target.", &link).unwrap();
+    let real = fs::canonicalize(&link).unwrap();
+    let expected = fs::read(&real).unwrap();
+    let other = if expected == b"odd" {
+        ordinary
+    } else {
+        assert_eq!(expected, b"ordinary");
+        odd
+    };
+    let other_before = fs::read(&other).unwrap();
+    let result = write_atomic(&link, b"new");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fs::read(&real).unwrap(), b"new");
+    assert_eq!(fs::read(&other).unwrap(), other_before);
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_dir_all(verbatim).unwrap();
+}

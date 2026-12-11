@@ -3044,6 +3044,42 @@ fn setup_pi_creates_the_target_of_a_dangling_mcp_link() {
 }
 
 #[test]
+fn setup_claude_follows_a_dangling_two_link_chain() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.root.join(".claude/settings.json");
+    let second = sandbox.root.join("links/next.json");
+    let target = sandbox.root.join("target/settings.json");
+    fs::create_dir_all(first.parent().unwrap()).unwrap();
+    fs::create_dir_all(second.parent().unwrap()).unwrap();
+    symlink_file(Path::new("..").join("links").join("next.json"), &first).unwrap();
+    symlink_file(
+        Path::new("..").join("target").join("settings.json"),
+        &second,
+    )
+    .unwrap();
+    let setup = sandbox.run(
+        &[
+            "setup",
+            "claude-code",
+            "--home",
+            sandbox.root.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(setup.status.success(), "{setup:?}");
+    assert!(fs::symlink_metadata(&first)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::symlink_metadata(&second)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let written: Value = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+    assert!(written["hooks"].is_object());
+}
+
+#[test]
 fn setup_pi_disables_amesh_for_a_shared_mcp_config() {
     let sandbox = Sandbox::new();
     let root = sandbox.root.to_str().unwrap();

@@ -2460,16 +2460,39 @@ fn read_optional(path: &Path) -> Result<String> {
 
 /* the file a write to this path lands in: a symlinked config, as in a dotfiles checkout, is
 written through to its target, even a target that does not exist yet */
-fn written_path(path: &Path) -> PathBuf {
-    crate::sys::canonical(path).unwrap_or_else(|_| match fs::read_link(path) {
-        Ok(link) => path.parent().unwrap_or(Path::new("")).join(link),
-        Err(_) => path.to_path_buf(),
-    })
+fn written_path(path: &Path) -> Result<PathBuf> {
+    let mut resolved = path.to_path_buf();
+    for depth in 0..=40 {
+        match fs::symlink_metadata(&resolved) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if depth == 40 {
+                    return Err(format!("{}: too many symbolic links", path.display()).into());
+                }
+                let link = fs::read_link(&resolved)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                resolved = if link.is_absolute() {
+                    link
+                } else {
+                    let parent = resolved
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let parent = crate::sys::canonical(parent)
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    parent.join(link)
+                };
+            }
+            Ok(_) => return Ok(crate::sys::canonical(&resolved).unwrap_or(resolved)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(resolved),
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        }
+    }
+    unreachable!()
 }
 
 /* a file that exists keeps its mode, a new one is private */
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = written_path(path);
+    let path = written_path(path)?;
     let write = || -> io::Result<()> {
         let parent = path
             .parent()
@@ -2518,7 +2541,7 @@ fn write_together(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
             let restored = fs::read(path).is_ok_and(|now| now == *bytes)
                 && match held {
                     Some(held) => write_atomic(path, held).is_ok(),
-                    None => fs::remove_file(written_path(path)).is_ok(),
+                    None => written_path(path).is_ok_and(|target| fs::remove_file(target).is_ok()),
                 };
             if !restored {
                 left.push(path.display().to_string());
