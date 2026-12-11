@@ -29,7 +29,7 @@ struct History {
 struct Probe {
     sandbox: Sandbox,
     home: PathBuf,
-    requests: mpsc::Receiver<String>,
+    requests: Captured,
     history: Arc<Mutex<History>>,
     connections: Arc<AtomicUsize>,
     _drainer: KillChild,
@@ -1038,7 +1038,7 @@ fn replay_after_first_beat(
     driver: AppDriver,
     run: impl FnOnce(
         tokio::sync::mpsc::UnboundedSender<Value>,
-        mpsc::Receiver<String>,
+        Captured,
         mpsc::Receiver<Value>,
         &mut Child,
     ),
@@ -1054,7 +1054,7 @@ fn replay_with_ask_state(
     driver: AppDriver,
     run: impl FnOnce(
         tokio::sync::mpsc::UnboundedSender<Value>,
-        mpsc::Receiver<String>,
+        Captured,
         mpsc::Receiver<Value>,
         &mut Child,
     ),

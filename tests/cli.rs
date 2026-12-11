@@ -6697,14 +6697,21 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
     let stored = Arc::new(Mutex::new(Vec::new()));
     let server_cwd = cwd.clone();
     let server_sock = sock.clone();
-    std::thread::spawn(move || {
+    /* the guard joins the listener at the end of the test: dropping the sender breaks the
+    accept loop and the join waits for it, so teardown is over before the sandbox goes */
+    let (stop, mut shut) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             fs::create_dir_all(server_sock.parent().unwrap()).unwrap();
             let _ = fs::remove_file(&server_sock);
             let listener = AsyncCodexListener::bind(&server_sock).unwrap();
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let accepted = tokio::select! {
+                    _ = &mut shut => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((stream, _)) = accepted else {
                     continue;
                 };
                 let stored = stored.clone();
@@ -6766,6 +6773,10 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
             }
         });
     });
+    let _server = CaptureDriver {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
     let sock_deadline = Instant::now() + Duration::from_secs(2);
     while !sock.exists() {
         assert!(
@@ -7721,13 +7732,20 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
     let stored = Arc::new(Mutex::new(Vec::new()));
     let cwd = sandbox.root.clone();
     let server_sock = sock.clone();
-    std::thread::spawn(move || {
+    /* the guard joins the listener at the end of the test: dropping the sender breaks the
+    accept loop and the join waits for it, so teardown is over before the sandbox goes */
+    let (stop, mut shut) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             fs::create_dir_all(server_sock.parent().unwrap()).unwrap();
             let listener = AsyncCodexListener::bind(&server_sock).unwrap();
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let accepted = tokio::select! {
+                    _ = &mut shut => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((stream, _)) = accepted else {
                     continue;
                 };
                 let stored = stored.clone();
@@ -7781,6 +7799,10 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
             }
         });
     });
+    let _server = CaptureDriver {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
     let mut child = KillChild(Some(
         sandbox
             .command()
@@ -8813,9 +8835,7 @@ for the hub to prune A's row, which owes nothing, and comes back to a name nobod
 thread env names B, an idle thread, so it has somewhere to flush that nobody confirmed */
 /* SIGSTOP/SIGCONT fixture */
 #[cfg(unix)]
-fn pruned_while_away(
-    busy: Arc<std::sync::Mutex<Vec<String>>>,
-) -> (Sandbox, KillChild, std::sync::mpsc::Receiver<String>) {
+fn pruned_while_away(busy: Arc<std::sync::Mutex<Vec<String>>>) -> (Sandbox, KillChild, Captured) {
     let mut sandbox = Sandbox::new();
     let pinprune = sandbox.id("pinprune");
     sandbox.start();
@@ -10947,10 +10967,37 @@ fn fake_app_server(sandbox: &Sandbox) -> (AcceptCounter, PathBuf) {
     (counter, home)
 }
 
+/* every capture fixture owns a listener thread and its runtime; they end when the receiver
+does, so a suite that builds hundreds of them keeps one listener alive at a time */
+struct CaptureDriver {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CaptureDriver {
+    fn drop(&mut self) {
+        let _ = self.stop.take().map(|stop| stop.send(()));
+        let _ = self.thread.take().map(|thread| thread.join());
+    }
+}
+
+struct Captured {
+    lines: std::sync::mpsc::Receiver<String>,
+    _driver: CaptureDriver,
+}
+
+impl std::ops::Deref for Captured {
+    type Target = std::sync::mpsc::Receiver<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lines
+    }
+}
+
 /* a fake App Server that finishes the websocket handshake and answers the rpc calls
 app_connect and app_inject make, so a test can observe the injected message itself rather
 than only the fact that something dialled the socket */
-fn app_server_capture(home: &Path) -> std::sync::mpsc::Receiver<String> {
+fn app_server_capture(home: &Path) -> Captured {
     app_server_capture_threads(home, &["thread-1"], &[])
 }
 
@@ -10964,11 +11011,7 @@ fn turn_text(raw: &str) -> String {
 }
 
 /* as app_server_capture, with the threads it reports loaded and those it reports busy */
-fn app_server_capture_threads(
-    home: &Path,
-    loaded: &[&str],
-    busy: &[&str],
-) -> std::sync::mpsc::Receiver<String> {
+fn app_server_capture_threads(home: &Path, loaded: &[&str], busy: &[&str]) -> Captured {
     let busy = busy.iter().map(|id| id.to_string()).collect();
     app_server_capture_with(
         home,
@@ -10987,8 +11030,25 @@ fn app_server_capture_with(
     busy: Arc<std::sync::Mutex<Vec<String>>>,
     reads: Option<Arc<AtomicUsize>>,
     starts: Option<Arc<std::sync::Mutex<Vec<Instant>>>>,
-) -> std::sync::mpsc::Receiver<String> {
+) -> Captured {
     app_server_capture_driver(home, loaded, busy, reads, starts, None)
+}
+
+/* the capture owns the busy set it was handed: the listener thread and its runtime hold the
+only other references, so a Weak shows whether they ended with the lines they feed */
+#[test]
+fn capture_drivers_end_with_the_lines_they_feed() {
+    let sandbox = Sandbox::new();
+    let busy = Arc::new(Mutex::new(Vec::new()));
+    let spent = Arc::downgrade(&busy);
+    let capture =
+        app_server_capture_with(&sandbox.root.join("cap"), &["thread-1"], busy, None, None);
+    assert!(spent.upgrade().is_some(), "the capture holds the busy set");
+    drop(capture);
+    assert!(
+        spent.upgrade().is_none(),
+        "the capture ends with the lines it feeds"
+    );
 }
 
 type AppDriver = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
@@ -11000,7 +11060,7 @@ fn app_server_capture_driver(
     reads: Option<Arc<AtomicUsize>>,
     starts: Option<Arc<Mutex<Vec<Instant>>>>,
     driver: Option<AppDriver>,
-) -> std::sync::mpsc::Receiver<String> {
+) -> Captured {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as AppMessage;
     let path = home.join("app-server-control/app-server-control.sock");
@@ -11012,12 +11072,20 @@ fn app_server_capture_driver(
     listener.set_nonblocking(true).unwrap();
     let loaded: Vec<String> = loaded.iter().map(|id| id.to_string()).collect();
     let stored = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    std::thread::spawn(move || {
+    let (stop, mut shut) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             let listener = AsyncCodexListener::from_std(listener).unwrap();
             /* a drainer dials again each time it looks its thread up */
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut shut => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
                 let (tx, loaded, busy, reads, starts) = (
                     tx.clone(),
                     loaded.clone(),
@@ -11175,7 +11243,13 @@ fn app_server_capture_driver(
             }
         });
     });
-    rx
+    Captured {
+        lines: rx,
+        _driver: CaptureDriver {
+            stop: Some(stop),
+            thread: Some(thread),
+        },
+    }
 }
 
 /* a drainer holds what it gets until a session owns the name, so the row names one the way
