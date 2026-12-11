@@ -1109,7 +1109,8 @@ fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
     let Ok(raw) = String::from_utf8(bytes) else {
         return Ok(None);
     };
-    let raw = raw.trim();
+    /* git ends the path with a line feed: any other whitespace at its ends belongs to the name */
+    let raw = raw.strip_suffix('\n').unwrap_or(&raw);
     if raw.is_empty() {
         return Ok(None);
     }

@@ -3571,6 +3571,55 @@ fn hook_git_init_keeps_the_directory_circle() {
             .clone()
     };
     assert_eq!(circle_of("after"), circle_of("before"));
+    /* peers, jobs and knowledge are stored under this value: it must not move */
+    use sha2::Digest;
+    let root = fs::canonicalize(&sandbox.root).unwrap();
+    let hex = format!(
+        "{:x}",
+        sha2::Sha256::digest(root.to_str().unwrap().as_bytes())
+    );
+    assert_eq!(circle_of("after"), format!("project-{}", &hex[..12]));
+}
+
+/* GIT_DIR names the repository as the user wrote it: with a space in front it is another
+directory than the same name without one */
+#[test]
+fn hook_circle_keeps_whitespace_at_the_ends_of_the_git_directory() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let circle_of = |id: &str, git_dir: &str| {
+        let status = Command::new("git")
+            .current_dir(&sandbox.root)
+            .args(["init", "-q", "--bare", git_dir])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init {git_dir:?}");
+        let out = sandbox.run_text(
+            &["hook", "session", "--backend", "pi", "--peer-id", id],
+            &json!({"session_id": id, "cwd": &sandbox.root}).to_string(),
+            &[("GIT_DIR", git_dir)],
+        );
+        assert!(
+            out.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sandbox
+            .json(&["peer", "list"], None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["peer_id"] == id)
+            .unwrap()["circle"]
+            .clone()
+    };
+    let plain = circle_of("plain", "x.git");
+    assert_ne!(plain, circle_of("leading", " x.git"));
+    /* Win32 keeps no name that ends in a space or holds a control character */
+    #[cfg(unix)]
+    for (id, name) in [("trailing", "x.git "), ("carriage-return", "x.git\r")] {
+        assert_ne!(plain, circle_of(id, name), "{name:?}");
+    }
 }
 
 #[test]
