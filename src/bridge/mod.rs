@@ -93,11 +93,7 @@ pub fn inject_params(thread_id: &str, text: &str, active_turn: Option<&str>) -> 
 }
 
 pub fn app_server_socket() -> PathBuf {
-    let root = std::env::var("CODEX_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs_home().join(".codex"));
+    let root = crate::sys::path_env("CODEX_HOME").unwrap_or_else(|| dirs_home().join(".codex"));
     root.join("app-server-control")
         .join("app-server-control.sock")
 }
@@ -111,6 +107,13 @@ pub fn app_server_socket_error(path: &Path) -> Option<String> {
             path.display()
         )
     })
+}
+
+pub(crate) fn check_codex_home() -> Result<()> {
+    if let Some(path) = crate::sys::path_env("CODEX_HOME") {
+        crate::sys::path_text(&path, "CODEX_HOME")?;
+    }
+    Ok(())
 }
 
 /* the account's home as Codex finds it for its own directory */
@@ -129,11 +132,14 @@ fn parse_flag(args: &[String], name: &str) -> Option<String> {
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
+    check_codex_home()?;
     let peer_id = parse_flag(args, "peer-id").ok_or("bridge requires --peer-id")?;
     let thread_id = parse_flag(args, "thread-id").ok_or("bridge requires --thread-id")?;
     let name = parse_flag(args, "name").unwrap_or_else(|| peer_id.clone());
-    let path = parse_flag(args, "path")
-        .unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string());
+    let path = match parse_flag(args, "path") {
+        Some(path) => path,
+        None => crate::sys::path_text(&std::env::current_dir()?, "cwd")?.to_owned(),
+    };
     let circle = match parse_flag(args, "circle") {
         Some(circle) => circle,
         None => crate::cli::project_circle(Path::new(&path))?,

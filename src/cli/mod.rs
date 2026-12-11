@@ -148,8 +148,86 @@ pub(crate) fn help_text() -> String {
     .replace("{ttl_max}", &crate::hub::knowledge::TTL_MAX.to_string())
 }
 
+/* Native argv paths are --home, --cwd, peer attach and hook hold. */
+enum NativeArg {
+    Home(PathBuf),
+    Cwd(PathBuf),
+    Attach(PathBuf),
+    Hold(PathBuf),
+}
+
+pub(crate) fn native_arg_label<'a>(
+    arg: &'a std::ffi::OsStr,
+    previous: Option<&'a str>,
+    fallback: &'a str,
+) -> &'a str {
+    arg.as_encoded_bytes()
+        .split(|byte| *byte == b'=')
+        .next()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|name| name.starts_with("--"))
+        .or_else(|| previous.filter(|name| name.starts_with("--")))
+        .unwrap_or(fallback)
+}
+
+fn native_args() -> Result<(Vec<String>, Option<NativeArg>)> {
+    let mut args = Vec::<String>::new();
+    let mut native = None;
+    let mut options = true;
+    for arg in std::env::args_os().skip(1) {
+        let home_command = args.first().is_some_and(|command| {
+            matches!(command.as_str(), "setup" | "doctor" | "gc" | "uninstall")
+        });
+        let cwd_command = args.first().is_some_and(|command| command == "peer")
+            && args.get(1).is_some_and(|command| command == "list");
+        if let Some(text) = arg.to_str() {
+            options &= text != "--";
+            args.push(text.to_owned());
+        } else if home_command && options && args.last().is_some_and(|text| text == "--home") {
+            native = Some(NativeArg::Home(PathBuf::from(arg)));
+            args.push(".".into());
+        } else if cwd_command && options && args.last().is_some_and(|text| text == "--cwd") {
+            native = Some(NativeArg::Cwd(PathBuf::from(arg)));
+            args.push(".".into());
+        } else if options
+            && ((home_command && arg.as_encoded_bytes().starts_with(b"--home="))
+                || (cwd_command && arg.as_encoded_bytes().starts_with(b"--cwd=")))
+        {
+            /* SAFETY: the ASCII prefix ends at a valid boundary in the encoded OS string. */
+            let prefix = if home_command { "--home=" } else { "--cwd=" };
+            let path = unsafe {
+                std::ffi::OsString::from_encoded_bytes_unchecked(
+                    arg.as_encoded_bytes()[prefix.len()..].to_vec(),
+                )
+            };
+            native = Some(if home_command {
+                NativeArg::Home(PathBuf::from(path))
+            } else {
+                NativeArg::Cwd(PathBuf::from(path))
+            });
+            args.push(format!("{prefix}."));
+        } else if args == ["peer", "attach"] || args == ["peer", "attach", "--"] {
+            native = Some(NativeArg::Attach(PathBuf::from(arg)));
+            args.push(".".into());
+        } else if args == ["hook", "hold"] {
+            native = Some(NativeArg::Hold(PathBuf::from(arg)));
+            args.push(".".into());
+        } else {
+            let name = native_arg_label(&arg, args.last().map(String::as_str), "argument");
+            return Err(format!("{name} is not valid UTF-8").into());
+        }
+    }
+    Ok((args, native))
+}
+
 pub fn run() -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (args, native) = match native_args() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("amesh: {error}");
+            return Some(1);
+        }
+    };
     if args.is_empty() {
         println!("{}", help_text());
         return Some(0);
@@ -157,7 +235,7 @@ pub fn run() -> Option<i32> {
     if args == ["serve"] {
         return None;
     }
-    let result = dispatch(&args);
+    let result = dispatch(&args, native.as_ref());
     Some(match result {
         Ok(()) => 0,
         Err(error) => {
@@ -167,7 +245,11 @@ pub fn run() -> Option<i32> {
     })
 }
 
-fn dispatch(args: &[String]) -> Result<()> {
+fn dispatch(args: &[String], native: Option<&NativeArg>) -> Result<()> {
+    let native_home = match native {
+        Some(NativeArg::Home(path)) => Some(path.as_path()),
+        _ => None,
+    };
     if args == ["--version"] || args == ["-V"] {
         println!("amesh {}", crate::VERSION);
         return Ok(());
@@ -196,22 +278,33 @@ fn dispatch(args: &[String]) -> Result<()> {
             return Ok(());
         }
         "status" if args.len() == 1 => status()?,
-        "doctor" => doctor(&Args::parse(&args[1..], &["home"])?)?,
-        "gc" => gc(&Args::parse(
+        "doctor" => doctor(&Args::parse_home(&args[1..], &["home"], native_home)?)?,
+        "gc" => gc(&Args::parse_home(
             &args[1..],
             &["home", "apply", "attachments-days"],
+            native_home,
         )?)?,
-        "setup" => return setup(&Args::parse(&args[1..], &["home", "peer-id", "from"])?),
-        "uninstall" => uninstall(&Args::parse(&args[1..], &["home", "apply"])?)?,
+        "setup" => {
+            return setup(&Args::parse_home(
+                &args[1..],
+                &["home", "peer-id", "from"],
+                native_home,
+            )?)
+        }
+        "uninstall" => uninstall(&Args::parse_home(
+            &args[1..],
+            &["home", "apply"],
+            native_home,
+        )?)?,
         "peer" if args.get(1).is_some_and(|command| command == "asks") => {
             return peer_asks(&args[2..])
         }
-        "peer" => peer(&args[1..])?,
+        "peer" => peer(&args[1..], native)?,
         "jobs" => jobs(&args[1..])?,
         "schedule" => schedule(&args[1..])?,
         "knowledge" => knowledge(&args[1..])?,
         "hook" => {
-            return match hook(&args[1..]) {
+            return match hook(&args[1..], native) {
                 Err(error) if is_transport_error(error.as_ref()) => Ok(()),
                 result => result,
             }
@@ -243,9 +336,15 @@ fn dispatch(args: &[String]) -> Result<()> {
 struct Args {
     pos: Vec<String>,
     flags: HashMap<String, String>,
+    native_home: Option<PathBuf>,
 }
 
 impl Args {
+    fn parse_home(args: &[String], allowed: &[&str], native_home: Option<&Path>) -> Result<Self> {
+        let mut parsed = Self::parse(args, allowed)?;
+        parsed.native_home = native_home.map(Path::to_path_buf);
+        Ok(parsed)
+    }
     fn parse(args: &[String], allowed: &[&str]) -> Result<Self> {
         Self::parse_with(args, allowed, false)
     }
@@ -259,6 +358,7 @@ impl Args {
         let mut parsed = Self {
             pos: Vec::new(),
             flags: HashMap::new(),
+            native_home: None,
         };
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -338,15 +438,7 @@ fn local_spawn_bind(addr: SocketAddr) -> bool {
 }
 
 pub(crate) fn state_file() -> PathBuf {
-    let raw = if let Ok(path) = std::env::var("AMESH_STATE") {
-        if path.is_empty() {
-            default_state_file()
-        } else {
-            PathBuf::from(path)
-        }
-    } else {
-        default_state_file()
-    };
+    let raw = crate::sys::path_env("AMESH_STATE").unwrap_or_else(default_state_file);
     let path = if raw.is_absolute() {
         raw
     } else {
@@ -471,14 +563,18 @@ fn ensure_daemon_ready(wait_occupied: bool) -> Result<bool> {
 fn mcp(raw: &[String]) -> Result<()> {
     let args = Args::parse(raw, &["peer-id"])?;
     args.count(0, 0)?;
-    ensure_daemon();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("peer"));
+    crate::sys::path_text(&cwd, "cwd")?;
     let backend = std::env::var("AMESH_BACKEND")
         .ok()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| "mcp".into());
     let known_backend = Backend::parse(&backend);
+    if known_backend == Some(Backend::Codex) {
+        crate::bridge::check_codex_home()?;
+    }
+    ensure_daemon();
     let backend = known_backend.map(Backend::as_str).unwrap_or(&backend);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("peer"));
     let claimed = claimed_peer_id(&args);
     let derived = derived_peer_id(&cwd, backend);
     let deferred = known_backend == Some(Backend::Codex);
@@ -1106,9 +1202,17 @@ fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
         Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout()),
     };
-    let Ok(raw) = String::from_utf8(bytes) else {
-        return Ok(None);
-    };
+    let raw = String::from_utf8(bytes).map_err(|error| {
+        let bytes = error.as_bytes();
+        let root = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "project root b\"{}\" is not valid Unicode (UTF-8)",
+                root.escape_ascii()
+            ),
+        )
+    })?;
     /* git ends the path with a line feed: any other whitespace at its ends belongs to the name */
     let raw = raw.strip_suffix('\n').unwrap_or(&raw);
     if raw.is_empty() {
@@ -1132,7 +1236,17 @@ pub(crate) fn project_circle(path: &Path) -> io::Result<String> {
         Some(dir) => dir,
         None => crate::sys::canonical(path).unwrap_or_else(|_| path.to_path_buf()),
     };
-    let hex = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    project_circle_root(&root)
+}
+
+fn project_circle_root(root: &Path) -> io::Result<String> {
+    let text = root.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("project root {root:?} is not valid Unicode (UTF-8)"),
+        )
+    })?;
+    let hex = format!("{:x}", Sha256::digest(text.as_bytes()));
     Ok(format!("project-{}", &hex[..12]))
 }
 
@@ -1175,7 +1289,7 @@ fn peer_allowed(command: &str) -> Result<&'static [&'static str]> {
     })
 }
 
-fn peer(raw: &[String]) -> Result<Value> {
+fn peer(raw: &[String], native: Option<&NativeArg>) -> Result<Value> {
     let command = raw
         .first()
         .map(String::as_str)
@@ -1188,25 +1302,33 @@ fn peer(raw: &[String]) -> Result<Value> {
     match command {
         "list" => {
             args.count(0, 0)?;
-            let peers = request("GET", "/peers", None)?;
             let circle = if let Some(name) = args.flags.get("circle") {
-                name.clone()
+                Some(name.clone())
             } else if let Some(cwd) = args.flags.get("cwd") {
-                project_circle(&PathBuf::from(cwd))?
+                let cwd = match native {
+                    Some(NativeArg::Cwd(path)) => path.as_path(),
+                    _ => Path::new(cwd),
+                };
+                Some(project_circle(cwd)?)
             } else {
-                return Ok(peers);
+                None
             };
-            filter_peers(peers, &circle)
+            let peers = request("GET", "/peers", None)?;
+            match circle {
+                Some(circle) => filter_peers(peers, &circle),
+                None => Ok(peers),
+            }
         }
         "register" => {
             args.count(0, 0)?;
             let cwd = std::env::current_dir()?;
             let path = args.flags.get("path").map(PathBuf::from).unwrap_or(cwd);
+            let path_text = crate::sys::path_text(&path, "cwd / --path")?;
             let circle = match args.flags.get("circle") {
                 Some(circle) => circle.clone(),
                 None => project_circle(&path)?,
             };
-            let mut body = json!({"path": &path, "backend": "pi", "circle": circle});
+            let mut body = json!({"path": path_text, "backend": "pi", "circle": circle});
             args.copy(&mut body);
             request("POST", "/peers", Some(body))
         }
@@ -1321,7 +1443,10 @@ fn peer(raw: &[String]) -> Result<Value> {
         }
         "attach" => {
             args.count(1, 1)?;
-            let path = Path::new(&args.pos[0]);
+            let path = match native {
+                Some(NativeArg::Attach(path)) => path.as_path(),
+                _ => Path::new(&args.pos[0]),
+            };
             let metadata = fs::metadata(path)?;
             if !metadata.is_file() {
                 return Err("attach requires a regular file".into());
@@ -1330,10 +1455,8 @@ fn peer(raw: &[String]) -> Result<Value> {
             if metadata.len() > cap {
                 return Err("max 10MB".into());
             }
-            let filename = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("attach requires a filename")?;
+            let filename = path.file_name().ok_or("attach requires a filename")?;
+            let filename = crate::sys::path_text(Path::new(filename), "attach filename")?;
             /* one byte past the cap tells a file that grew after the check */
             let mut content = Vec::new();
             fs::File::open(path)?
@@ -1800,21 +1923,19 @@ fn format_peers_with_delivery(peers: &[Value], detail: bool) -> String {
 
 fn home(args: &Args) -> Result<PathBuf> {
     let path = args
-        .flags
-        .get("home")
-        .cloned()
-        .or_else(|| crate::sys::home_dir()?.into_os_string().into_string().ok())
+        .native_home
+        .clone()
+        .or_else(|| args.flags.get("home").map(PathBuf::from))
+        .or_else(crate::sys::home_dir)
         .ok_or("HOME is unset; supply --home")?;
-    Ok(crate::sys::canonical(PathBuf::from(path))?)
+    Ok(crate::sys::canonical(path)?)
 }
 
 fn configured_profile(args: &Args, key: &str) -> Option<PathBuf> {
     if args.flags.contains_key("home") {
         return None;
     }
-    std::env::var_os(key)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    crate::sys::path_env(key)
 }
 
 /* Codex's directory while CODEX_HOME is unset, spelled as Codex spells it in its trust keys:
@@ -1942,14 +2063,16 @@ fn pi_agent_dir_from(raw: &std::ffi::OsStr, root: &Path) -> Result<PathBuf> {
 
 fn opencode_dir(args: &Args, root: &Path) -> Result<PathBuf> {
     if args.flags.contains_key("home") {
-        return Ok(root.join(".config/opencode"));
+        let path = root.join(".config/opencode");
+        crate::sys::path_text(&path, "--home")?;
+        return Ok(path);
     }
     for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"] {
-        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            let path = PathBuf::from(value);
+        if let Some(path) = crate::sys::path_env(key) {
             if !path.is_absolute() {
                 return Err(format!("{key} must be an absolute path").into());
             }
+            crate::sys::path_text(&path, key)?;
             return Ok(if key == "XDG_CONFIG_HOME" {
                 path.join("opencode")
             } else {
@@ -1957,7 +2080,9 @@ fn opencode_dir(args: &Args, root: &Path) -> Result<PathBuf> {
             });
         }
     }
-    Ok(root.join(".config/opencode"))
+    let path = root.join(".config/opencode");
+    crate::sys::path_text(&path, "HOME")?;
+    Ok(path)
 }
 
 fn validate_host_paths<'a>(
@@ -1965,6 +2090,22 @@ fn validate_host_paths<'a>(
     root: &Path,
     mut runtimes: &'a [Backend],
 ) -> Result<&'a [Backend]> {
+    let home_name = if args.flags.contains_key("home") {
+        "--home"
+    } else {
+        "HOME"
+    };
+    if let Some(path) = &args.native_home {
+        crate::sys::path_text(path, "--home")?;
+    } else if !args.flags.contains_key("home")
+        && (runtimes.contains(&Backend::Pi)
+            || runtimes.contains(&Backend::ClaudeCode)
+            || runtimes.contains(&Backend::OpenCode))
+    {
+        if let Some(path) = crate::sys::home_dir() {
+            crate::sys::path_text(&path, "HOME")?;
+        }
+    }
     if runtimes.contains(&Backend::Pi) {
         match (pi_agent_dir(args, root), runtimes) {
             (Err(error), [Backend::Pi, rest @ ..]) if args.pos.is_empty() => {
@@ -1972,9 +2113,32 @@ fn validate_host_paths<'a>(
                 runtimes = rest;
             }
             (dir, _) => {
-                dir?;
+                crate::sys::path_text(&dir?, home_name)?;
             }
         }
+    }
+    if runtimes.contains(&Backend::ClaudeCode) {
+        let (hooks, _) = claude_profile(args, root);
+        let name = if configured_profile(args, "CLAUDE_CONFIG_DIR").is_some() {
+            "CLAUDE_CONFIG_DIR"
+        } else {
+            home_name
+        };
+        crate::sys::path_text(&hooks, name)?;
+    }
+    if runtimes.contains(&Backend::Codex) {
+        if let Some(path) = configured_profile(args, "CODEX_HOME") {
+            crate::sys::path_text(&path, "CODEX_HOME")?;
+        }
+        let name = if configured_profile(args, "CODEX_HOME").is_some() {
+            "CODEX_HOME"
+        } else {
+            home_name
+        };
+        crate::sys::path_text(&codex_profile(args, root), name)?;
+    }
+    if runtimes.contains(&Backend::OpenCode) {
+        opencode_dir(args, root)?;
     }
     Ok(runtimes)
 }
@@ -1983,22 +2147,38 @@ fn doctor(args: &Args) -> Result<Value> {
     args.count(0, 0)?;
     let root = home(args)?;
     let pi_agent = pi_agent_dir(args, &root)?;
-    let mut output = status()
-        .unwrap_or_else(|error| json!({"daemon": {"ok": false, "error": error.to_string()}}));
-    output["curl"] = json!(crate::sys::on_path("curl"));
-    let mut state = std::env::var("AMESH_STATE")
-        .ok()
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".amesh").join("state.db"));
+    validate_host_paths(
+        args,
+        &root,
+        &[Backend::ClaudeCode, Backend::Codex, Backend::OpenCode],
+    )?;
+    let pi_path = pi_agent.join("extensions/amesh.ts");
+    let mut pi_source = fs::read_to_string(&pi_path).ok();
+    if pi_source
+        .as_deref()
+        .is_some_and(|source| source.contains(AMESH_PI_HOOK_MARK))
+    {
+        crate::sys::path_text(&pi_path, "Pi extension path")?;
+    }
+
+    let (mut state, state_name) = match crate::sys::path_env("AMESH_STATE") {
+        Some(path) => (path, "AMESH_STATE"),
+        None => (root.join(".amesh").join("state.db"), "HOME / --home"),
+    };
     if state.extension().and_then(|ext| ext.to_str()) == Some("json") {
         state.set_extension("db");
     }
-    output["state"] = json!({"path": state, "ok": state.is_file()});
+    let state_text = crate::sys::path_text(&state, state_name)?;
+    let socket = crate::bridge::app_server_socket();
+    let socket_text = crate::sys::path_text(&socket, "CODEX_HOME / App Server socket")?;
+    let mut output = status()
+        .unwrap_or_else(|error| json!({"daemon": {"ok": false, "error": error.to_string()}}));
+    output["curl"] = json!(crate::sys::on_path("curl"));
+    output["state"] = json!({"path": state_text, "ok": state.is_file()});
     let (claude_hooks, claude_mcp) = claude_profile(args, &root);
     let codex = codex_profile(args, &root);
     for (backend, binary, path) in [
-        (Backend::Pi, "pi", pi_agent.join("extensions/amesh.ts")),
+        (Backend::Pi, "pi", pi_path),
         (Backend::ClaudeCode, "claude", claude_hooks),
         (Backend::Codex, "codex", codex.join("hooks.json")),
         (
@@ -2007,7 +2187,11 @@ fn doctor(args: &Args) -> Result<Value> {
             opencode_dir(args, &root)?.join("plugins/amesh/server.js"),
         ),
     ] {
-        let source = fs::read_to_string(&path).ok();
+        let source = if backend == Backend::Pi {
+            pi_source.take()
+        } else {
+            fs::read_to_string(&path).ok()
+        };
         let installed = source.as_deref().is_some_and(|text| {
             if backend == Backend::Pi {
                 return text.contains(AMESH_PI_HOOK_MARK);
@@ -2051,7 +2235,8 @@ fn doctor(args: &Args) -> Result<Value> {
                     .as_deref()
                     .map(|build| build != crate::hub::pi_extension_build())
             };
-            let mut extension = json!({"path": path, "executable": executable, "stale": stale});
+            let mut extension = json!({"path": crate::sys::path_text(&path, "Pi extension path")?, "executable": executable, "stale": stale});
+
             let same = executable.as_deref().is_some_and(|name| {
                 Path::new(name).is_absolute()
                     && crate::sys::canonical(name)
@@ -2073,9 +2258,8 @@ fn doctor(args: &Args) -> Result<Value> {
                     if args.flags.contains_key("home") {
                         refresh.extend([
                             "--home".into(),
-                            crate::sys::unprefixed(root.clone())
-                                .to_string_lossy()
-                                .into_owned(),
+                            crate::sys::path_text(&crate::sys::unprefixed(root.clone()), "--home")?
+                                .to_owned(),
                         ]);
                     }
                     if let Some(peer) = peer {
@@ -2088,10 +2272,9 @@ fn doctor(args: &Args) -> Result<Value> {
             runtime["extension"] = extension;
         }
         if backend == Backend::Codex {
-            let socket = crate::bridge::app_server_socket();
             let error = crate::bridge::app_server_socket_error(&socket);
             runtime["app_server_socket"] = json!({
-                "path": socket.display().to_string(), "ok": error.is_none(), "error": error
+                "path": socket_text, "ok": error.is_none(), "error": error
             });
             let mcp = read_optional(&codex.join("config.toml"))
                 .ok()
@@ -2107,7 +2290,7 @@ fn doctor(args: &Args) -> Result<Value> {
             runtime["mcp_installed"] = json!(claude_mcp_installed(&claude_mcp));
         }
         if backend == Backend::OpenCode {
-            runtime["path"] = json!(path);
+            runtime["path"] = json!(crate::sys::path_text(&path, "OpenCode plugin path")?);
             runtime["version"] = (move || -> io::Result<std::process::Output> {
                 let mut child = crate::sys::program("opencode")
                     .arg("--version")
@@ -2230,7 +2413,7 @@ pub(crate) fn gc_candidates(
     for entry in entries.chain(scoped).flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        let name = name.to_string_lossy();
+        let Some(name) = name.to_str() else { continue };
         if name.starts_with("state.db") {
             continue;
         }
@@ -2272,7 +2455,7 @@ pub(crate) fn gc_candidates(
             }
             continue;
         }
-        let Some(peer) = runtime_file_peer(&name) else {
+        let Some(peer) = runtime_file_peer(name) else {
             continue;
         };
         if path.parent() != Some(runtime.as_path()) {
@@ -2368,8 +2551,19 @@ pub(crate) fn sweep_pi_inbox(dir: &Path, apply: bool) -> PiInboxSweep {
         return sweep;
     };
     let mut names = Vec::new();
+    let mut invalid_name = false;
     for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
+        let file = match entry.file_name().into_string() {
+            Ok(file) => file,
+            Err(_) => {
+                invalid_name = true;
+                sweep.kept.push((
+                    "non-UTF-8 entry".into(),
+                    "error: inbox filename is not valid UTF-8".into(),
+                ));
+                continue;
+            }
+        };
         match [".jsonl.owner", ".jsonl.tmp", ".jsonl"]
             .iter()
             .find_map(|suffix| file.strip_suffix(suffix))
@@ -2377,6 +2571,9 @@ pub(crate) fn sweep_pi_inbox(dir: &Path, apply: bool) -> PiInboxSweep {
             Some(name) if !name.is_empty() => names.push(name.to_string()),
             _ => sweep.kept.push((file, "unknown file".into())),
         }
+    }
+    if invalid_name {
+        return sweep;
     }
     names.sort();
     names.dedup();
@@ -2465,6 +2662,22 @@ fn sweep_stale_runtime_files() {
     }
 }
 
+fn validate_gc_paths(
+    state: &Path,
+    pi_inbox: Option<&Path>,
+    may_have_daemon: bool,
+    attachments: Option<u64>,
+) -> Result<()> {
+    let check = |path: &Path| crate::sys::path_text(path, &format!("gc path {path:?}")).map(|_| ());
+    if let Some(dir) = pi_inbox {
+        check(dir)?;
+    }
+    for path in gc_candidates(state, &HashSet::new(), may_have_daemon, attachments) {
+        check(&path)?;
+    }
+    Ok(())
+}
+
 fn gc(args: &Args) -> Result<Value> {
     args.count(0, 0)?;
     let apply = args.bool_flag("apply")?;
@@ -2473,18 +2686,18 @@ fn gc(args: &Args) -> Result<Value> {
     let state_path = if home_set {
         let root = home(args)?;
         let dir = root.join(".amesh");
-        fs::create_dir_all(&dir)?;
         dir.join("state.db")
     } else {
         state_file()
     };
-    /* the agent directory is checked before anything is removed or requested, so a value no
-    reader can use leaves the run untouched */
-    let agent_inbox = if home_set {
-        None
+    let pi_inbox = if home_set {
+        Some(pi_agent_dir(args, &home(args)?)?.join("amesh-inbox"))
     } else {
         pi_inbox_dir(&state_path)?
     };
+    let attachment_secs = days.map(|days| days.saturating_mul(86400));
+    validate_gc_paths(&state_path, pi_inbox.as_deref(), !home_set, attachment_secs)?;
+
     let mut keep = HashSet::new();
     let mut peers_probed = false;
     let daemon = if home_set {
@@ -2505,12 +2718,13 @@ fn gc(args: &Args) -> Result<Value> {
             Err(_) => false,
         }
     };
-    let targets = gc_candidates(
-        &state_path,
-        &keep,
-        daemon,
-        days.map(|days| days.saturating_mul(86400)),
-    );
+    let targets = gc_candidates(&state_path, &keep, daemon, attachment_secs);
+    for path in &targets {
+        crate::sys::path_text(path, &format!("gc path {path:?}"))?;
+    }
+    if home_set {
+        fs::create_dir_all(state_path.parent().ok_or("state path has no parent")?)?;
+    }
     let mut removed = Vec::new();
     for path in targets {
         let display = path.display().to_string();
@@ -2530,11 +2744,7 @@ fn gc(args: &Args) -> Result<Value> {
         (false, true) => request("POST", "/gc", Some(json!({"apply": apply})))
             .unwrap_or_else(|error| json!({"error": error.to_string()})),
     };
-    let pi_inbox = if home_set {
-        Some(pi_agent_dir(args, &home(args)?)?.join("amesh-inbox"))
-    } else {
-        agent_inbox
-    };
+
     let pi_inbox = pi_inbox.map_or_else(
         || json!("not run: AMESH_STATE is not this home's default"),
         |dir| {
@@ -2820,7 +3030,10 @@ fn setup(args: &Args) -> Result<()> {
         );
     }
     if runtimes.contains(&Backend::Codex) {
-        hook_line::line_names(&std::env::current_exe()?.to_string_lossy())?;
+        hook_line::line_names(crate::sys::path_text(
+            &std::env::current_exe()?,
+            "executable path",
+        )?)?;
     }
     if let Some(from) = args.flags.get("from") {
         if args.flags.contains_key("peer-id") {
@@ -2841,7 +3054,8 @@ fn setup(args: &Args) -> Result<()> {
     } else {
         None
     };
-    let executable = std::env::current_exe()?.to_string_lossy().into_owned();
+    let current_exe = std::env::current_exe()?;
+    let executable = crate::sys::path_text(&current_exe, "executable path")?.to_owned();
     if executable.contains("/target/debug/") || executable.contains("/target/release/") {
         eprintln!(
             "amesh setup: configuring {executable} (build-tree binary; cargo clean may remove it)"
@@ -2998,6 +3212,9 @@ fn install_hooks(
     executable: &str,
     peer_id: Option<&str>,
 ) -> Result<()> {
+    if backend == Backend::Codex {
+        crate::sys::path_text(path, "CODEX_HOME / --home")?;
+    }
     let text = read_optional(path)?;
     let mut settings: Value = if text.is_empty() {
         json!({})
@@ -3371,10 +3588,10 @@ fn uninstall(args: &Args) -> Result<Value> {
         ] {
             match fs::read_to_string(&path) {
                 Ok(text) if text.starts_with(AMESH_OPENCODE_HOOK_MARK) => {
-                    would_remove.push(json!({"path": path, "kind": "file"}));
+                    would_remove.push(json!({"path": crate::sys::path_text(&path, "OpenCode plugin path")?, "kind": "file"}));
                     deletes.push(path);
                 }
-                Ok(_) => skipped.push(json!({"path": path, "reason": "ownership mismatch"})),
+                Ok(_) => skipped.push(json!({"path": crate::sys::path_text(&path, "OpenCode plugin path")?, "reason": "ownership mismatch"})),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("{}: {error}", path.display()).into()),
             }
@@ -3384,11 +3601,11 @@ fn uninstall(args: &Args) -> Result<Value> {
         let path = pi_agent_dir(args, &root)?.join("extensions/amesh.ts");
         match fs::read_to_string(&path) {
             Ok(text) if text.contains(AMESH_PI_HOOK_MARK) => {
-                would_remove.push(json!({"path": path.display().to_string(), "kind": "file"}));
+                would_remove.push(json!({"path": crate::sys::path_text(&path, "Pi extension path")?, "kind": "file"}));
                 deletes.push(path);
             }
             Ok(_) => skipped.push(json!({
-                "path": path.display().to_string(),
+                "path": crate::sys::path_text(&path, "Pi extension path")?,
                 "reason": "ownership mismatch"
             })),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3404,7 +3621,7 @@ fn uninstall(args: &Args) -> Result<Value> {
                     .map_err(|error| format!("{}: {error}", hooks_path.display()))?;
                 if strip_amesh_hooks(&mut settings, Backend::ClaudeCode, None) {
                     would_remove.push(json!({
-                        "path": hooks_path.display().to_string(),
+                        "path": crate::sys::path_text(&hooks_path, "Claude hooks path")?,
                         "kind": "hooks"
                     }));
                     writes.push((hooks_path, serde_json::to_vec_pretty(&settings)?));
@@ -3428,13 +3645,13 @@ fn uninstall(args: &Args) -> Result<Value> {
                             .ok_or(".claude.json mcpServers must be an object")?
                             .remove("amesh");
                         would_remove.push(json!({
-                            "path": mcp_path.display().to_string(),
+                            "path": crate::sys::path_text(&mcp_path, "Claude MCP path")?,
                             "kind": "mcp"
                         }));
                         writes.push((mcp_path, serde_json::to_vec_pretty(&settings)?));
                     }
                     Some(false) => skipped.push(json!({
-                        "path": mcp_path.display().to_string(),
+                        "path": crate::sys::path_text(&mcp_path, "Claude MCP path")?,
                         "reason": "ownership mismatch"
                     })),
                     None => {}
@@ -3463,7 +3680,7 @@ fn uninstall(args: &Args) -> Result<Value> {
                     Some((&mut document, &hooks_path)),
                 ) {
                     would_remove.push(json!({
-                        "path": hooks_path.display().to_string(),
+                        "path": crate::sys::path_text(&hooks_path, "Codex hooks path")?,
                         "kind": "hooks"
                     }));
                     writes.push((hooks_path, serde_json::to_vec_pretty(&settings)?));
@@ -3484,12 +3701,12 @@ fn uninstall(args: &Args) -> Result<Value> {
                     .ok_or(".codex/config.toml mcp_servers must be a table")?
                     .remove("amesh");
                 would_remove.push(json!({
-                    "path": config_path.display().to_string(),
+                    "path": crate::sys::path_text(&config_path, "Codex config path")?,
                     "kind": "mcp"
                 }));
             }
             Some(false) => skipped.push(json!({
-                "path": config_path.display().to_string(),
+                "path": crate::sys::path_text(&config_path, "Codex config path")?,
                 "reason": "ownership mismatch"
             })),
             None => {}
@@ -3566,6 +3783,13 @@ fn claude_inbox_socket() -> Option<String> {
     std::env::var("CLAUDE_CODE_MESSAGING_SOCKET")
         .ok()
         .filter(|value| !value.is_empty())
+}
+
+fn check_claude_inbox_socket() -> Result<()> {
+    if let Some(path) = crate::sys::path_env("CLAUDE_CODE_MESSAGING_SOCKET") {
+        crate::sys::path_text(&path, "CLAUDE_CODE_MESSAGING_SOCKET")?;
+    }
+    Ok(())
 }
 
 fn claude_inbox_token() -> Option<String> {
@@ -3948,6 +4172,12 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     args.count(0, 0)?;
     let raw_backend = args.get("backend", Backend::ClaudeCode.as_str());
     let backend = Backend::parse(&raw_backend);
+    if backend == Some(Backend::ClaudeCode) {
+        check_claude_inbox_socket()?;
+    }
+    if backend == Some(Backend::Codex) {
+        crate::bridge::check_codex_home()?;
+    }
     let Some(target) = backend.and_then(DrainTarget::for_backend) else {
         if backend == Some(Backend::ClaudeCode) && claude_inbox_socket().is_some() {
             eprintln!(
@@ -3964,6 +4194,10 @@ fn hook_ws(raw: &[String]) -> Result<()> {
         }
         return Ok(());
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::sys::canonical(&cwd).unwrap_or(cwd);
+    let cwd = crate::sys::unprefixed(cwd);
+    crate::sys::path_text(&cwd, "cwd")?;
     ensure_daemon();
     let peer_id = args
         .flags
@@ -4246,6 +4480,12 @@ async fn drain_peer(
             }
             Ok((false, false)) => {}
             Err(error) => {
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::InvalidInput)
+                {
+                    return Err(error);
+                }
                 if refused_handshake(error.as_ref()) {
                     eprintln!("amesh hook ws: the hub refused the connection, stopping: {error}");
                     break;
@@ -4729,6 +4969,8 @@ fn announce_runtime_peer(
         None => project_circle(&path)?,
     };
     let path = crate::sys::unprefixed(path);
+    let path = crate::sys::path_text(&path, "cwd")
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let mut body = json!({
         "path": path,
         "backend": backend.as_str(),
@@ -4749,10 +4991,7 @@ fn announce_runtime_peer(
 }
 
 fn hook_ws_dir() -> Option<PathBuf> {
-    let dir = std::env::var("AMESH_STATE")
-        .ok()
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    let dir = crate::sys::path_env("AMESH_STATE")
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .or_else(|| crate::sys::home_dir().map(|home| home.join(".amesh")))?;
     let _ = fs::create_dir_all(&dir);
@@ -5139,9 +5378,13 @@ fn hook_tree(session: &str, payload: &Value) -> Result<()> {
     Ok(())
 }
 
-fn hook(raw: &[String]) -> Result<()> {
+fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     if raw.first().map(String::as_str) == Some("hold") {
-        let path = raw.get(1).ok_or("hook hold requires a path")?;
+        let raw_path = raw.get(1).ok_or("hook hold requires a path")?;
+        let path = match native {
+            Some(NativeArg::Hold(path)) => path.as_path(),
+            _ => Path::new(raw_path),
+        };
         if raw.len() != 2 {
             return Err("hook hold requires one path".into());
         }
@@ -5174,7 +5417,7 @@ fn hook(raw: &[String]) -> Result<()> {
                 }
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
-            if crate::sys::same_file(&file, Path::new(path))? {
+            if crate::sys::same_file(&file, path)? {
                 break;
             }
             file = open()?;
@@ -5207,6 +5450,12 @@ fn hook(raw: &[String]) -> Result<()> {
     args.count(0, 0)?;
     let backend = Backend::parse(&args.get("backend", Backend::ClaudeCode.as_str()))
         .ok_or("unsupported hook backend")?;
+    if backend == Backend::ClaudeCode {
+        check_claude_inbox_socket()?;
+    }
+    if backend == Backend::Codex {
+        crate::bridge::check_codex_home()?;
+    }
     if backend == Backend::OpenCode && matches!(event, "Idle" | "Work" | "Wait") {
         let payload: Value = serde_json::from_reader(io::stdin().take(1024 * 1024))?;
         let session = payload["session_id"]
@@ -5284,6 +5533,7 @@ fn hook(raw: &[String]) -> Result<()> {
         },
     };
     let path = crate::sys::unprefixed(path);
+    let path = crate::sys::path_text(&path, "cwd")?;
     let mut body =
         json!({"path": path, "backend": backend.as_str(), "circle": circle, "session_id": session});
     /* pi's stop is agent_end, which can still have steers queued: pi reports idle when the

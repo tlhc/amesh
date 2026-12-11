@@ -76,6 +76,65 @@ fn project_circle_truncates_sha256() {
     assert_eq!(circle, project_circle(Path::new("/tmp")).unwrap());
 }
 
+/* Linux paths can contain bytes that are not UTF-8. */
+#[cfg(target_os = "linux")]
+fn assert_project_circle_rejects_root(name: &[u8]) {
+    use std::os::unix::ffi::OsStringExt;
+    let base = std::env::temp_dir().join(format!("amesh-circle-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join(std::ffi::OsString::from_vec(name.to_vec()));
+    fs::create_dir(&path).unwrap();
+    let result = project_circle(&path);
+    fs::remove_dir_all(base).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("project root") && error.contains("UTF-8"),
+        "{error}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_circle_rejects_root_ending_fe() {
+    assert_project_circle_rejects_root(b"project-\xfe");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_circle_rejects_root_ending_ff() {
+    assert_project_circle_rejects_root(b"project-\xff");
+}
+
+/* Linux paths can contain bytes that are not UTF-8. */
+#[cfg(target_os = "linux")]
+#[test]
+fn project_circle_uses_unicode_git_root_from_non_utf8_child() {
+    use std::os::unix::ffi::OsStringExt;
+    let base = std::env::temp_dir().join(format!("amesh-circle-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&base).unwrap();
+    let status = Command::new("git")
+        .arg("init")
+        .arg("--quiet")
+        .arg(&base)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let child = base.join(std::ffi::OsString::from_vec(b"child-\xff".to_vec()));
+    fs::create_dir(&child).unwrap();
+    let root_circle = project_circle(&base);
+    let child_circle = project_circle(&child);
+    fs::remove_dir_all(base).unwrap();
+    assert_eq!(root_circle.unwrap(), child_circle.unwrap());
+}
+
+#[test]
+fn project_circle_keeps_the_unicode_root_id() {
+    assert_eq!(
+        project_circle_root(Path::new("/tmp/project")).unwrap(),
+        "project-f630ad93b344"
+    );
+}
+
 #[test]
 fn filter_peers_keeps_only_named_circle() {
     let peers = json!([
@@ -3221,4 +3280,40 @@ fn atomic_write_preserves_verbatim_relative_target() {
         .file_type()
         .is_symlink());
     fs::remove_dir_all(verbatim).unwrap();
+}
+/* Linux permits non-UTF-8 names on the filesystem. */
+#[cfg(target_os = "linux")]
+#[test]
+fn pi_sweep_does_not_turn_invalid_name_into_another_file() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = pi_inbox_fixture("native-name");
+    let invalid = dir.join(std::ffi::OsString::from_vec(b"journal-\xff.jsonl".to_vec()));
+    let replacement = dir.join("journal-\u{fffd}.jsonl");
+    fs::write(&invalid, b"").unwrap();
+    fs::write(&replacement, b"").unwrap();
+    let sweep = sweep_pi_inbox(&dir, true);
+    let paths_remain = invalid.exists() && replacement.exists();
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    assert!(sweep.removed.is_empty(), "{:?}", sweep.removed);
+    assert!(sweep
+        .kept
+        .iter()
+        .any(|(_, reason)| reason.contains("UTF-8")));
+    assert!(paths_remain);
+}
+
+/* Linux permits non-UTF-8 names on the filesystem. */
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_does_not_classify_a_non_utf8_name_as_a_drainer() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = std::env::temp_dir().join(format!("amesh-gc-native-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(std::ffi::OsString::from_vec(
+        b"hook-ws-peer-\xff.log".to_vec(),
+    ));
+    fs::write(&file, b"keep").unwrap();
+    let candidates = gc_candidates(&dir.join("state.db"), &HashSet::new(), true, None);
+    fs::remove_dir_all(dir).unwrap();
+    assert!(!candidates.contains(&file), "{candidates:?}");
 }

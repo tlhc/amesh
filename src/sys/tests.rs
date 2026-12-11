@@ -1,6 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+#[test]
+fn path_text_rejects_an_unpaired_surrogate() {
+    use std::os::windows::ffi::OsStringExt;
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]));
+    let error = super::path_text(&path, "state path").unwrap_err();
+    assert!(
+        error.contains("state path") && error.contains("UTF-8"),
+        "{error}"
+    );
+}
+
 /* The words that give a line away when it reaches for one platform: a call or a type of its
 own, a call whose result differs between platforms (a canonical path, a rename over a file,
 a program started by a name written out), or a switch between platforms. This looks for these

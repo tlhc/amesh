@@ -1,5 +1,21 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn open_db_reports_an_unpaired_surrogate_in_the_state_path() {
+    use std::os::windows::ffi::OsStringExt;
+    let dir = std::env::temp_dir().join(format!("amesh-state-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(std::ffi::OsString::from_wide(&[0xd800]));
+    let error = open_db(&path, 1).expect_err("state path must be refused");
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        error.contains("state path") && error.contains("not valid Unicode"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("{path:?}")), "{error}");
+}
+
 fn fixture() -> (Connection, DiskState) {
     let mut db = open_db(Path::new(":memory:"), 100).unwrap();
     db.execute_batch(

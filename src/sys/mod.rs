@@ -7,6 +7,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) fn path_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn path_text<'a>(path: &'a Path, name: &str) -> Result<&'a str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("{name} is not valid UTF-8"))
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

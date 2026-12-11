@@ -9,6 +9,11 @@ mod codex_receipts_tests;
 #[path = "cli/opencode.rs"]
 mod opencode_tests;
 
+/* Linux permits non-UTF-8 names on the filesystem. */
+#[cfg(target_os = "linux")]
+#[path = "cli/native_paths.rs"]
+mod native_paths_tests;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

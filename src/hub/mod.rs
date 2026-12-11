@@ -441,14 +441,11 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 ";
 
 fn state_path() -> PathBuf {
-    if let Ok(p) = std::env::var("AMESH_STATE") {
-        if !p.is_empty() {
-            let p = PathBuf::from(p);
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                return p.with_extension("db");
-            }
-            return p;
+    if let Some(p) = crate::sys::path_env("AMESH_STATE") {
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            return p.with_extension("db");
         }
+        return p;
     }
     dirs_home().join(".amesh").join("state.db")
 }
@@ -479,7 +476,12 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    let db = Connection::open(path).map_err(|error| match error {
+        rusqlite::Error::InvalidPath(path) => {
+            format!("AMESH_STATE / state path {path:?} is not valid Unicode")
+        }
+        error => error.to_string(),
+    })?;
     /* A new file takes the page map here, before its first page is written; an existing
     one keeps its layout until the rebuild below. Asked without waiting, so a file another
     connection is writing does not hold the start up here. */
@@ -4440,13 +4442,20 @@ async fn upload_attachment(
     }
     let id = Uuid::new_v4().simple().to_string();
     let dir = attachments_dir(&app);
+    let path = dir.join(&id);
+    let path_text =
+        crate::sys::path_text(&path, "AMESH_STATE attachment path").map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error})),
+            )
+        })?;
     fs::create_dir_all(&dir).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    let path = dir.join(&id);
     fs::write(&path, raw).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4454,7 +4463,7 @@ async fn upload_attachment(
         )
     })?;
     Ok(Json(
-        json!({"id": id, "filename": req.filename, "path": path}),
+        json!({"id": id, "filename": req.filename, "path": path_text}),
     ))
 }
 
@@ -4502,20 +4511,29 @@ async fn upload_form(
     }
     let id = Uuid::new_v4().simple().to_string();
     let dir = attachments_dir(&app);
+    let path = dir.join(&id);
+    let path_text =
+        crate::sys::path_text(&path, "AMESH_STATE attachment path").map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error})),
+            )
+        })?;
     fs::create_dir_all(&dir).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    let path = dir.join(&id);
     fs::write(&path, raw).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
         )
     })?;
-    Ok(Json(json!({"id": id, "filename": filename, "path": path})))
+    Ok(Json(
+        json!({"id": id, "filename": filename, "path": path_text}),
+    ))
 }
 
 async fn get_attachment(

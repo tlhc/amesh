@@ -6,8 +6,16 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
     }
     let root = home(args)?;
     let runtimes = validate_host_paths(args, &root, runtimes)?;
+    if runtimes.contains(&Backend::Codex) {
+        for profile in config_dirs(
+            codex_default_profile(args, &root),
+            codex_configured_profile(args),
+        ) {
+            crate::sys::path_text(&profile.join("hooks.json"), "CODEX_HOME / --home")?;
+        }
+    }
     let executable = std::env::current_exe()?;
-    let executable = executable.to_str().ok_or("amesh executable is not UTF-8")?;
+    let executable = crate::sys::path_text(&executable, "executable path")?;
     let owned = |path: &str| {
         path == from
             || (Path::new(path).is_absolute()
