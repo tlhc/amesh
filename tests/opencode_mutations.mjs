@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
+import { RunHarness } from "./node_fixture.mjs";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -26,55 +26,6 @@ function Run(file, args, { timeout, ...options }) {
     child.on("close", (status, signal) => {
       if (timer) clearTimeout(timer);
       done({ status, signal, stdout, stderr });
-    });
-  });
-}
-/* the harness prints one line per subtest as soon as it finishes, so the sweep stops at
-the target's own verdict instead of waiting for the subtests behind it */
-function RunHarness(args, options, target) {
-  return new Promise((done) => {
-    const child = spawn(process.execPath, args, {
-      ...options,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
-    const out = new StringDecoder("utf8");
-    const err = new StringDecoder("utf8");
-    let stdout = "";
-    let stderr = "";
-    let pending = "";
-    /* null until the target reports; true when it failed, false when it passed */
-    let verdict = null;
-    const stop = () => {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {}
-    };
-    const timer = options.timeout ? setTimeout(stop, options.timeout) : null;
-    const Line = (line) => {
-      stdout += line + "\n";
-      if (verdict !== null) return;
-      const match = /^\s*([\u2716\u2714]) (.+?) \([\d.]+ms\)\s*$/.exec(line);
-      if (!match || !match[2].includes(target)) return;
-      verdict = match[1] === "\u2716";
-      stop();
-    };
-    child.stdout.on("data", (chunk) => {
-      pending += out.write(chunk);
-      for (let at = pending.indexOf("\n"); at >= 0; ) {
-        Line(pending.slice(0, at));
-        pending = pending.slice(at + 1);
-        at = pending.indexOf("\n");
-      }
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += err.write(chunk);
-    });
-    child.on("close", (status, signal) => {
-      if (timer) clearTimeout(timer);
-      stop();
-      if (pending) Line(pending);
-      done({ status, signal, stdout, stderr: stderr + err.end(), verdict });
     });
   });
 }

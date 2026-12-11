@@ -40,7 +40,7 @@ fn main() {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let (job, mut command) = if cfg!(job_launcher) {
         let name: Vec<_> = args.next().unwrap().encode_wide().chain(Some(0)).collect();
         let job = unsafe { OpenJobObjectW(ASSIGN_PROCESS, 0, name.as_ptr()) };
@@ -64,7 +64,11 @@ fn main() {
             0
         );
         let mut command = Command::new(std::env::var_os("AMESH_TEST_NODE").unwrap());
-        command.arg(std::env::current_exe().unwrap().with_extension("cjs"));
+        if args.peek().is_some_and(|arg| arg == "--amesh-lane") {
+            args.next();
+        } else {
+            command.arg(std::env::current_exe().unwrap().with_extension("cjs"));
+        }
         (job, command)
     };
     unsafe {

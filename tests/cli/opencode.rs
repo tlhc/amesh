@@ -397,18 +397,47 @@ fn opencode_plugin_contracts() {
     );
 }
 
+fn mutation_node(sandbox: &Sandbox, script: &str) -> Command {
+    let mut node = Command::new("node");
+    isolate_session_env(&mut node, &sandbox.root)
+        .arg(script)
+        .env("HOME", &sandbox.root)
+        .env("AMESH_STATE", sandbox.root.join("state.json"))
+        .env("AMESH_BIND", &sandbox.bind)
+        .env("AMESH_TOKEN", "cli-test-token");
+    node
+}
+
+#[test]
+fn opencode_mutation_harness_stops_lanes() {
+    let sandbox = Sandbox::new();
+    let mut node = mutation_node(
+        &sandbox,
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/opencode_mutation_stop.mjs"
+        ),
+    );
+    node.arg(&sandbox.root);
+    let result = harness_output(&mut node);
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 /* every claimed mutation must actually be caught by the hook harness; the script runs the
 real harness against a patched plugin for each case and asserts the failing subtest */
 #[test]
 fn opencode_mutations_are_detected() {
     let sandbox = Sandbox::new();
-    let mut node = Command::new("node");
-    let result = isolate_session_env(&mut node, &sandbox.root)
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/opencode_mutations.mjs"
-        ))
-        .arg(sandbox.amesh())
+    let mut node = mutation_node(
+        &sandbox,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/opencode_mutations.mjs"),
+    );
+    node.arg(sandbox.amesh())
         .arg(&sandbox.root)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -417,9 +446,8 @@ fn opencode_mutations_are_detected() {
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/cli/opencode_hook.js"
-        ))
-        .output()
-        .unwrap();
+        ));
+    let result = harness_output(&mut node);
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(
         result.status.success(),
