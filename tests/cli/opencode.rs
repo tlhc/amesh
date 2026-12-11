@@ -52,7 +52,7 @@ fn opencode_upgrade_refreshes_the_installed_plugin() {
     )
     .unwrap();
     let staged = sandbox.root.join("amesh.new");
-    fs::copy(sandbox.amesh(), &staged).unwrap();
+    stage_executable(&sandbox.amesh(), &staged).unwrap();
     fs::rename(staged, sandbox.amesh()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let new_build = loop {

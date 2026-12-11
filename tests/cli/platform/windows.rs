@@ -90,6 +90,11 @@ fn lease_port(port: u16) -> Option<PortLease> {
     Some(PortLease { _lock: file })
 }
 
+/* Windows has no fork, so no child inherits a descriptor of ours */
+pub(crate) fn stage_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to).map(drop)
+}
+
 pub(crate) fn sandbox_port() -> (u16, PortLease) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     for _ in 0..12000 {

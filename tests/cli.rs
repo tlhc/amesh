@@ -86,7 +86,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
     let new = root.join("new").join("amesh");
     for path in [&old, &new] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_amesh"), path).unwrap();
+        stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), path).unwrap();
     }
     let custom_home = root.join("custom-home");
     let custom_codex = if cfg!(windows) {
@@ -233,7 +233,7 @@ fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     let root = &sandbox.root;
     let binary = root.join("bin/amesh");
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &binary).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &binary).unwrap();
     let config = root.join(".codex/config.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
@@ -273,7 +273,7 @@ fn setup_from_moves_only_the_hook_lines_its_old_path_wrote() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
     fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let handler = |command: &str| json!({"type": "command", "command": command, "timeout": 10});
@@ -338,7 +338,7 @@ fn setup_from_takes_the_compact_source_and_its_trust() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -419,7 +419,7 @@ fn setup_from_leaves_a_shared_codex_trigger_alone() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -494,7 +494,7 @@ fn setup_from_turns_owned_exec_form_hooks_into_shell_lines() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let settings_path = root.join(".claude/settings.json");
     fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let handler = |program: &str, args: &[&str]| json!({"type": "command", "command": program, "args": args, "timeout": 10});
@@ -581,7 +581,7 @@ fn setup_from_keeps_codex_trust_for_a_hook_in_a_shared_group() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -973,9 +973,10 @@ fn pin_binary(binary: &Path, pin: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         #[cfg(unix)]
-        let result = fs::hard_link(binary, pin).or_else(|_| fs::copy(binary, pin).map(drop));
+        let result =
+            fs::hard_link(binary, pin).or_else(|_| stage_executable(binary, pin).map(drop));
         #[cfg(windows)]
-        let result = fs::copy(binary, pin).map(drop);
+        let result = stage_executable(binary, pin).map(drop);
         match result {
             Ok(()) => return,
             Err(error)
@@ -985,6 +986,51 @@ fn pin_binary(binary: &Path, pin: &Path) {
             }
             Err(error) => panic!("{} as {}: {error}", binary.display(), pin.display()),
         }
+    }
+}
+
+/* a staged copy must start while other threads are forking: a copy this process makes leaves a
+write descriptor that those forks inherit, and exec fails with ETXTBSY until they exec */
+#[cfg(unix)]
+#[test]
+fn a_staged_executable_starts_while_other_threads_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..3)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(mut child) = Command::new("/bin/true").spawn() {
+                        let _ = child.wait();
+                    }
+                }
+            })
+        })
+        .collect();
+    /* a shell script is the smallest thing that proves the exec and exists on every Unix;
+    copying the 132 MB test binary would make this the slowest test without adding a mode */
+    let source = sandbox.root.join("true.sh");
+    /* a megabyte of comment keeps the copy open long enough for another thread's fork to
+    inherit its write descriptor; a 17-byte script closes it in microseconds */
+    let mut script = String::from("#!/bin/sh\nexit 0\n");
+    script.push_str(&"# padding\n".repeat(100_000));
+    fs::write(&source, script).unwrap();
+    let mut mode = fs::metadata(&source).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&source, mode).unwrap();
+    for index in 0..30 {
+        let staged = sandbox.root.join(format!("staged-{index}"));
+        stage_executable(&source, &staged).unwrap();
+        let started = Command::new(&staged)
+            .status()
+            .expect("a staged copy starts while other threads fork");
+        assert!(started.success(), "the staged copy runs");
+    }
+    stop.store(true, Ordering::SeqCst);
+    for spawner in spawners {
+        spawner.join().unwrap();
     }
 }
 
@@ -2356,7 +2402,7 @@ fn doctor_pi_case(case: &str) {
             .join("\n"),
         "foreign" => {
             let foreign = sandbox.root.join("foreign amesh");
-            fs::copy(sandbox.amesh(), &foreign).unwrap();
+            stage_executable(&sandbox.amesh(), &foreign).unwrap();
             original
                 .lines()
                 .map(|line| {
@@ -4694,7 +4740,7 @@ fn setup_from_leaves_another_installations_codex_group_alone() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -4784,7 +4830,7 @@ fn setup_from_shares_a_codex_trigger_with_another_installations_hook() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -5409,7 +5455,7 @@ fn setup_from_does_not_write_a_config_whose_records_do_not_change() {
     let previous = previous.as_str();
     let new = root.join("new").join("amesh");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_amesh"), &new).unwrap();
+    stage_executable(Path::new(env!("CARGO_BIN_EXE_amesh")), &new).unwrap();
     let codex = resolved_path(root).join(".codex");
     fs::create_dir_all(&codex).unwrap();
     let hooks_path = codex.join("hooks.json");
@@ -5941,7 +5987,7 @@ fn sandbox_binary(sandbox: &Sandbox) -> PathBuf {
         .root
         .join(format!("bin/amesh{}", std::env::consts::EXE_SUFFIX));
     fs::create_dir(binary.parent().unwrap()).unwrap();
-    fs::copy(sandbox.amesh(), &binary).unwrap();
+    stage_executable(&sandbox.amesh(), &binary).unwrap();
     binary
 }
 
@@ -13355,7 +13401,7 @@ fn doctor_pi_refresh_argv_keeps_executable_with_spaces() {
     sandbox.start();
     let executable = sandbox.root.join("tool with spaces").join("amesh");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    fs::copy(sandbox.amesh(), &executable).unwrap();
+    stage_executable(&sandbox.amesh(), &executable).unwrap();
     let out = sandbox
         .command_for(&executable)
         .args(["setup", "pi", "--peer-id", "pinned"])

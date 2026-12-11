@@ -7,6 +7,27 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/* a copy this process makes holds a write descriptor that a child forked by another thread
+inherits, and an exec of the copy fails with ETXTBSY until those children exec; a child's copy
+leaves no descriptor here */
+pub(crate) fn stage_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    let status = Command::new("cp").arg("--").arg(from).arg(to).status()?;
+    if !status.success() {
+        /* a caller waits for a source that is not there yet, which cp reports as a status */
+        if !from.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        return Err(std::io::Error::other(format!(
+            "cp {} -> {}: {status}",
+            from.display(),
+            to.display()
+        )));
+    }
+    /* the mode fs::copy would have set: cp keeps the destination's own, and without the source
+    mtime a staged copy reads as its own build to build_of (ino, size, mtime) */
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
+}
+
 /* a port no other sandbox in this run gets. bind(0) and every outgoing connection draw from
 the ephemeral range, from 32768 on Linux and 49152 on macOS, so a port bind(0) hands out can
 be taken again before the hub binds it; these stay below both. Nothing is bound to check
