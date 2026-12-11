@@ -2989,7 +2989,10 @@ pub(crate) fn refresh_opencode_plugin() -> Result<()> {
         setting("const configuredBind = ").ok_or("OpenCode plugin has no configured bind")?,
     )?;
     write_opencode_plugin(&opencode_plugin_paths(&directory)?, &executable, &bind)?;
-    eprintln!("amesh: refreshed OpenCode plugin at {}", server.display());
+    eprintln!(
+        "amesh: refreshed OpenCode plugin at {}",
+        crate::sys::unprefixed(server.clone()).display()
+    );
     Ok(())
 }
 
@@ -3069,7 +3072,10 @@ fn setup(args: &Args) -> Result<()> {
                 let script = render_pi_hook(&executable, peer_id, &pi_dir)?;
                 write_atomic(&pi_dir.join("extensions/amesh.ts"), script.as_bytes())?;
                 disable_pi_mcp(&root, &pi_dir)?;
-                println!("installed {backend} hooks under {}", pi_dir.display());
+                println!(
+                    "installed {backend} hooks under {}",
+                    crate::sys::unprefixed(pi_dir).display()
+                );
             }
             Backend::OpenCode => {
                 if peer_id.is_some() {
@@ -3079,7 +3085,10 @@ fn setup(args: &Args) -> Result<()> {
                 let paths = opencode_paths.as_ref().unwrap();
                 write_opencode_plugin(paths, &executable, &bind)?;
                 println!("OpenCode: run opencode reload to load the plugin; reload rebuilds all locations and may interrupt active work");
-                println!("installed opencode plugin at {}", paths[1].display());
+                println!(
+                    "installed opencode plugin at {}",
+                    crate::sys::unprefixed(paths[1].clone()).display()
+                );
             }
             Backend::Codex => {
                 if let Some(dir) = configured_profile(args, "CODEX_HOME") {
@@ -3087,14 +3096,20 @@ fn setup(args: &Args) -> Result<()> {
                 }
                 let profile = codex_profile(args, &root);
                 install_hooks(&profile.join("hooks.json"), backend, &executable, peer_id)?;
-                println!("installed {backend} hooks under {}", profile.display());
+                println!(
+                    "installed {backend} hooks under {}",
+                    crate::sys::unprefixed(profile).display()
+                );
                 crate::sys::warn_codex_hub_lifetime();
             }
             Backend::ClaudeCode => {
                 let (hooks, mcp) = claude_profile(args, &root);
                 install_hooks(&hooks, backend, &executable, peer_id)?;
                 install_claude_mcp(&mcp, &executable, peer_id)?;
-                println!("installed {backend} hooks at {}", hooks.display());
+                println!(
+                    "installed {backend} hooks at {}",
+                    crate::sys::unprefixed(hooks).display()
+                );
             }
         }
     }
@@ -3176,7 +3191,7 @@ fn disable_pi_mcp(root: &Path, pi_dir: &Path) -> Result<()> {
     let skip = |reason: String| -> Result<()> {
         eprintln!(
             "amesh setup: {}: {reason}; left unchanged. Add \"amesh\": {{\"disabled\": true}} under mcpServers so pi-mcp-adapter does not load a second amesh",
-            path.display()
+            crate::sys::unprefixed(path.clone()).display()
         );
         Ok(())
     };
@@ -3202,7 +3217,10 @@ fn disable_pi_mcp(root: &Path, pi_dir: &Path) -> Result<()> {
     }
     entry.insert("disabled".into(), json!(true));
     write_atomic(&path, &serde_json::to_vec_pretty(&config)?)?;
-    println!("disabled amesh in {}", path.display());
+    println!(
+        "disabled amesh in {}",
+        crate::sys::unprefixed(path).display()
+    );
     Ok(())
 }
 

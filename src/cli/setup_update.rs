@@ -199,11 +199,11 @@ pub(super) fn update_hooks(
                         SessionStartTrigger::Changed => hooks_changed = true,
                         SessionStartTrigger::Shared => eprintln!(
                             "amesh: {}: the {event} group also holds a hook of another program or another amesh install, so its trigger keeps the sources it had; run amesh setup {backend} to give amesh's hook a group of its own",
-                            path.display()
+                            crate::sys::unprefixed(path.to_path_buf()).display()
                         ),
                         SessionStartTrigger::Custom => eprintln!(
                             "amesh: {}: the {event} trigger is not one amesh wrote, so it was left as it is; run amesh setup {backend} to write amesh's own trigger",
-                            path.display()
+                            crate::sys::unprefixed(path.to_path_buf()).display()
                         ),
                         _ => {}
                     }
@@ -261,7 +261,7 @@ pub(super) fn update_hooks(
                     } else if trust.as_str() != Some(&new_hash) {
                         eprintln!(
                             "amesh: review and trust the updated Codex hook in {} ({event})",
-                            path.display()
+                            crate::sys::unprefixed(path.to_path_buf()).display()
                         );
                     }
                 }

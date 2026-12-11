@@ -3524,6 +3524,7 @@ fn setup_pi_leaves_an_unusable_mcp_config_alone() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success()
             || fs::read_to_string(&config).unwrap() != text
+            || (cfg!(windows) && stderr.contains(r"\\?\"))
             || !stderr.contains("\"disabled\": true")
         {
             failures.push(format!("{name}: {:?} {stderr}", output.status.code()));
@@ -12821,6 +12822,27 @@ fn hooks_report_what_the_runtime_is_doing() {
         "pi parses what the hook prints"
     );
     assert_eq!(pi_state().as_deref(), Some("idle"));
+}
+
+/* setup names each place it wrote the way a user types it: a canonical path on Windows carries
+the verbatim prefix, which no shell or Explorer shows */
+#[test]
+fn setup_reports_each_profile_without_the_verbatim_prefix() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.to_str().unwrap();
+    let output = sandbox.run(&["setup", "--home", root], None);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let home = resolved_path(&sandbox.root).display().to_string();
+    let installed: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("installed "))
+        .collect();
+    assert_eq!(installed.len(), 4, "one line per runtime: {stdout}");
+    for line in installed {
+        assert!(!line.contains(r"\\?\"), "{line}");
+        assert!(line.contains(&home), "{line} names a place under {home}");
+    }
 }
 
 #[test]
