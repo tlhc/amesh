@@ -42,7 +42,7 @@ jobs:
           components: clippy
       - run: rustc -vV
       - name: Clippy on Windows
-        run: cargo clippy --locked --bins -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Closed loopback connection diagnostic
         if: ${{ !cancelled() }}
         run: |
@@ -53,8 +53,8 @@ jobs:
         # (cli::tests::thread_routing::* and inject_claude_inbox_writes_user_frame) and the
         # two greeting tests whose unwritable first frame Windows cannot produce;
         # three more keep their cross-platform body with only their POSIX
-        # permission/symlink sub-assertions gated. The 64 integration-test
-        # compile blockers in tests/ stay a known Unix boundary.
+        # permission/symlink sub-assertions gated. The integration tests under
+        # tests/ run on the Windows target of ci.yml.
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: cargo test --locked --bin amesh

@@ -40,11 +40,25 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # the integration tests under tests/ build on Unix only
-      - run: cargo test --locked ${{ inputs.os == 'windows' && '--bin amesh --test windows_connect_probe' || '' }}
+      - run: cargo test --locked
       # a passing test's output is captured: run this one again so the log keeps the sandbox cleanup time
       - if: inputs.os != 'windows'
         run: cargo test --locked --test cli drop_reaps_detached_child_holding_serve_log_before_bind -- --exact --nocapture
+      # only a missing entry passes: one that cannot be read fails the step like one that is there
+      - name: Check the tests left the account's host directories alone
+        if: ${{ !cancelled() }}
+        shell: node "{0}"
+        run: |
+          const fs = require('fs'), os = require('os'), path = require('path');
+          const home = os.homedir();
+          fs.readdirSync(home);
+          const left = ['.amesh', '.codex', '.claude', '.claude.json', '.pi', '.config/opencode']
+            .map((name) => path.join(home, name))
+            .filter((entry) => fs.lstatSync(entry, { throwIfNoEntry: false }));
+          if (left.length) {
+            console.error(`the tests left: ${left.join(', ')}`);
+            process.exit(1);
+          }
 
   build:
     runs-on: ${{ inputs.runner }}
