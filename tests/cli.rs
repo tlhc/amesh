@@ -989,6 +989,39 @@ fn pin_binary(binary: &Path, pin: &Path) {
     }
 }
 
+/* a source published while the copy runs is either copied or still missing: taking the copy's
+failure for a broken copy because the file is there a moment later ends the wait in pin_binary */
+#[cfg(unix)]
+#[test]
+fn staging_reads_a_source_published_meanwhile_as_missing_or_copies_it() {
+    let sandbox = Sandbox::new();
+    for round in 0..200u64 {
+        let from = sandbox.root.join(format!("published-{round}"));
+        let publish = {
+            let (from, staged) = (from.clone(), sandbox.root.join("published.new"));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_micros(500 * (round % 7)));
+                fs::write(&staged, "the new build").unwrap();
+                fs::rename(&staged, &from).unwrap();
+            })
+        };
+        let to = sandbox.root.join(format!("pinned-{round}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = stage_executable(&from, &to) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "round {round}: {error}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: the source was never published"
+            );
+        }
+        publish.join().unwrap();
+    }
+}
+
 /* a staged copy must start while other threads are forking: a copy this process makes leaves a
 write descriptor that those forks inherit, and exec fails with ETXTBSY until they exec */
 #[cfg(unix)]

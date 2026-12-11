@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 inherits, and an exec of the copy fails with ETXTBSY until those children exec; a child's copy
 leaves no descriptor here */
 pub(crate) fn stage_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    /* a caller waits for a source that is not there yet. cp reports that as a status like any
+    other failure, and asking afterwards whether the source exists mistakes a publish that
+    landed in between for a broken copy: so the question is put first, by opening it to read */
+    std::fs::File::open(from)?;
     let status = Command::new("cp").arg("--").arg(from).arg(to).status()?;
     if !status.success() {
-        /* a caller waits for a source that is not there yet, which cp reports as a status */
-        if !from.exists() {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-        }
         return Err(std::io::Error::other(format!(
             "cp {} -> {}: {status}",
             from.display(),
