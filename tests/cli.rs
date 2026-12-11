@@ -4072,48 +4072,91 @@ fn cli_peer_wait_chains_hub_slices_until_the_ack() {
 
 #[test]
 fn cli_peer_wait_rides_out_an_unreachable_hub() {
-    use axum::{extract::State, routing::post, Json, Router};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let sandbox = Sandbox::new();
     let served = Arc::new(AtomicUsize::new(0));
     let dropped_bytes = Arc::new(AtomicUsize::new(0));
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let started = Instant::now();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let app = Router::new()
-            .route(
-                "/asks/{id}/wait",
-                post(|State(served): State<Arc<AtomicUsize>>| async move {
-                    served.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"correlation_id": "ask-1", "open": false, "reply": "pong"}))
-                }),
-            )
-            .with_state(served.clone());
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
         let dropped_bytes = dropped_bytes.clone();
+        let served = served.clone();
+        let trace = trace.clone();
         tokio::spawn(async move {
+            let note = |event| trace.lock().unwrap().push(format!("{:?} {event}", started.elapsed()));
             /* the first request is read and dropped unanswered, as a restarting hub leaves it;
             the connector's probe carries nothing and is skipped, so what is dropped here is a
             request and the count below says so */
-            let (first, _) = next_request_async(&listener).await.unwrap();
+            let (first, peer) = next_request_async(&listener).await.unwrap();
             let mut request = [0u8; 4096];
-            dropped_bytes.store(first.try_read(&mut request).unwrap_or(0), Ordering::SeqCst);
+            let bytes = first.try_read(&mut request).unwrap_or(0);
+            dropped_bytes.store(bytes, Ordering::SeqCst);
+            note(format!("{peer} first request {bytes} bytes: {:?}; dropping unanswered",
+                String::from_utf8_lossy(&request[..bytes]).lines().next()));
             drop(first);
-            axum::serve(listener, app).await.unwrap();
+            loop {
+                let (stream, peer) = listener.accept().await.unwrap();
+                note(format!("{peer} accepted"));
+                let (trace, served) = (trace.clone(), served.clone());
+                tokio::spawn(async move {
+                    let note = |event| trace.lock().unwrap().push(format!("{:?} {peer} {event}", started.elapsed()));
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let mut head = String::new();
+                    let read = async {
+                        while !head.ends_with("\r\n\r\n") {
+                            if reader.read_line(&mut head).await? == 0 { return Ok(None); }
+                        }
+                        let length = head.lines().filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                        reader.read_exact(&mut vec![0; length]).await?;
+                        Ok::<_, std::io::Error>(Some(head.len() + length))
+                    }.await;
+                    note(format!("request read={read:?}, header_bytes={}, line={:?}", head.len(), head.lines().next()));
+                    if !matches!(read, Ok(Some(_))) || !head.starts_with("POST /asks/ask-1/wait ") { return; }
+                    let count = served.fetch_add(1, Ordering::SeqCst) + 1;
+                    note(format!("handler attempt {count}"));
+                    let body = json!({"correlation_id": "ask-1", "open": false, "reply": "pong"}).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let write = reader.get_mut().write_all(response.as_bytes()).await.map(|_| response.len());
+                    note(format!("response write={write:?}"));
+                    let shutdown = reader.get_mut().shutdown().await;
+                    note(format!("server write shutdown={shutdown:?}"));
+                    note(format!("peer read after write shutdown={:?}", reader.read(&mut [0u8; 1]).await));
+                });
+            }
         });
     });
-    let result = sandbox.json(&["peer", "wait", "ask-1", "--timeout-seconds", "120"], None);
+    let output = sandbox.run(&["peer", "wait", "ask-1", "--timeout-seconds", "120"], None);
+    let evidence = || {
+        format!(
+            "stderr: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            trace.lock().unwrap().join("\n")
+        )
+    };
+    assert!(output.status.success(), "{}", evidence());
+    let result: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("invalid wait reply: {error}; {}", evidence()));
     assert_eq!(
-        result["open"], false,
-        "the wait resumes once the hub answers again: {result}"
+        result["open"],
+        false,
+        "the wait resumes once the hub answers again: {result}\n{}",
+        evidence()
     );
-    assert_eq!(result["reply"], "pong");
+    assert_eq!(result["reply"], "pong", "{}", evidence());
     assert!(
         dropped_bytes.load(Ordering::SeqCst) > 0,
-        "the connection the fixture drops is a request, not the connector probe"
+        "the connection the fixture drops is a request, not the connector probe\n{}",
+        evidence()
     );
     assert_eq!(
         served.load(Ordering::SeqCst),
         1,
-        "the dropped request is sent again once"
+        "the dropped request is sent again once\n{}",
+        evidence()
     );
 }
 
@@ -8790,8 +8833,20 @@ fn bind_session(sandbox: &Sandbox, backend: &str, peer: &str, session: &str) {
         &["hook", "session", "--backend", backend, "--peer-id", peer],
         Some(json!({"session_id": session, "cwd": sandbox.root})),
     );
+    assert_bound_session(&started, backend, peer, session);
+}
+
+fn assert_bound_session(started: &Value, backend: &str, peer: &str, session: &str) {
+    let bound = match backend {
+        "pi" | "opencode" => started["peer_id"].as_str() == Some(peer),
+        "claude-code" | "codex" => started["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .and_then(|context| context.lines().next())
+            .is_some_and(|line| line.starts_with(&format!("amesh: you are {peer} in circle "))),
+        _ => panic!("unsupported binding backend: {backend}"),
+    };
     assert!(
-        !started.to_string().contains("did not answer"),
+        bound,
         "the hub did not take {session} for {peer}: {started}"
     );
 }

@@ -334,8 +334,7 @@ fn pi_prompt_starts_the_hub_after_a_refused_registration() {
     assert_eq!(reply["inbox"], json!([]));
 }
 
-#[test]
-fn session_registration_lost_response_explains_unknown_outcome() {
+fn lost_session_registration_response() -> Value {
     let sandbox = Sandbox::new();
     let hub = LostResponse::start(ResponseLoss::Empty);
     let output = sandbox.run_text(
@@ -351,6 +350,26 @@ fn session_registration_lost_response_explains_unknown_outcome() {
     assert!(text.contains("may already be registered"), "{text}");
     assert!(text.contains("amesh peer list"), "{text}");
     assert_eq!(hub.writes.load(Ordering::SeqCst), 1);
+    body
+}
+
+#[test]
+fn session_registration_lost_response_explains_unknown_outcome() {
+    lost_session_registration_response();
+}
+
+#[test]
+fn bind_session_rejects_lost_registration_response() {
+    let body = lost_session_registration_response();
+    let error = std::panic::catch_unwind(|| {
+        assert_bound_session(&body, "claude-code", "test-peer", "test-session");
+    })
+    .expect_err("the binding oracle must reject a lost registration response");
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("test-session") && message.contains("test-peer"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -570,6 +589,7 @@ struct HeldWaitHub {
     calls: std::sync::mpsc::Receiver<Value>,
     release: Arc<tokio::sync::Notify>,
     answered: Arc<AtomicBool>,
+    registrations: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -584,6 +604,8 @@ impl HeldWaitHub {
         let (log, calls) = std::sync::mpsc::channel();
         let release = Arc::new(tokio::sync::Notify::new());
         let answered = Arc::new(AtomicBool::new(false));
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let seen = registrations.clone();
         let registered = registered.map(|id| json!({"peer_id": id}));
         let (gate, done) = (release.clone(), answered.clone());
         let app = axum::Router::new()
@@ -599,7 +621,11 @@ impl HeldWaitHub {
                 })
                 .post(move || {
                     let registered = registered.clone();
-                    async move { registered.map(Json).ok_or(StatusCode::SERVICE_UNAVAILABLE) }
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        registered.map(Json).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                    }
                 }),
             )
             .route(
@@ -641,6 +667,7 @@ impl HeldWaitHub {
             calls,
             release,
             answered,
+            registrations,
             server,
         }
     }
@@ -910,15 +937,38 @@ async fn a_piped_one_shot_wait_still_answers_before_exit() {
             ),
             &[env, &[("AMESH_BIND", hub.bind.as_str())][..]].concat(),
         );
+        let evidence = || {
+            format!(
+                "stderr={:?}, registrations={}, hub_answered={}",
+                String::from_utf8_lossy(&output.stderr),
+                hub.registrations.load(Ordering::SeqCst),
+                hub.answered.load(Ordering::SeqCst),
+            )
+        };
+        assert!(output.status.success(), "{me}: {}", evidence());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{me}: one whole reply: {error}; stdout prefix={:?}; {}",
+                String::from_utf8_lossy(&output.stdout)
+                    .chars()
+                    .take(200)
+                    .collect::<String>(),
+                evidence(),
+            )
+        });
+        assert_eq!(reply["id"], 1, "{me}: {}", evidence());
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
         assert!(
-            output.status.success(),
-            "{me}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            whole(&reply, b'w'),
+            "{me}: error={}, isError={}, text_len={}, text_prefix={:?}; {}",
+            reply["error"],
+            reply["result"]["isError"],
+            text.len(),
+            text.chars().take(200).collect::<String>(),
+            evidence()
         );
-        let reply: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| panic!("{me}: one whole reply: {error}"));
-        assert_eq!(reply["id"], 1, "{me}");
-        assert!(whole(&reply, b'w'), "{me}");
         assert_eq!(
             hub.next("amesh_wait")["params"]["arguments"]["from_peer"],
             me

@@ -732,21 +732,61 @@ await test("a settled agent reports idle when pi still says so a second later", 
   assert.equal(await activity(), "work", "a slow idle report still lands before the next prompt's");
 
   /* a run that starts while the idle report is landing waits for it; a shutdown meanwhile
-  ends the session, so the run reports nothing */
-  const after = `${cwd}/reports-after-shutdown`;
+  ends the session, so the run must not touch the stopped session */
   for (const start of ["agent_start", "before_agent_start"]) {
-    const closing = await instance(
-      wrapper(`closing-${start}`, `[ "$2" = idle ] && sleep 0.7; [ "$2" != idle ] && echo "$2" >> ${JSON.stringify(after)}`,
-        `if (args[1] === "idle") sleep(700); else fs.appendFileSync(${JSON.stringify(after)}, args[1] + "\\n");`),
-    );
-    await closing("before_agent_start");
-    await closing("agent_settled", done);
-    await sleep(1100);
-    rmSync(after, { force: true });
-    const run = closing(start);
-    await closing("session_shutdown");
-    await run;
-    assert.ok(!existsSync(after), `${start} reports nothing after the session shut down`);
+    await t.test(`${start} stops after shutdown while idle is in flight`, async () => {
+      const marker = suffix => `${cwd}/closing-${start}-${suffix}`;
+      const started = marker("started");
+      const release = marker("release");
+      const released = marker("released");
+      const after = marker("after");
+      const closing = await instance(
+        wrapper(`closing-${start}`,
+          `if [ "$2" = idle ]; then
+  touch ${JSON.stringify(started)}
+  i=0
+  while [ ! -f ${JSON.stringify(release)} ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+  [ -f ${JSON.stringify(release)} ] || exit 1
+  touch ${JSON.stringify(released)}
+else echo "$2" >> ${JSON.stringify(after)}; fi`,
+          `if (args[1] === "idle") {
+            fs.writeFileSync(${JSON.stringify(started)}, "");
+            for (let i = 0; i < 200 && !fs.existsSync(${JSON.stringify(release)}); i++) sleep(50);
+            if (!fs.existsSync(${JSON.stringify(release)})) process.exit(1);
+            fs.writeFileSync(${JSON.stringify(released)}, "");
+          } else fs.appendFileSync(${JSON.stringify(after)}, args[1] + "\\n");`),
+      );
+      let closed = false;
+      let sessionReads = 0;
+      const guarded = {
+        ...context,
+        sessionManager: {
+          ...context.sessionManager,
+          getSessionId() {
+            if (closed) sessionReads++;
+            return context.sessionManager.getSessionId();
+          },
+        },
+      };
+      try {
+        await closing("before_agent_start");
+        await closing("agent_settled", done);
+        for (let i = 0; i < 300 && !existsSync(started); i++) await sleep(50);
+        assert.ok(existsSync(started), "the idle report is in flight");
+        rmSync(after, { force: true });
+        const run = closing(start, guarded);
+        const shutdown = closing("session_shutdown");
+        closed = true;
+        await shutdown;
+        writeFileSync(release, "");
+        await run;
+        assert.ok(existsSync(released), "the idle report passed the release barrier");
+        assert.equal(sessionReads, 0, "the stopped session must not be read");
+        assert.ok(!existsSync(after), `${start} reports nothing after the session shut down`);
+      } finally {
+        writeFileSync(release, "");
+      }
+    });
   }
 });
 execFileSync(executable, ["peer", "ack", promptAsk.correlation_id]);
