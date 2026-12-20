@@ -7018,6 +7018,115 @@ fn hook_ws_leaves_an_inbox_its_host_left_behind() {
     }
 }
 
+/* the orphan: the host died with its socket file in place, nothing is queued, and the hub is
+up. The drainer used to ping on every beat and never ask whether the inbox still answered,
+so the hub kept the peer online until the drainer was killed by hand */
+#[test]
+fn hook_ws_leaves_a_dead_inbox_once_it_has_been_idle_for_the_span() {
+    let mut sandbox = Sandbox::new();
+    let worker = sandbox.id("worker");
+    sandbox.start();
+    register_drain_peer(&sandbox, "claude-code");
+    let sock = inbox_name(sandbox.root.join("dead-idle.s"));
+    drop(ClaudeListener::bind(&sock).unwrap());
+    #[cfg(unix)]
+    assert!(sock.exists());
+    let mut child = sandbox
+        .command()
+        .args(["hook", "ws", "--peer-id", worker])
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+        .env("AMESH_WS_BEAT_SECS", "1")
+        .env("AMESH_WS_RETRY_SECS", "2")
+        .env("AMESH_UNANSWERED_INBOX_SECS", "2")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut exited = None;
+    while exited.is_none() && Instant::now() < deadline {
+        exited = child.try_wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        exited.is_some(),
+        "an idle drainer must leave an inbox nobody answers at: {stderr}"
+    );
+    /* On Windows the pipe vanishes with its server, so the endpoint check exits first. */
+    #[cfg(unix)]
+    assert!(
+        stderr.contains("nobody has answered at the inbox socket for 2s, yield"),
+        "expected the idle probe to yield: {stderr}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while peer_is_online(&sandbox, worker) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !peer_is_online(&sandbox, worker),
+        "the idle drainer left its peer online"
+    );
+}
+
+/* Windows probes with WaitNamedPipeW, which never opens an inbox connection. */
+#[cfg(unix)]
+#[test]
+fn hook_ws_skips_idle_probes_during_claude_inbox_traffic() {
+    let mut sandbox = Sandbox::new();
+    let worker = sandbox.id("worker");
+    sandbox.start();
+    register_drain_peer(&sandbox, "claude-code");
+    register_boss(&sandbox);
+    let sock = inbox_name(sandbox.root.join("busy.s"));
+    let listener = live_inbox(&sock);
+    let _child = KillChild(Some(
+        sandbox
+            .command()
+            .args(["hook", "ws", "--peer-id", worker])
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+            .env("AMESH_WS_BEAT_SECS", "1")
+            .env("AMESH_UNANSWERED_INBOX_SECS", "3")
+            .spawn()
+            .unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut sizes = Vec::new();
+    for i in 0..11 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(550));
+        }
+        sandbox.json(
+            &["peer", "notify", worker, "busy", "--from-peer", "boss"],
+            None,
+        );
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "delivery {i} timed out: {sizes:?}"
+            );
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let bytes = stream.read_to_end(&mut Vec::new()).unwrap();
+                    if i > 0 || bytes > 0 {
+                        sizes.push(bytes);
+                    }
+                    if bytes > 0 {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    assert!(!sizes.contains(&0), "empty probe during traffic: {sizes:?}");
+}
+
 #[test]
 fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
     use std::io::BufRead;

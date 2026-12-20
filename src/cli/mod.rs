@@ -4693,6 +4693,13 @@ async fn hook_ws_once(
         record_inbox_socket(peer_id, socket);
     }
     let mut inbox_fail = 0u8;
+    /* when the queue last held something; an inbox is asked about only once it has been
+    empty since then for the whole span */
+    let mut idle_since = Instant::now();
+    let span = Duration::from_secs(env_secs(
+        "AMESH_UNANSWERED_INBOX_SECS",
+        UNANSWERED_INBOX_SECS,
+    ));
     /* the session the stream names owns what is queued from here on, and its thread is
     looked up on the first frame after connected rather than here */
     let mut app: Option<AppSink> = None;
@@ -4811,6 +4818,7 @@ async fn hook_ws_once(
                     }
                     let token = claude_inbox_token();
                     enqueue_hook_inbound(queued, record, depth_warned);
+                    idle_since = Instant::now();
                     let acked =
                         flush_claude_inbox(socket, token.as_deref(), queued, owner.as_deref(), (&mut inbox_fail, unanswered)).await;
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
@@ -4862,8 +4870,17 @@ async fn hook_ws_once(
                     if !hook_ws_recv(&mut ws, accepted, acked, None).await {
                         return Ok((false, greeted));
                     }
-                    if inbox_fail > 0 && claude_host_gone(socket, unanswered).await {
-                        return Ok((true, greeted));
+                    /* A killed host can leave its socket behind. Without a failed inject
+                    to trigger a probe, check an empty inbox once per idle span. */
+                    if inbox_fail > 0 {
+                        if claude_host_gone(socket, unanswered).await {
+                            return Ok((true, greeted));
+                        }
+                    } else if queued.is_empty() && idle_since.elapsed() >= span {
+                        if claude_host_gone(socket, unanswered).await {
+                            return Ok((true, greeted));
+                        }
+                        idle_since = Instant::now();
                     }
                 }
                 last_ping = hook_ping(unloaded_thread.as_deref(), owner.as_deref(), delivery);
