@@ -354,6 +354,39 @@ fn lost_session_registration_response() -> Value {
 }
 
 #[test]
+fn session_registration_refusal_reports_only_the_status_to_the_host() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let rows = ["claude-code", "codex"].map(|backend| {
+        let output = sandbox.run(
+            &[
+                "hook",
+                "session",
+                "--backend",
+                backend,
+                "--peer-id",
+                "bad!id",
+            ],
+            Some(json!({"session_id": backend, "cwd": sandbox.root})),
+        );
+        (backend, output)
+    });
+    for (backend, output) in &rows {
+        assert!(output.status.success(), "{rows:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hook = &body["hookSpecificOutput"];
+        assert_eq!(hook["hookEventName"], "SessionStart", "{backend}");
+        let context = hook["additionalContext"].as_str().unwrap();
+        assert!(!context.contains("1-128"), "{backend}: {context}");
+        assert_eq!(context, "amesh: session registration failed (HTTP 400), so this session may not be on the mesh.", "{backend}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("POST /peers: HTTP 400"),
+            "{backend}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn session_registration_lost_response_explains_unknown_outcome() {
     lost_session_registration_response();
 }

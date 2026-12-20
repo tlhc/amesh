@@ -5624,23 +5624,26 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
             ensure_daemon();
             register()?
         }
-        /* a hub this hook may start that does not answer would leave the session silent; the
-        agent reads that it may be off the mesh in the context it is handed */
+        /* tell the session when registration is refused or a hub this hook may start
+        does not answer */
         Err(error)
             if event == "SessionStart"
                 && backend != Backend::Pi
                 && backend != Backend::OpenCode
-                && bind_addr().is_ok_and(local_spawn_bind)
-                && is_transport_error(error.as_ref()) =>
+                && (matches!(
+                    error.downcast_ref::<HubError>(),
+                    Some(HubError::Status { .. })
+                ) || (bind_addr().is_ok_and(local_spawn_bind)
+                    && is_transport_error(error.as_ref()))) =>
         {
             let bind = bind_addr().map(|addr| addr.to_string()).unwrap_or_default();
-            let context = if matches!(
-                error.downcast_ref::<HubError>(),
-                Some(HubError::Incomplete(_))
-            ) {
-                format!("amesh: the hub at {bind} gave no complete response; this session may already be registered. Check `amesh peer list`; if the peer is missing, run `amesh doctor`.")
-            } else {
-                format!("amesh: the hub at {bind} did not answer, so this session may not be on the mesh; run `amesh doctor` to see why.")
+            let context = match error.downcast_ref::<HubError>() {
+                Some(HubError::Status { code, .. }) => {
+                    eprintln!("amesh: {error}");
+                    format!("amesh: session registration failed (HTTP {code}), so this session may not be on the mesh.")
+                }
+                Some(HubError::Incomplete(_)) => format!("amesh: the hub at {bind} gave no complete response; this session may already be registered. Check `amesh peer list`; if the peer is missing, run `amesh doctor`."),
+                _ => format!("amesh: the hub at {bind} did not answer, so this session may not be on the mesh; run `amesh doctor` to see why."),
             };
             println!(
                 "{}",
