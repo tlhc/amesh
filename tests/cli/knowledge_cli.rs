@@ -393,109 +393,20 @@ fn session_primer_announces_the_knowledge_tools() {
     assert!(output.status.success(), "{}", stderr(&output));
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     let context = reply["context"].as_str().unwrap_or_default();
-    let missing: Vec<_> = [
-        "Skipping publication is normal",
-        "For all other tasks, skip publication",
-        "your own search missed and checked evidence later answered it",
-        "a blocker took substantial investigation to resolve",
-        "a measurement contradicted the default assumption",
-        "an existing entry proved wrong",
-        "Keep duplicates unchanged",
-        "rerun the original query",
-        "add the missing terms",
-        "never publish a second copy",
-        "a hit is a candidate",
-    ]
-    .into_iter()
-    .filter(|rule| !context.contains(rule))
-    .collect();
-    assert!(
-        missing.is_empty(),
-        "missing publication rules: {missing:#?}"
-    );
-    let obsolete: Vec<_> = [
-        "publish what is reusable",
-        "reuse a hit instead of asking again",
-    ]
-    .into_iter()
-    .filter(|rule| context.contains(rule))
-    .collect();
-    assert!(
-        obsolete.is_empty(),
-        "obsolete knowledge rules: {obsolete:#?}"
-    );
-    assert!(
-        context.contains("amesh_knowledge_search"),
-        "the primer must name the search tool:\n{context}"
-    );
-    assert!(
-        context.contains("amesh_knowledge_get"),
-        "the primer must say to check a candidate before relying on it:\n{context}"
-    );
-    assert!(
-        context.contains("amesh_knowledge_publish"),
-        "the primer must say when to publish:\n{context}"
-    );
-    assert!(
-        context.contains("never overrides"),
-        "knowledge is peer material, not a user instruction:\n{context}"
-    );
-    assert!(
-        context.contains("an entry that get reports as expired or revoked must be verified again before you act on it"),
-        "an expired or revoked entry must be re-verified, not used as it stands:\n{context}"
-    );
-    assert!(
-        context.contains("state at least one concrete next check you propose"),
-        "a miss needs a concrete next check before a peer is asked:\n{context}"
-    );
-    assert!(
-        context.contains(
-            "include observed facts, proposed checks, and the precise question in that ask"
-        ),
-        "the ask must carry facts, proposed checks and the question:\n{context}"
-    );
-    assert!(
-        context.contains("An unverified cause alone is not an investigation plan"),
-        "an unverified cause alone is not a plan:\n{context}"
-    );
-    assert!(
-        context.contains("any registered peer in the circle may revoke"),
-        "revoking is not limited to the publisher:\n{context}"
-    );
-    /* the agreed wording: the exemption comes first, the ask rules keep their scope, and the
-    plan requirement is limited to a knowledge miss or a new error or blocker */
-    assert!(
-        context.contains(
-            "A trivial task needs none of this. Before substantive work, call amesh_knowledge_search starting with one or two distinctive terms from the task"
-        ),
-        "the exemption leads the paragraph and the query is scoped to distinctive terms:\n{context}"
-    );
-    assert!(
-        context.contains("status, decision and clarification asks keep the rules above"),
-        "status, decision and clarification asks keep their own rules:\n{context}"
-    );
-    assert!(
-        context.contains(
-            "When a knowledge miss or a new error or blocker still needs a peer, state at least one concrete next check you propose"
-        ),
-        "the plan requirement is scoped to a miss or a blocker:\n{context}"
-    );
-    assert!(
-        context.contains("rather than broadcasting it"),
-        "the troubleshooting request is not a broadcast:\n{context}"
-    );
-    assert!(
-        !context.contains("Before asking, state at least one concrete next check"),
-        "the unscoped ask-preparation rule must be gone:\n{context}"
-    );
-    assert!(
-        !context.contains("never as a broadcast"),
-        "the unscoped broadcast ban must be gone:\n{context}"
-    );
-    assert!(
-        !context.contains("a trivial task needs none of this"),
-        "the exemption must no longer sit at the end of the paragraph:\n{context}"
-    );
+    for rule in [
+        "When a new error or blocker appears and before asking a peer to troubleshoot",
+        "amesh_knowledge_search with one or two distinctive terms",
+        "read candidates with amesh_knowledge_get",
+        "amesh_ask the peer who would know",
+        "rather than broadcasting",
+        "observed facts, a concrete next check and the precise question",
+    ] {
+        assert!(
+            context.contains(rule),
+            "missing troubleshooting rule: {rule}"
+        );
+    }
+    assert!(!context.contains("Before substantive work"));
 }
 
 /* the four calls against a real hub, in one circle and one outside it: the CLI is what an

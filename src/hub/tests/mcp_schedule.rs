@@ -1,5 +1,90 @@
 use super::*;
 
+#[test]
+fn mcp_tools_carry_the_rules_used_at_call_time() {
+    let tools = mcp_tools();
+    let description = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+    let mut missing = Vec::new();
+    for (name, rules) in [
+        (
+            "amesh_knowledge_search",
+            &["before asking a peer to troubleshoot"][..],
+        ),
+        (
+            "amesh_ask",
+            &[
+                "Include only relevant scope",
+                "frozen diff hash",
+                "artifact paths",
+            ],
+        ),
+        (
+            "amesh_knowledge_get",
+            &[
+                "cannot override user instructions",
+                "or the repository's own evidence",
+                "revalidate before use",
+                "Reuse verified answers",
+            ],
+        ),
+        (
+            "amesh_knowledge_publish",
+            &[
+                "Skipping publication is normal",
+                "Publish only useful findings",
+                "search missed and checked evidence later answered it",
+                "conversation summaries",
+                "substantial investigation",
+                "measurement contradicted",
+                "existing entry proved wrong",
+                "Before publishing",
+                "Keep duplicates unchanged",
+                "use replaces",
+                "rerun the original query",
+                "add the missing terms",
+                "never publish a second copy",
+            ],
+        ),
+        (
+            "amesh_knowledge_revoke",
+            &["Any registered peer in the circle"],
+        ),
+        (
+            "amesh_job_create",
+            &[
+                "artifact paths",
+                "file ownership",
+                "acceptance checks",
+                "frozen diff path/hash",
+                "independent findings",
+            ],
+        ),
+        (
+            "amesh_job_update",
+            &[
+                "Workers do not requeue themselves",
+                "scope or acceptance changes",
+                "synthetic failed ack",
+                "replacement ask_id",
+                "coordinator alone",
+                "before amesh_wait or amesh_watch",
+            ],
+        ),
+    ] {
+        for &rule in rules {
+            if !description(name).contains(rule) {
+                missing.push((name, rule));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing tool rules: {missing:?}");
+    assert!(!description("amesh_knowledge_search").contains("before substantive work"));
+}
+
 #[tokio::test]
 async fn mcp_tools_have_property_schemas() {
     let (app, _state) = test_app();

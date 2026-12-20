@@ -47,7 +47,7 @@ pub(crate) fn ttl_days(secs: u64) -> u64 {
 
 pub(crate) fn publish_tool_description() -> String {
     format!(
-        "Publish reusable knowledge you have verified, with applicability and evidence. Same-circle only. Evidence is publisher-reported, not independently certified. Default lifetime {} days, maximum {}; replaces atomically publishes a new entry and revokes the old one.",
+        "Publish reusable knowledge you have verified, with applicability and evidence. Same-circle only. Evidence is publisher-reported, not independently certified. Nothing is captured automatically. Skipping publication is normal. Publish only useful findings when your search missed and checked evidence later answered it, a blocker took substantial investigation, a measurement contradicted an assumption or an existing entry proved wrong. Skip status, progress, conversation summaries, single-lookup facts and unverified causes. Put lasting repository instructions in its documentation. Before publishing, search and get candidates to compare scope and evidence. Keep duplicates unchanged, use replaces for verified corrections or additions in the same scope, and retain distinct scopes or versions. After success rerun the original query or one or two realistic search terms. If searchable fields lack relevant words, add the missing terms with replaces. Otherwise check status and result limits. Keep the query realistic and never publish a second copy to pass the check. Default lifetime {} days, maximum {}; replaces atomically publishes a new entry and revokes the old one.",
         ttl_days(TTL_DEFAULT),
         ttl_days(TTL_MAX),
     )

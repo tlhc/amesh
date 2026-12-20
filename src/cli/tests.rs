@@ -330,15 +330,32 @@ fn mesh_primer_documents_the_folded_watch() {
     assert!(text.contains(
         "amesh_ask arms a watch by default (deadline 300 s; set deadline_seconds to the time you expect)"
     ));
-    assert!(text.contains("Pass watch=false to block in amesh_wait or when you need no reply"));
-    assert!(text
-        .contains("amesh_watch re-arms a watch or registers one late, for example after a resume; without deadline_seconds it uses its own default of 1200 s"));
-    assert!(!text.contains("call amesh_watch(correlation_id) once"));
+    assert!(text.contains("The hub pushes the ack even with watch=false"));
+    assert!(text.contains("Keep the watch while waiting"));
+    assert!(text.contains("one blocking amesh_wait"));
+    assert!(text.contains("amesh_watch re-arms a watch or registers one late, for example after a resume; without deadline_seconds it uses its own default of 1200 s"));
     let claude = mesh_primer("x", Backend::ClaudeCode, "feat-a");
     assert!(
         claude.contains("Waiting for acks: end the turn only when waiting is all that remains. Pushed messages start your next turn")
     );
     assert!(!claude.contains("register the watch and end the turn"));
+}
+
+#[test]
+fn mesh_primer_leaves_tool_policies_to_the_tools() {
+    for backend in Backend::ALL {
+        let primer = mesh_primer("x", backend, "feat-a");
+        for moved in [
+            "Before substantive work",
+            "amesh_knowledge_publish",
+            "amesh_knowledge_revoke",
+            "synthetic failed ack",
+            "Workers do not requeue",
+            "frozen diff path/hash",
+        ] {
+            assert!(!primer.contains(moved), "{backend}: {moved}");
+        }
+    }
 }
 
 #[test]
