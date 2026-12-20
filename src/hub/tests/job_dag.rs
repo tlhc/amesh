@@ -602,6 +602,68 @@ fn acks_for(inbox: &[Value], cid: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn job_status_hints_only_while_the_running_ask_is_open() {
+    let f = team("one", &["boss", "worker"]).await;
+    let id = f
+        .job(json!({"title":"audit", "from_peer":"boss", "assigned_peer":"worker", "watch":false}))
+        .await;
+    let cid = f.ask_id(&id).await;
+    let status = || {
+        f.tool(
+            "amesh_job_status",
+            json!({"job_id":id, "from_peer":"worker"}),
+        )
+    };
+    let (code, body) = status().await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let hint = body["hint"].as_str().expect("open job needs a hint");
+    assert!(
+        hint.contains("its coordinator")
+            && hint.contains("end the turn only")
+            && hint.contains("keep working")
+            && hint.contains("polling"),
+        "{hint}"
+    );
+    /* Even a stale open ask cannot make a non-running job a wait target. */
+    for state in ["queued", "done", "failed", "cancelled"] {
+        f.0.inner.lock().await.jobs.get_mut(&id).unwrap().state = state.into();
+        let (code, row) = status().await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(row.get("hint").is_none(), "{row}");
+    }
+    f.0.inner.lock().await.jobs.get_mut(&id).unwrap().state = "running".into();
+    /* The ack closes the ask before the scheduler settles the job. */
+    assert_eq!(
+        f.ack(&cid, json!({"from_peer":"worker", "message":"done"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, closed) = status().await;
+    assert_eq!(closed["state"], "running");
+    assert!(closed.get("hint").is_none());
+    f.advance().await;
+    let (_, done) = status().await;
+    assert_eq!(done["state"], "done");
+    assert!(done.get("hint").is_none());
+}
+
+#[test]
+fn job_status_and_wait_descriptions_keep_other_work_going() {
+    let tools = mcp_tools();
+    for name in ["amesh_job_status", "amesh_wait", "amesh_watch"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let text = tool["description"].as_str().unwrap();
+        assert!(
+            text.contains("push")
+                && text.contains("keep working without polling")
+                && text.contains("end the turn only when waiting is all that remains"),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn job_dispatch_sends_ask() {
     let f = team("one", &["boss", "w1"]).await;
     let id = f

@@ -37,6 +37,13 @@ async fn mcp_wait_reports_the_answer_without_the_question() {
         hint.contains("peer-message") && hint.contains("at most once") && hint.contains("amesh_watch"),
         "an open wait must tell a connected asker the ack is pushed and the wait is called once: {open}"
     );
+    assert!(
+        hint.contains("pushed")
+            && hint.contains("Keep working")
+            && hint.contains("No polling")
+            && hint.contains("End turn only if just waiting"),
+        "{hint}"
+    );
     let mut legacy = open.clone();
     for field in [
         "schema_version",

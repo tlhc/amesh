@@ -3872,7 +3872,9 @@ const CODEX_WAIT_SECS: u64 = 8;
 hub sees its link to the drainer, not the drainer's hand-off to the model, so the hint
 states an expectation and asks for one call per ask */
 const WAIT_OPEN_HINT: &str =
-    "still open; the ack and amesh_watch events reach you as a peer-message, so call amesh_wait at most once per ask and end the turn";
+    "Ack + amesh_watch pushed as peer-message. Wait at most once. Keep working. No polling. End turn only if just waiting.";
+const JOB_OPEN_HINT: &str =
+    "The hub pushes the job result to its coordinator as an ack, so keep working without polling and end the turn only when waiting is all that remains.";
 
 fn wait_default_secs(backend: Option<&str>) -> u64 {
     if backend == Some("codex") {
@@ -6685,7 +6687,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Show a job",
+                &format!("Show a job. {JOB_OPEN_HINT}"),
                 json!({"job_id": {"type": "string"}, "cross_circle": {"type": "boolean"}}),
                 &["job_id"],
             );
@@ -6787,7 +6789,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Wait for an ask ack, blocking; amesh_watch is the default and returns at once. Call amesh_wait at most once per ask: when the result carries a hint, the ack is pushed to you as a peer-message, so end the turn. timeout_seconds is capped at 50 (default 45; 8 for Codex callers, whose MCP calls run inside an exec cell). It returns early when the recipient stops at a prompt or ends its turn. timed_out=true means the wait window expired while the ask was still open; failed reports failure of the ask itself.",
+                "Wait for an ask ack, blocking; amesh_watch is the default and returns at once. Call amesh_wait at most once per ask: when the result carries a hint, the ack is pushed to you as a peer-message, so keep working without polling and end the turn only when waiting is all that remains. timeout_seconds is capped at 50 (default 45; 8 for Codex callers, whose MCP calls run inside an exec cell). It returns early when the recipient stops at a prompt or ends its turn. timed_out=true means the wait window expired while the ask was still open; failed reports failure of the ask itself.",
                 json!({
                     "correlation_id": {"type": "string"},
                     "timeout_seconds": {"type": "integer"}
@@ -6868,7 +6870,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then end the turn; amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
+                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then keep working without polling and end the turn only when waiting is all that remains. amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
                 json!({
                     "correlation_id": {"type": "string"},
                     "deadline_seconds": {"type": "integer"}
@@ -7179,7 +7181,17 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
             if worker.is_none() {
                 check_job_circle(scope.as_deref(), &job.circle)?;
             }
-            json!(job).to_string()
+            let mut status = json!(job);
+            if job.state == "running"
+                && job
+                    .ask_id
+                    .as_deref()
+                    .and_then(|id| hub.asks.get(id))
+                    .is_some_and(|ask| ask.open)
+            {
+                status["hint"] = json!(JOB_OPEN_HINT);
+            }
+            status.to_string()
         }
         "amesh_job_history" => {
             let id = args.get("job_id").and_then(Value::as_str).unwrap_or("");
