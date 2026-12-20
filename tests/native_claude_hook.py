@@ -68,8 +68,21 @@ class ClaudeHookAcceptance(unittest.TestCase):
                 requests = [entry for entry in model.requests() if entry["path"] == "/v1/messages"]
                 self.assertTrue(requests, host.stderr)
                 messages = requests[0]["body"].get("messages", [])
-                self.assertIn("SessionStart hook additional context: amesh: you are hook-probe in circle",
-                              "\n".join(strings(messages)))
+                expected = "SessionStart hook additional context: amesh: you are hook-probe in circle"
+                context = "\n".join(strings(messages))
+                if expected not in context:
+                    hooks = []
+                    for transcript in (home / ".claude/projects").glob("*/*.jsonl"):
+                        for line in transcript.read_bytes().splitlines():
+                            try:
+                                entry = json.loads(line)
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                continue
+                            hook = entry.get("attachment") if isinstance(entry, dict) else None
+                            if isinstance(hook, dict) and hook.get("hookEvent") == "SessionStart":
+                                hooks.append({k: str(hook[k])[:300] for k in
+                                              ("type", "hookName", "exitCode", "stderr", "stdout", "content") if k in hook})
+                    self.fail(f"Missing {expected!r}. SessionStart hooks: {hooks[-10:]}")
             finally:
                 model.stop()
                 pids = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
