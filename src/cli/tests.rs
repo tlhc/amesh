@@ -336,9 +336,33 @@ fn mesh_primer_documents_the_folded_watch() {
     assert!(!text.contains("call amesh_watch(correlation_id) once"));
     let claude = mesh_primer("x", Backend::ClaudeCode, "feat-a");
     assert!(
-        claude.contains("Waiting for acks: end the turn; the pushed messages start your next turn")
+        claude.contains("Waiting for acks: end the turn only when waiting is all that remains. Pushed messages start your next turn")
     );
     assert!(!claude.contains("register the watch and end the turn"));
+}
+
+#[test]
+fn mesh_primer_explains_waiting_on_every_backend() {
+    let mut missing = Vec::new();
+    for backend in Backend::ALL {
+        let text = mesh_primer("x", backend, "feat-a");
+        let claude = backend == Backend::ClaudeCode;
+        assert_eq!(text.contains("run_in_background"), claude, "{backend}");
+        assert_eq!(
+            text.contains("amesh peer wait <correlation_id>"),
+            claude,
+            "{backend}"
+        );
+        if (!claude
+            && !text.contains("Waiting for acks: the hub pushes replies. Keep working and end the turn only when waiting is all that remains."))
+            || !text
+                .contains("Do not poll amesh_job_status, amesh_list_peers or amesh_wait in a loop.")
+            || !text.contains("Never chain amesh_wait calls.")
+        {
+            missing.push(backend);
+        }
+    }
+    assert!(missing.is_empty(), "missing wait instructions: {missing:?}");
 }
 
 #[test]

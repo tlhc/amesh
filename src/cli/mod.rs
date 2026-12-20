@@ -5267,9 +5267,12 @@ fn mesh_primer(peer_id: &str, backend: Backend, circle: &str) -> String {
             "\nClaude SendMessage addresses Claude's native roster. To reach amesh peers, use amesh_job_create(), amesh_ask(), amesh_ack(), amesh_notify_peer() according to the rules above.",
         );
         text.push_str(
-            "\nWaiting for acks: end the turn; the pushed messages start your next turn. When the turn must stay open (an active goal, other work), run `amesh peer wait <correlation_id> --timeout-seconds 1200` with Bash run_in_background, one barrier per ask at a time, keep working, and end the turn once waiting is the only work left. Its exit arrives as a task notification and exit 0 only means the command ended, so read the JSON: open false is the result and is informational when the pushed ack already arrived; open true means the deadline passed, so re-read the ask before re-arming once; the barrier retries an unreachable hub within its budget; on an error, check the hub and re-read the ask before re-arming. Never chain amesh_wait calls.",
+            "\nWaiting for acks: end the turn only when waiting is all that remains. Pushed messages start your next turn. When the turn must stay open (an active goal, other work), run `amesh peer wait <correlation_id> --timeout-seconds 1200` with Bash run_in_background, one barrier per ask at a time, keep working, and end the turn once waiting is the only work left. Its exit arrives as a task notification and exit 0 only means the command ended, so read the JSON: open false is the result and is informational when the pushed ack already arrived; open true means the deadline passed, so re-read the ask before re-arming once; the barrier retries an unreachable hub within its budget; on an error, check the hub and re-read the ask before re-arming.",
         );
+    } else {
+        text.push_str("\nWaiting for acks: the hub pushes replies. Keep working and end the turn only when waiting is all that remains.");
     }
+    text.push_str(" Do not poll amesh_job_status, amesh_list_peers or amesh_wait in a loop. Never chain amesh_wait calls.");
     text
 }
 
