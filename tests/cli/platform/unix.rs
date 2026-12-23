@@ -456,3 +456,109 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
         panic!("harness still running after {limit:?}; it printed:\n{printed}");
     })
 }
+
+fn tui_on_pty(pipe: bool) {
+    use super::super::KillChild;
+    use std::{
+        os::{fd::FromRawFd, unix::process::CommandExt},
+        ptr::null_mut,
+    };
+    let sandbox = Sandbox::new();
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 33,
+        ws_col: 46,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    /* Take ownership of both descriptors and keep the master out of the child. */
+    let (mut terminal, tty) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                null_mut(),
+                null_mut(),
+                &raw mut size
+            ),
+            0
+        );
+        let pair = (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave));
+        for fd in [master, slave] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        pair
+    };
+    let mut cmd = sandbox.command();
+    if !pipe {
+        cmd.stdin(tty.try_clone().unwrap());
+    }
+    cmd.args(["tui", "--all"])
+        .stdout(tty.try_clone().unwrap())
+        .stderr(tty);
+    /* With piped input, raw mode uses the controlling terminal. */
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || (pipe && libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0) {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut guard = KillChild(Some(cmd.spawn().unwrap()));
+    drop(cmd);
+    let child = guard.0.as_mut().unwrap();
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut output = Vec::new();
+    let mut buf = [0; 4096];
+    let mut poll = libc::pollfd {
+        fd: master,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    /* On macOS a session leader can wait in exit until the master reads
+    even the error message printed after leaving the alternate screen. */
+    while Instant::now() < deadline {
+        if unsafe { libc::poll(&mut poll, 1, 50) } > 0 {
+            let Ok(n @ 1..) = terminal.read(&mut buf) else {
+                break;
+            };
+            output.extend_from_slice(&buf[..n]);
+            if !pipe && output.windows(8).any(|s| s == b"\x1b[?1049h") {
+                break;
+            }
+        } else if child.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    drop(terminal);
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("\x1b[?1049h"),
+        "no alternate screen: {text:?}"
+    );
+    if pipe {
+        assert!(
+            text.contains("\x1b[?1049l"),
+            "stdin closed but the live terminal was not restored: {text:?}"
+        );
+    }
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "tui did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !pipe {
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn tui_exits_cleanly_when_the_terminal_closes() {
+    tui_on_pty(false);
+}
+
+#[test]
+fn tui_restores_a_live_terminal_when_only_stdin_closes() {
+    tui_on_pty(true);
+}

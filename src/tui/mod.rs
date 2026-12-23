@@ -2544,7 +2544,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     stop_on_signals(&stop);
     exit_on_hangup();
     let mut app = App::new(opts);
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = ratatui::try_init().inspect_err(|_| restore_terminal())?;
     let mut tick = 0usize;
     let mut asked = Want::default();
     let result = (|| -> Result<()> {
@@ -2593,18 +2593,24 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     })();
-    ratatui::restore();
+    restore_terminal();
     result
 }
 
-/* crossterm's reader never leaves event::poll once the terminal hangs up: its read loop
-stops only on WouldBlock, and a closed pane reads EOF forever. The restore is for form: its
-writes go to a terminal that is gone */
+/* Stdin can be a closed pipe with a live terminal. If restore fails,
+exit before Terminal::drop tries to print to a dead one. */
+fn restore_terminal() {
+    if ratatui::try_restore().is_err() {
+        std::process::exit(0);
+    }
+}
+
+/* Crossterm can stay inside event::poll forever on EOF. */
 fn exit_on_hangup() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(250));
         if crate::sys::stdin_hung_up() {
-            ratatui::restore();
+            let _ = ratatui::try_restore();
             std::process::exit(0);
         }
     });
