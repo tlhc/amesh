@@ -1,0 +1,567 @@
+--- a list 46x33
+
+ ╺┓     ┏━┓ ╺┳╸ ╻ ╻ ┏━╸ ╻┏╸
+  ┃     ┗━┓  ┃  ┃ ┃ ┃   ┣┻┓
+ ┏┻╸    ┗━┛  ╹  ┗━┛ ┗━╸ ╹ ╹
+ ┃   1 open, 2 answered
+ ┃
+ ┣━▶ builder ━━━━━━━━━━━━━━━━╸  ╺━━━━━ reader
+ ┃   Check input. Check output. Check
+ ┃   results. Keep both logs.
+ ┃   idle for 4 min, no answer yet
+ ┃
+ ┣━● someone ━━━━━━━━━━━━━━━━━━━━━━━━━ tester
+ ┃   Check build
+ ┃   3 min so far
+ ┃
+ ┣━× someone ────────────────────────── build
+ │   question bad
+ │   Check failed
+ │
+ └─✓ someone ───────────────────────── reader
+     question old
+     closed without an answer
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- a empty 46x33
+
+ ┏┓╻ ┏━┓    ┏━┓ ┏━┓ ╻┏╸ ┏━┓
+ ┃┃┃ ┃ ┃    ┣━┫ ┗━┓ ┣┻┓ ┗━┓
+ ╹┗┛ ┗━┛    ╹ ╹ ┗━┛ ╹ ╹ ┗━┛
+
+
+     Questions between your agents show up
+     here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- a reading 46x33
+
+ ┏━┓ ╺┳╸ ╻ ╻ ┏━╸ ╻┏╸
+ ┗━┓  ┃  ┃ ┃ ┃   ┣┻┓
+ ┣━┛  ╹  ┗━┛ ┗━╸ ╹ ╹
+ ┃   builder to reader, 5 min ago
+ ┃
+ ┃   Check input.
+ ┃
+ ┃   Check input.
+ ┃   Check output.
+ ┃   Check results.
+ ┃   Keep both logs.
+ ┃
+ ┣━  details
+ ┃   ask ask-00000001
+ ┃   sent 01:18
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+
+ esc back  j k line  space b page        100%
+--- e list 46x33
+
+  ┏┓
+  ┃┃                               ┏┓
+ ┏┛┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┗━━━━━━━
+ ┃   6 in the last hour               1 h ago
+ ┃
+ ┣━▶ reader answered lead               1 min
+ ┃   Check complete
+ ┃
+ ┣━× build could not finish             1 min
+ ┃   Check failed
+ ┃
+ ┣━● lead gave build a job              1 min
+ ┃   Check logs
+ ┃
+ ┣━● build told tester                  1 min
+ ┃   Check code
+ ┃
+ ┣━● build told everyone                1 min
+ ┃   Check schedule
+ ┃
+ ┣━● lead said                          1 min
+ ┃
+ ┃   quiet for 1 h
+ ┃
+ ┗━● builder asked reader                 1 h
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- e empty 46x33
+
+ ┏━┓ ╻ ╻   ┏━╸ ┏┓╻ ┏━╸ ┏━╸
+ ┗━┓ ┃ ┃   ┣╸  ┃┃┃ ┃   ┣╸
+ ┗━┛ ╹ ┗━╸ ┗━╸ ╹┗┛ ┗━╸ ┗━╸
+
+
+     What your agents tell each other shows
+     up here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- e reading 46x33
+
+ ┏━┓ ┏┓╻ ┏━┓ ╻ ╻ ┏━╸ ┏━┓ ┏━╸ ╺┳┓
+ ┣━┫ ┃┃┃ ┗━┓ ┃╻┃ ┣╸  ┣┳┛ ┣╸   ┃┃
+ ┃ ╹ ╹┗┛ ┗━┛ ┗┻┛ ┗━╸ ╹┗╸ ┗━╸ ╺┻┛
+ ┃   01:21
+ ┃
+ ┃   reader answered lead
+ ┃
+ ┃   Check complete
+ ┃   Ready to run
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+
+ esc back  j k line  space b page        100%
+--- i list 46x33
+
+ ┏━┓    ┏┓╻ ┏━┓ ╺┳╸ ┏━╸ ┏━┓
+  ━┫    ┃┃┃ ┃ ┃  ┃  ┣╸  ┗━┓
+ ┣━┛    ╹┗┛ ┗━┛  ╹  ┗━╸ ┗━┛
+ ┃   2 end this week                 72 ended
+ ┃
+ ┣━▶━━━━━━━━━━━━━━━━━━━━━━━━━━━╸ 30 days left
+ ┃   Check full; rerun once after a clean
+ ┃   build
+ ┃
+ ┣━━━━━━━╸ 5 days left
+ ┃   Check soon; rerun once after a clean
+ ┃   build
+ ┃
+ ┣━━━━╸ 24 h left
+ │   Check short; rerun once after a clean
+ │   build
+ │
+ ├─· Check removed; rerun once…     withdrawn
+ └─· Check old; rerun once after a…     ended
+     70 more are not listed
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- i empty 46x33
+
+ ┏┓╻ ┏━┓    ┏┓╻ ┏━┓ ╺┳╸ ┏━╸ ┏━┓
+ ┃┃┃ ┃ ┃    ┃┃┃ ┃ ┃  ┃  ┣╸  ┗━┓
+ ╹┗┛ ┗━┛    ╹┗┛ ┗━┛  ╹  ┗━╸ ┗━┛
+
+
+     What your agents learn and write down
+     shows up here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- i reading 46x33
+
+ ┏┓╻ ┏━┓ ╺┳╸ ┏━╸
+ ┃┃┃ ┃ ┃  ┃  ┣╸
+ ┃┗┛ ┗━┛  ╹  ┗━╸
+ ┃   peer-a, Jan 1
+ ┃
+ ┃   Check full; rerun once after a clean
+ ┃   build
+ ┃
+ ┃   first line
+ ┃   indented line
+ ┃
+ ┣━  holds for
+ ┃   src/hub
+ ┃
+ ┣━  evidence
+ ┃   cargo test
+ ┃
+ ┣━  details
+ ┃   note full
+ ┃   by peer-a / session-a
+ ┃   written 1970-01-01 00:15
+ ┃   ends 1970-01-31 01:23
+ ┃   circle sample
+ ┃   The author reports this. The hub does
+ ┃   not check it.
+ ┃
+ ┃
+ ┃
+ ┃
+ ┃
+
+ esc back  j k line  space b page        100%
+--- a list 30x20
+
+ ╺┓     ┏━┓ ╺┳╸ ╻ ╻ ┏━╸ ╻┏╸
+  ┃     ┗━┓  ┃  ┃ ┃ ┃   ┣┻┓
+ ┏┻╸    ┗━┛  ╹  ┗━┛ ┗━╸ ╹ ╹
+ ┃   1 open, 2 answered
+ ┃
+ ┣━▶ builder ━━━━━╸  ╺ reader
+ ┃   Check input. Check…
+ ┃   idle for 4 min, no answ…
+ ┃
+ ┣━● someone ━━━━━━━━━ tester
+ ┃   Check build
+ ┃   3 min so far
+ ┃
+ ┗━× someone ────────── build
+     question bad
+     Check failed
+
+     1 more below
+ esc  c  a asks  e  i
+--- e list 30x20
+
+  ┏┓
+  ┃┃           ┏┓
+ ┏┛┗━━━━━━━━━━━┛┗━━━━━━━━━━━
+ ┃   6 in the last hour
+ ┃
+ ┣━▶ reader answered l… 1 min
+ ┃   Check complete
+ ┃
+ ┣━× build could not f… 1 min
+ ┃   Check failed
+ ┃
+ ┣━● lead gave build a… 1 min
+ ┃   Check logs
+ ┃
+ ┗━● build told tester  1 min
+     Check code
+
+     3 more below
+ esc  c  a  e events  i
+--- i list 30x20
+
+ ┏━┓    ┏┓╻ ┏━┓ ╺┳╸ ┏━╸ ┏━┓
+  ━┫    ┃┃┃ ┃ ┃  ┃  ┣╸  ┗━┓
+ ┣━┛    ╹┗┛ ┗━┛  ╹  ┗━╸ ┗━┛
+ ┃   2 end this week
+ ┃
+ ┣━▶━━━━━━━━━━━╸ 30 days left
+ ┃   Check full; rerun once
+ ┃   after a clean build
+ ┃
+ ┣━━━━━╸ 5 days left
+ ┃   Check soon; rerun once
+ ┃   after a clean build
+ ┃
+ ┗━━━━╸ 24 h left
+     Check short; rerun once
+     after a clean build
+     2 more below
+
+ esc  c  a  e  i notes
+--- a list 80x24
+
+ ╺┓     ┏━┓ ╺┳╸ ╻ ╻ ┏━╸ ╻┏╸
+  ┃     ┗━┓  ┃  ┃ ┃ ┃   ┣┻┓
+ ┏┻╸    ┗━┛  ╹  ┗━┛ ┗━╸ ╹ ╹
+ ┃   1 open, 2 answered
+ ┃
+ ┣━▶ builder ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸  ╺━━━━━━━━━━━━━━━━ reader
+ ┃   Check input. Check output. Check results. Keep both logs.
+ ┃   idle for 4 min, no answer yet
+ ┃
+ ┣━● someone ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ tester
+ ┃   Check build
+ ┃   3 min so far
+ ┃
+ ┣━× someone ──────────────────────────────────────────────────────────── build
+ │   question bad
+ │   Check failed
+ │
+ └─✓ someone ─────────────────────────────────────────────────────────── reader
+     question old
+     closed without an answer
+
+
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit
+--- e list 80x24
+
+   ┏┓
+   ┃┃                                                               ┏┓
+ ┏━┛┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┗━━━━━━━━
+ ┃   6 in the last hour                                                 1 h ago
+ ┃
+ ┣━▶ reader answered lead                                                 1 min
+ ┃   Check complete
+ ┃
+ ┣━× build could not finish                                               1 min
+ ┃   Check failed
+ ┃
+ ┣━● lead gave build a job                                                1 min
+ ┃   Check logs
+ ┃
+ ┣━● build told tester                                                    1 min
+ ┃   Check code
+ ┃
+ ┣━● build told everyone                                                  1 min
+ ┃   Check schedule
+ ┃
+ ┗━● lead said                                                            1 min
+     1 more below
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit
+--- i list 80x24
+
+ ┏━┓    ┏┓╻ ┏━┓ ╺┳╸ ┏━╸ ┏━┓
+  ━┫    ┃┃┃ ┃ ┃  ┃  ┣╸  ┗━┓
+ ┣━┛    ╹┗┛ ┗━┛  ╹  ┗━╸ ┗━┛
+ ┃   2 end this week                                                   72 ended
+ ┃
+ ┣━▶━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸ 30 days left
+ ┃   Check full; rerun once after a clean build
+ ┃
+ ┣━━━━━━━━━━━━━╸ 5 days left
+ ┃   Check soon; rerun once after a clean build
+ ┃
+ ┣━━━━━╸ 24 h left
+ │   Check short; rerun once after a clean build
+ │
+ ├─· Check removed; rerun once after a clean build                    withdrawn
+ └─· Check old; rerun once after a clean build                            ended
+     70 more are not listed
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit
+--- a list 120x40
+
+ ╺┓     ┏━┓ ╺┳╸ ╻ ╻ ┏━╸ ╻┏╸
+  ┃     ┗━┓  ┃  ┃ ┃ ┃   ┣┻┓
+ ┏┻╸    ┗━┛  ╹  ┗━┛ ┗━╸ ╹ ╹
+ ┃   1 open, 2 answered
+ ┃
+ ┣━▶ builder ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸  ╺━━━━━━━━━━━━━━━━━━━━ reader
+ ┃   Check input. Check output. Check results. Keep both logs.
+ ┃   idle for 4 min, no answer yet
+ ┃
+ ┣━● someone ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ tester
+ ┃   Check build
+ ┃   3 min so far
+ ┃
+ ┣━× someone ──────────────────────────────────────────────────────────────────────── build
+ │   question bad
+ │   Check failed
+ │
+ └─✓ someone ─────────────────────────────────────────────────────────────────────── reader
+     question old
+     closed without an answer
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit
+--- e list 120x40
+
+   ┏┓
+   ┃┃                                                               ┏┓
+ ┏━┛┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┗━━━━━━━━━━━━━━━━━━━━
+ ┃   6 in the last hour                                                             1 h ago
+ ┃
+ ┣━▶ reader answered lead                                                             1 min
+ ┃   Check complete
+ ┃
+ ┣━× build could not finish                                                           1 min
+ ┃   Check failed
+ ┃
+ ┣━● lead gave build a job                                                            1 min
+ ┃   Check logs
+ ┃
+ ┣━● build told tester                                                                1 min
+ ┃   Check code
+ ┃
+ ┣━● build told everyone                                                              1 min
+ ┃   Check schedule
+ ┃
+ ┣━● lead said                                                                        1 min
+ ┃
+ ┃   quiet for 1 h
+ ┃
+ ┗━● builder asked reader                                                               1 h
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit
+--- i list 120x40
+
+ ┏━┓    ┏┓╻ ┏━┓ ╺┳╸ ┏━╸ ┏━┓
+  ━┫    ┃┃┃ ┃ ┃  ┃  ┣╸  ┗━┓
+ ┣━┛    ╹┗┛ ┗━┛  ╹  ┗━╸ ┗━┛
+ ┃   2 end this week                                                               72 ended
+ ┃
+ ┣━▶━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸ 30 days left
+ ┃   Check full; rerun once after a clean build
+ ┃
+ ┣━━━━━━━━━━━━━━━╸ 5 days left
+ ┃   Check soon; rerun once after a clean build
+ ┃
+ ┣━━━━━╸ 24 h left
+ │   Check short; rerun once after a clean build
+ │
+ ├─· Check removed; rerun once after a clean build                                withdrawn
+ └─· Check old; rerun once after a clean build                                        ended
+     70 more are not listed
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  enter open  q quit

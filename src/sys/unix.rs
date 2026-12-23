@@ -297,3 +297,5 @@ pub(crate) fn utc_offset(t: u64) -> i64 {
 pub(crate) fn private(options: &mut OpenOptions) {
     options.mode(0o600);
 }
+
+pub(crate) const ASKS_BACKGROUND: bool = true;

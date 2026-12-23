@@ -1,27 +1,20 @@
 use ratatui::crossterm::event::KeyCode;
 
-pub(crate) const HINT_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Normal,
-    Jump(String),
-    Hint,
     Search(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     None,
-    Pick(usize),
-    Hint(usize),
     Move(i32),
-    /* a page, or to the first or last line, of the full-screen card */
+    /* a page, or to the first or last line, of the reading view */
     Page(i32),
     Edge(i32),
-    Stage(i32),
     Chain(i32),
-    Card(bool),
+    Open(bool),
     Find(i32),
     /* the jobs screen, or HOME from it */
     Jobs,
@@ -31,7 +24,7 @@ pub(crate) enum Act {
     Events,
     /* the knowledge screen and back */
     Knowledge,
-    /* the jobs-screen body: flow or the selected chain's timeline */
+    /* the jobs-screen body: list or time view */
     Timeline,
     Copy(usize),
     Refresh,
@@ -51,61 +44,8 @@ impl Input {
         }
     }
 
-    pub fn candidates(&self, count: usize) -> Vec<usize> {
-        match &self.mode {
-            Mode::Jump(buf) => (1..=count)
-                .filter(|n| n.to_string().starts_with(buf.as_str()))
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /* digits jump as soon as only one number starts with them, so every jump in a chain of up
-    to nine jobs is one key; an ambiguous prefix waits for another digit or Enter, never for a
-    timer */
-    fn digits(&mut self, buf: String, count: usize) -> Act {
-        let hits: Vec<usize> = (1..=count)
-            .filter(|n| n.to_string().starts_with(buf.as_str()))
-            .collect();
-        match hits.as_slice() {
-            [] => Act::None,
-            [only] if only.to_string() == buf => Act::Pick(*only),
-            _ => {
-                self.mode = Mode::Jump(buf);
-                Act::None
-            }
-        }
-    }
-
-    pub fn key(&mut self, code: KeyCode, count: usize) -> Act {
+    pub fn key(&mut self, code: KeyCode) -> Act {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::Hint => match code {
-                KeyCode::Char(c) => HINT_KEYS.find(c).map_or(Act::None, Act::Hint),
-                _ => Act::None,
-            },
-            Mode::Jump(mut buf) => match code {
-                KeyCode::Char(c) if c.is_ascii_digit() => {
-                    buf.push(c);
-                    self.digits(buf, count)
-                }
-                KeyCode::Enter => buf
-                    .parse()
-                    .ok()
-                    .filter(|n| (1..=count).contains(n))
-                    .map_or(Act::None, Act::Pick),
-                KeyCode::Backspace => {
-                    buf.pop();
-                    if !buf.is_empty() {
-                        self.mode = Mode::Jump(buf);
-                    }
-                    Act::None
-                }
-                KeyCode::Esc => Act::None,
-                _ => {
-                    self.mode = Mode::Jump(buf);
-                    Act::None
-                }
-            },
             Mode::Search(mut query) => match code {
                 KeyCode::Char(c) => {
                     query.push(c);
@@ -124,21 +64,12 @@ impl Input {
                 _ => Act::None,
             },
             Mode::Normal => match code {
-                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                    self.digits(c.to_string(), count)
-                }
-                KeyCode::Char('j') | KeyCode::Down => Act::Move(1),
-                KeyCode::Char('k') | KeyCode::Up => Act::Move(-1),
-                KeyCode::Char('l') | KeyCode::Right => Act::Stage(1),
-                KeyCode::Char('h') | KeyCode::Left => Act::Stage(-1),
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Right => Act::Move(1),
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::Left => Act::Move(-1),
                 KeyCode::Tab => Act::Chain(1),
                 KeyCode::BackTab => Act::Chain(-1),
-                KeyCode::Enter => Act::Card(true),
-                KeyCode::Esc => Act::Card(false),
-                KeyCode::Char('f') => {
-                    self.mode = Mode::Hint;
-                    Act::None
-                }
+                KeyCode::Enter => Act::Open(true),
+                KeyCode::Esc => Act::Open(false),
                 KeyCode::Char('/') => {
                     self.mode = Mode::Search(String::new());
                     Act::None

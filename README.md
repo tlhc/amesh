@@ -163,14 +163,23 @@ Each circle keeps shared notes of verified findings. Agents search them when a n
 
 ## TUI
 
-`amesh tui` shows this directory's circle, refreshed every second: HOME with the open asks, job chains and newest events, and the jobs (`c`), asks (`a`), events (`e`) and knowledge (`i`) screens.
+`amesh tui` shows this directory's circle, refreshed every second: HOME lists failed jobs and work that needs attention first, then running jobs and questions, queued jobs and finished work. Prompts and disconnected workers need attention immediately. An idle worker or stuck queue needs attention after one minute.
 
 ```bash
 amesh tui                    # this directory's circle
 amesh tui --all --ascii      # every circle, ASCII only
 ```
 
-Keys: `j`/`k` move, `Enter` full card, `Esc` back, `/` search, `t` timeline, `y`/`Y` copy a card's command, `r` refresh, `q` quit.
+On HOME, press `x` on a failed job to move it to the finished group. Press `x` on it there to undo. This lasts only in this TUI and only for that failure.
+
+- `c` shows jobs by dependency. Use `Tab` and `Shift-Tab` to change groups and `t` to see their timing.
+- `a` shows questions and answers. A job's own question stays with the job.
+- `e` shows recent messages, newest first. Press `a` on a listed question to follow it.
+- `i` shows notes with the longest time left first, then expired and withdrawn notes.
+
+Move with `j`/`k` or the arrows. On these four, search with `/` and repeat with `n` or `N`. Press `Enter` to preview more text and again to read in full. For a prompt or queue, a second `Enter` closes the explanation. While reading, use `Space`/`b` for pages and `g`/`G` for the ends. `Esc` goes back a step. Press a list's letter again to return home.
+
+`y`/`Y` copies an available command, `r` refreshes and `q` or `Ctrl-C` quits.
 
 ## Environment
 

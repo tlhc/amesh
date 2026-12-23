@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /* one record of the hub's event ring as GET /events lists it; ask and chat carry `text`, the
 others `message` */
@@ -20,15 +20,11 @@ pub(crate) struct Event {
     #[serde(default)]
     pub peer: String,
     #[serde(default)]
-    pub role: String,
-    #[serde(default)]
     pub correlation_id: String,
-    #[serde(default)]
-    pub topic: String,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
-    pub message: String,
+    pub message: Option<String>,
     /* how an ack's ask ended; an older hub's events carry none */
     #[serde(default)]
     pub failed: Option<bool>,
@@ -39,27 +35,6 @@ pub(crate) use crate::wire::Activity;
 pub(crate) use crate::wire::{
     AskView as Ask, JobView as Job, PeerView as Peer, SnapshotView as Snapshot,
 };
-
-/* the wire snapshot plus whether this draw is still within the fresh window */
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Frame {
-    pub view: Snapshot,
-    pub fresh: bool,
-}
-
-impl std::ops::Deref for Frame {
-    type Target = Snapshot;
-
-    fn deref(&self) -> &Snapshot {
-        &self.view
-    }
-}
-
-impl std::ops::DerefMut for Frame {
-    fn deref_mut(&mut self) -> &mut Snapshot {
-        &mut self.view
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubMode {
@@ -101,7 +76,6 @@ from a root, so a job always sits below everything it waits for. Jobs without an
 dependency either way are gathered in one loose block instead of a chain each */
 #[derive(Clone, Debug)]
 pub(crate) struct Chain {
-    pub name: String,
     pub loose: bool,
     pub stage: HashMap<String, usize>,
     pub stages: Vec<Vec<String>>,
@@ -109,17 +83,6 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
-    pub fn dependents(&self, id: &str) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .deps
-            .iter()
-            .filter(|(_, deps)| deps.iter().any(|d| d == id))
-            .map(|(job, _)| job.clone())
-            .collect();
-        out.sort();
-        out
-    }
-
     pub fn topo(&self) -> Vec<String> {
         self.stages.iter().flatten().cloned().collect()
     }
@@ -157,7 +120,12 @@ pub(crate) fn chains(snap: &Snapshot) -> Vec<Chain> {
     if !single.is_empty() {
         groups.push(single.into_iter().flatten().collect());
     }
-    let mut out: Vec<(u64, Chain)> = groups
+    let created: HashMap<_, _> = snap
+        .jobs
+        .iter()
+        .map(|j| (j.job_id.as_str(), j.created_at.unwrap_or(0)))
+        .collect();
+    let mut out: Vec<Chain> = groups
         .into_iter()
         .map(|jobs| {
             let deps: HashMap<String, Vec<String>> = jobs
@@ -193,12 +161,6 @@ pub(crate) fn chains(snap: &Snapshot) -> Vec<Chain> {
             for job in &jobs {
                 depth(&job.job_id, &deps, &mut stage);
             }
-            let created = |id: &str| {
-                jobs.iter()
-                    .find(|job| job.job_id == id)
-                    .and_then(|job| job.created_at)
-                    .unwrap_or(0)
-            };
             /* a cycle, which the hub never creates but a snapshot can carry, leaves stages
             empty; closing them up keeps every stage drawable */
             let mut used: Vec<usize> = stage.values().copied().collect();
@@ -212,87 +174,16 @@ pub(crate) fn chains(snap: &Snapshot) -> Vec<Chain> {
                 stages[*s].push(id.clone());
             }
             for row in &mut stages {
-                row.sort_by(|a, b| created(a).cmp(&created(b)).then(a.cmp(b)));
+                row.sort_by(|a, b| created[a.as_str()].cmp(&created[b.as_str()]).then(a.cmp(b)));
             }
-            let sinks: BTreeSet<&String> = deps
-                .keys()
-                .filter(|id| !deps.values().any(|ds| ds.contains(id)))
-                .collect();
-            let title = |id: &String| {
-                jobs.iter()
-                    .find(|job| &job.job_id == id)
-                    .map_or(id.clone(), |job| job.title.clone())
-            };
-            let loose = deps.values().all(Vec::is_empty);
-            let name = if loose {
-                "independent".into()
-            } else {
-                sinks.into_iter().map(title).collect::<Vec<_>>().join(" + ")
-            };
-            let first = jobs
-                .iter()
-                .filter_map(|job| job.created_at)
-                .min()
-                .unwrap_or(0);
-            (
-                first,
-                Chain {
-                    name,
-                    loose,
-                    stage,
-                    stages,
-                    deps,
-                },
-            )
+            Chain {
+                loose: deps.values().all(Vec::is_empty),
+                stage,
+                stages,
+                deps,
+            }
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
-    out.into_iter().map(|(_, chain)| chain).collect()
-}
-
-/* numbers stay put while a block only grows: a job that appears later takes the next
-number. A block that lost a job or took one in from another block is numbered again in
-topological order, so a block always reads 1..n without gaps or clashes */
-#[derive(Default)]
-pub(crate) struct Numbers {
-    map: HashMap<String, usize>,
-    /* counts renumberings, so a half-typed jump can tell its numbers went stale */
-    pub renumbered: u64,
-}
-
-impl Numbers {
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    /* a pane left open for days forgets the jobs the hub cleaned up */
-    pub fn forget_gone(&mut self, snap: &Snapshot) {
-        self.map.retain(|id, _| snap.job(id).is_some());
-    }
-
-    pub fn assign(&mut self, chain: &Chain) -> Vec<(usize, String)> {
-        let topo = chain.topo();
-        let mut known: Vec<usize> = topo
-            .iter()
-            .filter_map(|id| self.map.get(id))
-            .copied()
-            .collect();
-        known.sort_unstable();
-        let dense = known.iter().enumerate().all(|(i, n)| *n == i + 1);
-        if !dense {
-            self.renumbered += 1;
-        }
-        let mut next = if dense { known.len() + 1 } else { 1 };
-        for id in &topo {
-            if !dense || !self.map.contains_key(id) {
-                self.map.insert(id.clone(), next);
-                next += 1;
-            }
-        }
-        let mut out: Vec<(usize, String)> =
-            topo.into_iter().map(|id| (self.map[&id], id)).collect();
-        out.sort();
-        out
-    }
+    out.sort_by(|a, b| a.stages[0][0].cmp(&b.stages[0][0]));
+    out
 }

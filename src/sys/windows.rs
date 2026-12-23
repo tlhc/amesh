@@ -708,3 +708,6 @@ pub(crate) fn utc_offset(t: u64) -> i64 {
 
 /* files under the profile already carry the owner's ACL */
 pub(crate) fn private(_: &mut OpenOptions) {}
+
+/* The event stream for a background reply has not been verified on Windows. */
+pub(crate) const ASKS_BACKGROUND: bool = false;

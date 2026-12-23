@@ -1,1007 +1,760 @@
 use super::*;
 
-#[test]
-fn home_event_rows_dim_the_kind_words_and_keep_the_ack_glyphs() {
-    let ask = ev(2, "ask", "cc", "pi", "please look");
-    let ok = ev(3, "ack", "pi", "cc", "done");
-    let mut fail = ev(4, "ack", "pi", "cc", "no");
-    fail.failed = Some(true);
-    let hub = ev(1, "notify", "amesh", "circle", "restarted");
-    let held = held_from(vec![hub, ask, ok, fail]);
-    let items = super::feed::items(&held);
-    let rows = super::feed::rows(&items, 80, "", true);
-    assert_eq!(cell(&rows[0], "hub"), Tone::Dim, "{rows:?}");
-    assert_eq!(cell(&rows[1], "ask"), Tone::Dim, "{rows:?}");
-    assert_eq!(cell(&rows[2], "●"), Tone::Done, "{rows:?}");
-    assert_eq!(cell(&rows[3], "×"), Tone::Fail, "{rows:?}");
-}
-
-#[test]
-fn a_home_strip_keeps_the_selected_name_and_the_done_count_plain() {
-    let snap = Snapshot {
-        jobs: vec![
-            job("build", "done", &[], 1),
-            job("test", "queued", &["build"], 2),
-        ],
-        captured_at: 1000,
-        ..Default::default()
-    };
-    let mut app = app_with(snap);
-    let blocks = app.blocks();
-    let frame = app.snap.clone().unwrap();
-    let rows = super::strip(&blocks, Some(0), &frame, 80, 4, true);
-    let row = &rows[0];
-    assert_eq!(
-        row[0].0, "▸ ",
-        "HOME's one selection still marks the chain: {row:?}"
-    );
-    assert_eq!(cell(row, "test"), Tone::Plain, "{row:?}");
-    assert_eq!(cell(row, "1"), Tone::Plain, "{row:?}");
-}
-
-/* the design's calm circle: the same work with nobody waiting on a person; codex past its
-prompt, the other answers in, lint passed on retry */
-fn home_calm() -> (Snapshot, Vec<model::Event>) {
-    use crate::wire::{AskState, Liveness, Progress};
-    let (mut snap, busy) = home_busy();
-    let work = |cid, to, at, since, text: &str| {
-        let mut ask = lone(cid, CC, to, Some(at));
-        ask.text = text.into();
-        ask.from_peer_id = Some(CC.into());
-        let progress = Progress::Work { since };
-        stamp(ask, AskState::Open { progress }, vec![], None)
-    };
-    snap.asks = vec![
-        work("ask-1223c9e0", PI2, 820, 830, "review the SM2 sign path"),
-        work(
-            "ask-5d0c11e2",
-            CODEX,
-            960,
-            990,
-            "run the full sm2 bench on the arm64 box and post the table",
-        ),
-    ];
-    set_live(&mut snap, &[(CODEX, Liveness::Work { since: 990 })]);
-    snap.jobs[3].state = "done".into();
-    let mut events = busy[..7].to_vec();
-    for (seq, at, from, to, text) in [
-        (8, 1006, PI, CC, "no timing leak in sm2_sign.c"),
-        (9, 1007, CC, PI2, "the standard curves only"),
-        (10, 1008, CODEX, CC, "2 findings, both fixed"),
-        (11, 1009, PI, CC, "lint: clippy clean"),
-    ] {
-        events.push(model::Event {
-            at: Some(at),
-            ..ev(seq, "ack", from, to, text)
-        });
-    }
-    (snap, events)
-}
-
-/* the busy circle with its snapshot 11.5s old and the last events read failing */
-fn home_stale() -> App {
-    let mut app = home_app(home_busy());
-    app.take_events(Err(format!(
-        "{} at /events?since=11: connection refused",
-        crate::cli::HUB_CONNECT_FAILED
-    )));
-    app.last_ok = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(11_500));
+fn home_app(s: Snapshot) -> App {
+    let mut app = app_with(s);
+    app.home = true;
     app
 }
 
-/* HOME at the approved design's sizes: the busy circle, the same 12s stale with its events read
-failing, and the calm one */
-const HOME_FRAMES: &str = r#"
-===== busy 46
-4 online · ○ claude-code  ! codex
-           ○ pi           ⠋ pi-2
-┌─ asks · 4 need you · +1 ─────────────── ● ─┐
-│▸ ◆ 5d0c claude-code─▸─codex   WAIT 15s     │
-│  ◆ a3a0 claude-code─▸─pi      IDLE 1m      │
-│  ◆ 77aa pi-2─▸─claude-code    IDLE 25s     │
-│  ◆ 0c9e claude-code─▸─gemini  LEFT         │
-└────────────────────────────────────────────┘
-┌─ chains · 2 ───────────────────────────────┐
-│  independent jobs  ×      0/1  × lint      │
-│  report            ●─◆─○  1/3  1 run       │
-└────────────────────────────────────────────┘
-┌─ events · 11 kept · newest 00:16 ──────────┐
-│  00:16 hub    ▸claude-code                 │
-│  00:16 notify claude-code▸pi               │
-└────────────────────────────────────────────┘
-┌─ ◆ 1 ask 5d0c · open 40s ─────────── WAIT ─┐
-│  why     Claude needs your permission to   │
-│          use Bash                          │
-│  from    claude-code▸codex · 00:16         │
-│  text    run the full sm2 bench on the…    │
-│  ⏎ full card                               │
-└────────────────────────────────────────────┘
-j/k move  c jobs  a asks  e events  enter card
-===== busy 100
-4 online · ○ claude-code  ! codex  ○ pi  ⠋ pi-2
-┌─ asks · 4 need you ─────────────────────────── ● ─┐ ┌─ ◆ 1 ask 5d0c · open 40s ─────────── WAIT ─┐
-│▸ ◆ 5d0c claude-code─▸─codex   WAIT 15s            │ │  why     Claude needs your permission to   │
-│  ◆ a3a0 claude-code─▸─pi      IDLE 1m             │ │          use Bash                          │
-│  ◆ 77aa pi-2─▸─claude-code    IDLE 25s            │ │  from    claude-code▸codex · 00:16         │
-│  ◆ 0c9e claude-code─▸─gemini  LEFT                │ │  text    run the full sm2 bench on the     │
-│  ◆ 1223 claude-code─▸─pi-2    working 3m          │ │          arm64 box and post the table      │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ chains · 2 ──────────────────────────────────────┐ │                                            │
-│  independent jobs  ×      0/1  × lint             │ │                                            │
-│  report            ●─◆─○  1/3  1 run              │ │                                            │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ events · 11 kept · newest 00:16 ─────────────────┐ │                                            │
-│  00:16 chat   claude-code (user)                  │ │                                            │
-│  00:16 bcast  claude-code▸3 peers                 │ │                                            │
-│  00:16 ask    claude-code▸3 peers                 │ │                                            │
-│  00:16 ack ●  codex▸claude-code                   │ │                                            │
-│  00:16 ack ×  pi-2▸claude-code                    │ │                                            │
-│  00:16 hub    ▸claude-code                        │ │                                            │
-│  00:16 notify claude-code▸pi                      │ │                                            │
-│                                                   │ │                                            │
-│                                                   │ │  ⏎ full card                               │
-└───────────────────────────────────────────────────┘ └────────────────────────────────────────────┘
-j/k ↑↓ move  tab chain  enter card  c jobs  a asks  e events  i knowledge
-===== stale 46
-4 online · ○ claude-code  ! codex
-           ○ pi           ⠋ pi-2
-! events: hub unreachable
-┌─ asks · 4 need you · +1 ─────────── ○ 12s ─┐
-│▸ ◆ 5d0c claude-code─▸─codex   WAIT 15s     │
-│  ◆ a3a0 claude-code─▸─pi      IDLE 1m      │
-│  ◆ 77aa pi-2─▸─claude-code    IDLE 25s     │
-│  ◆ 0c9e claude-code─▸─gemini  LEFT         │
-└────────────────────────────────────────────┘
-┌─ chains · 2 ───────────────────────────────┐
-│  independent jobs  ×      0/1  × lint      │
-│  report            ●─◆─○  1/3  1 run       │
-└────────────────────────────────────────────┘
-┌─ events · 11 kept · newest 00:16 ──────────┐
-│  00:16 notify claude-code▸pi               │
-└────────────────────────────────────────────┘
-┌─ ◆ 1 ask 5d0c · open 40s ─────────── WAIT ─┐
-│  why     Claude needs your permission to   │
-│          use Bash                          │
-│  from    claude-code▸codex · 00:16         │
-│  text    run the full sm2 bench on the…    │
-│  ⏎ full card                               │
-└────────────────────────────────────────────┘
-j/k move  c jobs  a asks  e events  enter card
-===== stale 100
-4 online · ○ claude-code  ! codex  ○ pi  ⠋ pi-2
-! events: hub unreachable
-┌─ asks · 4 need you ─────────────────────── ○ 12s ─┐ ┌─ ◆ 1 ask 5d0c · open 40s ─────────── WAIT ─┐
-│▸ ◆ 5d0c claude-code─▸─codex   WAIT 15s            │ │  why     Claude needs your permission to   │
-│  ◆ a3a0 claude-code─▸─pi      IDLE 1m             │ │          use Bash                          │
-│  ◆ 77aa pi-2─▸─claude-code    IDLE 25s            │ │  from    claude-code▸codex · 00:16         │
-│  ◆ 0c9e claude-code─▸─gemini  LEFT                │ │  text    run the full sm2 bench on the     │
-│  ◆ 1223 claude-code─▸─pi-2    working 3m          │ │          arm64 box and post the table      │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ chains · 2 ──────────────────────────────────────┐ │                                            │
-│  independent jobs  ×      0/1  × lint             │ │                                            │
-│  report            ●─◆─○  1/3  1 run              │ │                                            │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ events · 11 kept · newest 00:16 ─────────────────┐ │                                            │
-│  00:16 chat   claude-code (user)                  │ │                                            │
-│  00:16 bcast  claude-code▸3 peers                 │ │                                            │
-│  00:16 ask    claude-code▸3 peers                 │ │                                            │
-│  00:16 ack ●  codex▸claude-code                   │ │                                            │
-│  00:16 ack ×  pi-2▸claude-code                    │ │                                            │
-│  00:16 hub    ▸claude-code                        │ │                                            │
-│  00:16 notify claude-code▸pi                      │ │                                            │
-│                                                   │ │  ⏎ full card                               │
-└───────────────────────────────────────────────────┘ └────────────────────────────────────────────┘
-j/k ↑↓ move  tab chain  enter card  c jobs  a asks  e events  i knowledge
-===== calm 46
-4 online · ○ claude-code  ⠋ codex
-           ○ pi           ⠋ pi-2
-┌─ asks · 2 open ──────────────────────── ● ─┐
-│▸ ◆ 1223 claude-code─▸─pi-2   working 3m    │
-│  ◆ 5d0c claude-code─▸─codex  working 40s   │
-└────────────────────────────────────────────┘
-┌─ chains · 2 ───────────────────────────────┐
-│  report            ●─◆─○  1/3  1 run       │
-│  independent jobs  ●      1/1              │
-└────────────────────────────────────────────┘
-┌─ events · 11 kept · newest 00:16 ──────────┐
-│  00:16 ask    claude-code▸3 peers          │
-│  00:16 ack ●  pi▸claude-code               │
-│  00:16 ack ●  claude-code▸pi-2             │
-│  00:16 ack ●  codex▸claude-code            │
-│  00:16 ack ●  pi▸claude-code               │
-└────────────────────────────────────────────┘
-┌─ ◆ 1 ask 1223 · open 3m ───────────────────┐
-│  from    claude-code▸pi-2 · 00:13          │
-│  text    review the SM2 sign path          │
-│                                            │
-│  ⏎ full card                               │
-└────────────────────────────────────────────┘
-j/k move  c jobs  a asks  e events  enter card
-===== calm 100
-4 online · ○ claude-code  ⠋ codex  ○ pi  ⠋ pi-2
-┌─ asks · 2 open ─────────────────────────────── ● ─┐ ┌─ ◆ 1 ask 1223 · open 3m ───────────────────┐
-│▸ ◆ 1223 claude-code─▸─pi-2   working 3m           │ │  from    claude-code▸pi-2 · 00:13          │
-│  ◆ 5d0c claude-code─▸─codex  working 40s          │ │  text    review the SM2 sign path          │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ chains · 2 ──────────────────────────────────────┐ │                                            │
-│  report            ●─◆─○  1/3  1 run              │ │                                            │
-│  independent jobs  ●      1/1                     │ │                                            │
-└───────────────────────────────────────────────────┘ │                                            │
-┌─ events · 11 kept · newest 00:16 ─────────────────┐ │                                            │
-│  00:16 chat   claude-code (user)                  │ │                                            │
-│  00:16 bcast  claude-code▸3 peers                 │ │                                            │
-│  00:16 ask    claude-code▸3 peers                 │ │                                            │
-│  00:16 ack ●  pi▸claude-code                      │ │                                            │
-│  00:16 ack ●  claude-code▸pi-2                    │ │                                            │
-│  00:16 ack ●  codex▸claude-code                   │ │                                            │
-│  00:16 ack ●  pi▸claude-code                      │ │                                            │
-│                                                   │ │                                            │
-│                                                   │ │                                            │
-│                                                   │ │                                            │
-│                                                   │ │                                            │
-│                                                   │ │  ⏎ full card                               │
-└───────────────────────────────────────────────────┘ └────────────────────────────────────────────┘
-j/k ↑↓ move  tab chain  enter card  c jobs  a asks  e events  i knowledge
-"#;
-
-#[test]
-fn home_matches_the_approved_design() {
-    let frames: Vec<(&str, Vec<&str>)> = HOME_FRAMES
-        .split("===== ")
-        .filter(|f| !f.trim().is_empty())
-        .map(|f| {
-            let mut lines = f.lines();
-            (lines.next().unwrap(), lines.collect())
-        })
-        .collect();
-    assert_eq!(frames.len(), 6);
-    let mut wrong = Vec::new();
-    for (name, want) in frames {
-        assert_eq!(want.len(), 24, "{name}");
-        let (scene, cols) = name.split_once(' ').unwrap();
-        let mut app = match scene {
-            "busy" => home_app(home_busy()),
-            "stale" => home_stale(),
-            _ => home_app(home_calm()),
-        };
-        let got = screen_text(&mut app, cols.parse().unwrap(), want.len());
-        if got != want {
-            wrong.push(format!(
-                "{name}\n--- got\n{}\n--- want\n{}",
-                got.join("\n"),
-                want.join("\n")
-            ));
-        }
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} frames differ:\n{}",
-        wrong.len(),
-        wrong.join("\n\n")
+fn scene() -> Snapshot {
+    let mut failed = job(
+        "Fix the registration warning when the hub refuses the session",
+        "failed",
+        &[],
+        20,
     );
-}
-
-#[test]
-fn the_tui_starts_on_home() {
-    let mut app = App::new(Opts {
-        circle: None,
-        ascii: false,
-        color: false,
-        anim: true,
-        theme: Default::default(),
+    failed.assigned_peer = Some("mesh-pi-2".into());
+    failed.finished_at = Some(991);
+    failed.result = Some("FAILED: the frozen patch does not apply\nsecond".into());
+    let mut idle = job("Review the drainer fix", "running", &[], 40);
+    idle.assigned_peer = Some("mesh-pi".into());
+    idle.progress = Some(JobProgress {
+        busy: false,
+        state: Some(Progress::Idle {
+            since: 760,
+            why: IdleWhy::AskStillOpen,
+        }),
     });
-    assert!(app.home, "HOME is the first screen");
-    assert_eq!(screen_text(&mut app, 46, 24)[1], "waiting for the hub");
-    app.apply(Ok(home_busy().0));
-    assert_eq!(
-        screen_text(&mut app, 46, 24).last().unwrap(),
-        "j/k move  c jobs  a asks  e events  enter card"
-    );
-}
-
-/* the busy circle at 46x24: four asks, two chains and two events can be selected */
-#[test]
-fn home_moves_through_its_rows_and_tabs_through_its_chains() {
-    use super::Pick;
-    let ask = |cid: &str| Pick::Ask(cid.into());
-    let chain = |id: &str| Pick::Chain(id.into());
-    let mut app = home_app(home_busy());
-    let first = screen_text(&mut app, 46, 24);
-    let rows = vec![
-        ask("ask-5d0c11e2"),
-        ask("ask-a3a07b51"),
-        ask("ask-77aa0d93"),
-        ask("ask-0c9e4a18"),
-        chain("lint"),
-        chain("bench-baseline"),
-        Pick::Event((0, 10)),
-        Pick::Event((0, 11)),
-    ];
-    assert_eq!(app.home_rows, rows, "the boxes' rows, top to bottom");
-    assert_eq!(app.home_sel.as_ref(), Some(&rows[0]), "the first ask");
-    app.key(KeyCode::Char('k'));
-    assert_eq!(app.home_sel.as_ref(), Some(&rows[0]), "k stops at the top");
-    for want in &rows[1..] {
-        app.key(KeyCode::Char('j'));
-        assert_eq!(app.home_sel.as_ref(), Some(want));
-    }
-    app.key(KeyCode::Down);
-    assert_eq!(app.home_sel.as_ref(), rows.last(), "j stops at the bottom");
-    app.key(KeyCode::Up);
-    app.key(KeyCode::Up);
-    assert_eq!(app.home_sel, Some(chain("bench-baseline")));
-    let lines = screen_text(&mut app, 46, 24);
-    assert_eq!(
-        lines[..16]
-            .iter()
-            .map(|l| l.replace('▸', " "))
-            .collect::<Vec<_>>(),
-        first[..16]
-            .iter()
-            .map(|l| l.replace('▸', " "))
-            .collect::<Vec<_>>(),
-        "the boxes hold still while the selection moves"
-    );
-    assert!(lines[10].starts_with("│▸ report "), "{}", lines[10]);
-    assert!(lines[3].starts_with("│  ◆ 5d0c"), "{}", lines[3]);
-    assert!(
-        lines[16].starts_with("┌─ ◆ 2 tune ladder"),
-        "the card follows to the chain's most urgent job: {}",
-        lines[16]
-    );
-    app.key(KeyCode::Down);
-    app.key(KeyCode::BackTab);
-    assert_eq!(
-        app.home_sel,
-        Some(chain("bench-baseline")),
-        "backtab from an event takes the last chain"
-    );
-    app.key(KeyCode::Tab);
-    assert_eq!(
-        app.home_sel,
-        Some(chain("lint")),
-        "tab wraps among the chains"
-    );
-    app.key(KeyCode::Tab);
-    assert_eq!(app.home_sel, Some(chain("bench-baseline")));
-    app.key(KeyCode::Up);
-    app.key(KeyCode::Up);
-    app.key(KeyCode::Tab);
-    assert_eq!(
-        app.home_sel,
-        Some(chain("lint")),
-        "tab from an ask takes the first chain"
-    );
-    app.key(KeyCode::BackTab);
-    assert_eq!(app.home_sel, Some(chain("bench-baseline")));
-    for key in ['f', '/', '1', 'l', 't', 'n', 'G']
-        .map(KeyCode::Char)
-        .into_iter()
-        .chain([KeyCode::Esc])
-    {
-        app.key(key);
-        assert_eq!(app.input.mode, Mode::Normal, "{key:?} starts no mode");
-        assert!(app.home && !app.full, "{key:?} does nothing on HOME");
-    }
-    assert_eq!(app.home_sel, Some(chain("bench-baseline")));
-}
-
-#[test]
-fn enter_on_home_opens_the_selections_screen_with_its_full_card() {
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 46, 24);
-    app.key(KeyCode::Enter);
-    assert!(!app.home && app.asks && app.full);
-    assert_eq!(app.ask_sel.as_deref(), Some("ask-5d0c11e2"));
-    assert!(screen_text(&mut app, 46, 24)
-        .iter()
-        .any(|l| l.starts_with("┌◆ 1 ask 5d0c")));
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 46, 24);
-    app.key(KeyCode::BackTab);
-    screen_text(&mut app, 46, 24);
-    app.key(KeyCode::Enter);
-    assert!(!app.home && !app.asks && !app.events && app.full);
-    assert_eq!(
-        app.sel.as_deref(),
-        Some("tune-ladder"),
-        "the report chain's card is its running job's"
-    );
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 46, 24);
-    for _ in 0..7 {
-        app.key(KeyCode::Char('j'));
-    }
-    app.key(KeyCode::Enter);
-    assert!(!app.home && app.events && app.full);
-    assert_eq!(app.ev_sel, Some((0, 11)));
-}
-
-/* at 100x24 HOME lists all seven events, the fan-out among them */
-#[test]
-fn c_a_and_e_on_home_carry_the_selection_to_their_screens() {
-    use super::Pick;
-    let fresh = || {
-        let mut app = home_app(home_busy());
-        screen_text(&mut app, 100, 24);
-        app
-    };
-    let mut app = fresh();
-    app.key(KeyCode::BackTab);
-    screen_text(&mut app, 100, 24);
-    app.key(KeyCode::Char('c'));
-    assert!(!app.home && !app.asks && !app.events && !app.full);
-    assert_eq!(
-        app.sel.as_deref(),
-        Some("tune-ladder"),
-        "a chain: its card's job"
-    );
-    let mut app = fresh();
-    app.sel = Some("lint".into());
-    app.key(KeyCode::Char('j'));
-    screen_text(&mut app, 100, 24);
-    app.key(KeyCode::Char('c'));
-    assert_eq!(app.sel.as_deref(), Some("lint"), "an ask moves no job");
-    app.key(KeyCode::Char('c'));
-    app.key(KeyCode::Char('a'));
-    assert!(app.asks && !app.home && !app.full);
-    assert_eq!(
-        app.ask_sel.as_deref(),
-        Some("ask-a3a07b51"),
-        "an ask: itself"
-    );
-    let mut app = fresh();
-    for _ in 0..9 {
-        app.key(KeyCode::Char('j'));
-    }
-    assert_eq!(app.home_sel, Some(Pick::Event((0, 5))), "the fan-out");
-    app.key(KeyCode::Char('a'));
-    assert_eq!(
-        app.ask_sel.as_deref(),
-        Some("ask-a3a07b51"),
-        "an ask's event: the ask the asks screen lists first"
-    );
-    let mut app = fresh();
-    for _ in 0..9 {
-        app.key(KeyCode::Char('j'));
-    }
-    app.key(KeyCode::Char('e'));
-    assert!(app.events && !app.home && !app.full);
-    assert_eq!(app.ev_sel, Some((0, 5)), "an event: itself");
-    let mut app = fresh();
-    app.key(KeyCode::Char('e'));
-    assert_eq!(app.ev_sel, None, "an ask leaves the events on the newest");
-}
-
-#[test]
-fn each_screens_own_letter_and_esc_go_home_after_a_full_card_closes() {
-    use KeyCode::{Char, Enter, Esc};
-    let on = |app: &App| match (app.home, app.events, app.asks) {
-        (true, ..) => 'h',
-        (_, true, _) => 'e',
-        (_, _, true) => 'a',
-        _ => 'c',
-    };
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 46, 24);
-    let steps = [
-        (Char('c'), 'c', false),
-        (Char('c'), 'h', false),
-        (Char('c'), 'c', false),
-        (Esc, 'h', false),
-        (Char('c'), 'c', false),
-        (Enter, 'c', true),
-        (Esc, 'c', false),
-        (Esc, 'h', false),
-        (Char('c'), 'c', false),
-        (Enter, 'c', true),
-        (Char('c'), 'h', false),
-        (Char('a'), 'a', false),
-        (Char('a'), 'h', false),
-        (Char('a'), 'a', false),
-        (Esc, 'h', false),
-        (Char('a'), 'a', false),
-        (Enter, 'a', true),
-        (Esc, 'a', false),
-        (Esc, 'h', false),
-        (Char('a'), 'a', false),
-        (Enter, 'a', true),
-        (Char('a'), 'h', false),
-        (Char('e'), 'e', false),
-        (Char('e'), 'h', false),
-        (Char('e'), 'e', false),
-        (Esc, 'h', false),
-        (Char('e'), 'e', false),
-        (Enter, 'e', true),
-        (Esc, 'e', false),
-        (Esc, 'h', false),
-        (Char('e'), 'e', false),
-        (Enter, 'e', true),
-        (Char('e'), 'h', false),
-        /* the other letters keep moving between the screens */
-        (Char('c'), 'c', false),
-        (Char('a'), 'a', false),
-        (Char('c'), 'c', false),
-        (Char('e'), 'e', false),
-        (Char('c'), 'c', false),
-        (Char('e'), 'e', false),
-        (Char('a'), 'a', false),
-        (Char('e'), 'e', false),
-        (Char('e'), 'h', false),
-    ];
-    for (i, (key, screen, full)) in steps.into_iter().enumerate() {
-        app.key(key);
-        screen_text(&mut app, 46, 24);
-        assert_eq!((on(&app), app.full), (screen, full), "step {i}: {key:?}");
-        if screen == 'h' {
-            assert!(
-                !app.asks && !app.events,
-                "step {i}: no screen stays up under HOME"
-            );
-        }
-    }
-    let mut empty = home_app((busy_asks(), Vec::new()));
-    screen_text(&mut empty, 46, 24);
-    for (key, screen) in [
-        (Char('c'), 'c'),
-        (Char('c'), 'h'),
-        (Char('c'), 'c'),
-        (Esc, 'h'),
-    ] {
-        empty.key(key);
-        assert!(screen_text(&mut empty, 46, 24)
-            .iter()
-            .any(|l| screen == 'h' || l.starts_with("no jobs here yet")));
-        assert_eq!(on(&empty), screen, "no jobs: {key:?}");
-    }
-}
-
-#[test]
-fn home_wants_the_full_text_of_its_card_and_the_events() {
-    use super::Want;
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 46, 24);
-    assert_eq!(
-        app.wanted(),
-        Want {
-            detail: Some("ask=ask-5d0c11e2".into()),
-            events: true,
-            ..Default::default()
-        }
-    );
-    app.key(KeyCode::BackTab);
-    screen_text(&mut app, 46, 24);
-    assert_eq!(
-        app.wanted(),
-        Want {
-            detail: Some("detail=tune-ladder".into()),
-            events: true,
-            ..Default::default()
-        },
-        "the job the chain's card shows"
-    );
-    app.key(KeyCode::Char('j'));
-    screen_text(&mut app, 46, 24);
-    assert_eq!(
-        app.wanted(),
-        Want {
-            detail: None,
-            events: true,
-            ..Default::default()
-        }
-    );
-}
-
-#[test]
-fn y_on_home_copies_the_command_of_the_card_it_shows() {
-    let (mut snap, events) = home_busy();
-    snap.jobs[3].actions = Some(vec![JobAction::Retry {
-        needs_assignee: false,
-    }]);
-    let mut app = home_app((snap, events));
-    let copy = |app: &mut App, key: char| {
-        screen_text(app, 100, 24);
-        let Act::Copy(index) = app.key(KeyCode::Char(key)) else {
-            panic!("{key} copies");
-        };
-        let mut bytes = Vec::new();
-        app.copy_command(index, false, &mut bytes);
-        let footer = screen_text(app, 100, 24).pop().unwrap();
-        (!bytes.is_empty()).then_some(footer)
-    };
-    assert_eq!(copy(&mut app, 'y'), None, "a prompt calls for no command");
-    app.key(KeyCode::Char('j'));
-    assert_eq!(
-        copy(&mut app, 'y').as_deref(),
-        Some("sent to clipboard (OSC 52): amesh peer notify openhitls-sm2-opt-pi 'ask a3a0 waits for your ack'")
-    );
-    assert_eq!(copy(&mut app, 'Y'), None, "the ask has one command");
-    app.key(KeyCode::Tab);
-    assert_eq!(
-        copy(&mut app, 'y').as_deref(),
-        Some("sent to clipboard (OSC 52): amesh jobs update lint --state queued"),
-        "the failed chain's card is lint's"
-    );
-    app.key(KeyCode::Char('j'));
-    app.key(KeyCode::Char('j'));
-    assert_eq!(copy(&mut app, 'y'), None, "an event's card has no command");
-}
-
-#[test]
-fn the_screens_name_c_for_the_jobs_and_their_own_letter_for_home() {
-    let mut app = app_with(busy_asks());
-    app.key(KeyCode::Char('a'));
-    let footer = |app: &mut App, cols| screen_text(app, cols, 30).pop().unwrap();
-    assert_eq!(
-        footer(&mut app, 100),
-        "j/k ↑↓ move  digits jump  / find  enter card  esc back  c jobs"
-    );
-    assert_eq!(
-        footer(&mut app, 46),
-        "j/k move  1-9 jump  enter card  c jobs"
-    );
-    app.key(KeyCode::Char('e'));
-    assert_eq!(
-        footer(&mut app, 100),
-        "j/k ↑↓ move  enter card  esc back  c jobs  a asks"
-    );
-    assert_eq!(footer(&mut app, 46), "j/k move  enter card  c jobs  a asks");
-    assert!(screen_text(&mut app, 100, 30)
-        .contains(&"events appear as peers ask, ack, notify and broadcast; e: back".to_string()));
-    let mut none = app_with(with_asks(Snapshot::default(), Vec::new(), Vec::new()));
-    none.key(KeyCode::Char('a'));
-    assert!(screen_text(&mut none, 100, 30)
-        .contains(&"asks appear when a peer calls amesh_ask; a: back".to_string()));
-    let mut old = app_with(Snapshot::default());
-    old.key(KeyCode::Char('a'));
-    assert!(screen_text(&mut old, 100, 30).contains(&"a: back".to_string()));
-}
-
-/* the busy circle's asks all at a prompt: the asks box takes the rows the card and the chains
-leave and counts the rest */
-#[test]
-fn home_never_draws_past_its_footer_and_counts_the_asks_it_leaves_out() {
-    let (mut snap, events) = home_busy();
-    let wait = snap.asks[3].clone();
-    assert_eq!(wait.correlation_id, "ask-5d0c11e2");
-    snap.asks = (0..24)
-        .map(|i| Ask {
-            correlation_id: format!("ask-{i:02}{}", &wait.correlation_id[6..]),
-            ..wait.clone()
-        })
-        .collect();
-    let mut app = home_app((snap, events));
-    for (cols, shown, footer) in [
-        (
-            100,
-            16,
-            "j/k ↑↓ move  tab chain  enter card  c jobs  a asks  e events  i knowledge",
-        ),
-        (46, 8, "j/k move  c jobs  a asks  e events  enter card"),
-    ] {
-        let lines = screen_text(&mut app, cols, 24);
-        let all = lines.join("\n");
-        assert_eq!(lines.len(), 24);
-        assert_eq!(lines[23], footer, "{cols}:\n{all}");
-        assert!(
-            lines[22].starts_with('└'),
-            "{cols}: the boxes close above it:\n{all}"
-        );
-        let count = |ch: char| all.matches(ch).count();
-        assert_eq!(count('┌'), count('└'), "{cols}: every box closes:\n{all}");
-        let head = lines.iter().find(|l| l.starts_with("┌─ asks")).unwrap();
-        assert!(
-            head.contains(&format!("24 need you · +{} need you", 24 - shown)),
-            "{cols}: {head}"
-        );
-        assert_eq!(all.matches("WAIT 15s").count(), shown, "{cols}:\n{all}");
-        assert!(
-            all.contains("┌─ chains · 2 "),
-            "{cols}: the chains keep their room"
-        );
-    }
-}
-
-#[test]
-fn asks_at_work_take_three_rows_at_most_and_no_more_than_the_card_leaves() {
-    let (mut snap, _) = home_calm();
-    snap.jobs.clear();
-    let work = snap.asks[0].clone();
-    snap.asks = (0..6)
-        .map(|i| Ask {
-            correlation_id: format!("ask-{i}1223c9"),
-            ..work.clone()
-        })
-        .collect();
-    let mut app = home_app((snap, Vec::new()));
-    let heads = |app: &mut App, cols| {
-        let lines = screen_text(app, cols, 24);
-        let at = lines.iter().position(|l| l.starts_with("┌─ asks")).unwrap();
-        let n = lines.iter().filter(|l| l.contains("working 3m")).count();
-        (lines[at].clone(), n)
-    };
-    let (head, n) = heads(&mut app, 46);
-    assert!(
-        head.starts_with("┌─ asks · 6 open · +3 ─") && n == 3,
-        "{head}: {n}"
-    );
-    let (head, n) = heads(&mut app, 100);
-    assert!(
-        head.starts_with("┌─ asks · 6 open ─") && n == 6,
-        "a wide pane: {head}: {n}"
-    );
-    let lines = screen_text(&mut app, 46, 12);
-    let all = lines.join("\n");
-    assert!(lines[2].starts_with("┌─ asks · 6 open · +4 ─"), "{all}");
-    assert!(lines[5].starts_with('└'), "two rows:\n{all}");
-    assert!(lines[6].starts_with("┌─ ◆ 1 ask 0122 · open 3m"), "{all}");
-    assert!(lines[9].starts_with("│  ⏎ full card"), "{all}");
-    assert!(lines[10].starts_with('└'), "{all}");
-    assert_eq!(lines[11], "j/k move  c jobs  a asks  e events  enter card");
-}
-
-/* six recipients and no room: the card the default selection needs takes the pane */
-#[test]
-fn an_events_only_fan_out_keeps_its_cards_keys_at_30x8() {
-    use super::Pick;
-    let fan: Vec<model::Event> = (0..6u64)
-        .map(|i| model::Event {
-            at: Some(1050),
-            correlation_id: format!("ask-fan{i}"),
-            ..ev(
-                1 + i,
-                "ask",
-                CC,
-                &format!("p{i}"),
-                "review the SM2 sign path",
-            )
-        })
-        .collect();
-    let snap = Snapshot {
-        captured_at: 1100,
-        ..Default::default()
-    };
-    let mut app = home_app((snap, fan));
-    let lines = screen_text(&mut app, 30, 8);
-    let all = lines.join("\n");
-    assert_eq!(lines.len(), 8);
-    assert!(lines[1].starts_with("┌─ • ask · "), "{all}");
-    assert!(
-        lines[5].starts_with("│  ⏎ full card"),
-        "the keys stay:\n{all}"
-    );
-    assert!(lines[6].starts_with('└'), "{all}");
-    assert_eq!(
-        lines[7], "j/k move  c jobs  a asks …   ●",
-        "no box carries the freshness, so the footer does"
-    );
-    app.last_ok = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(11_500));
-    assert!(screen_text(&mut app, 30, 8)[7].ends_with("  ○ 12s"));
-    assert!(app.home_rows.is_empty(), "no box has room for a row");
-    assert_eq!(app.home_sel, Some(Pick::Event((0, 1))));
-    app.key(KeyCode::Char('j'));
-    assert_eq!(app.home_sel, Some(Pick::Event((0, 1))));
-    app.key(KeyCode::Enter);
-    assert!(app.events && app.full);
-    assert_eq!(app.ev_sel, Some((0, 1)));
-}
-
-#[test]
-fn unnumbered_events_show_on_home_but_take_no_selection_and_a_restart_clears_them() {
-    let plain = |epoch: &str, at| Snapshot {
-        captured_at: at,
-        hub_epoch: epoch.into(),
-        ..Default::default()
-    };
-    let rows_of = |app: &mut App| {
-        let lines = screen_text(app, 46, 24);
-        let top = lines
-            .iter()
-            .position(|l| l.starts_with("┌─ events"))
-            .unwrap_or_else(|| panic!("no events box:\n{}", lines.join("\n")));
-        let end = top
-            + lines[top..]
-                .iter()
-                .position(|l| l.starts_with('└'))
-                .unwrap();
-        (lines[top + 1..end].to_vec(), lines[end + 1..].to_vec())
-    };
-    let mut app = home_app((plain("", 1000), vec![unnumbered("one"), unnumbered("two")]));
-    let (rows, below) = rows_of(&mut app);
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter().all(|r| r.starts_with("│  --:-- notify")),
-        "{rows:?}"
-    );
-    assert!(app.home_rows.is_empty() && app.home_sel.is_none());
-    assert!(
-        !below.iter().any(|l| l.starts_with('┌')),
-        "no card: {below:?}"
-    );
-    app.key(KeyCode::Char('j'));
-    app.key(KeyCode::Enter);
-    assert!(app.home && !app.full && app.home_sel.is_none());
-    let mut app = home_app((plain("e1", 1000), vec![ev(1, "notify", CC, PI, "before")]));
-    let (rows, _) = rows_of(&mut app);
-    assert!(rows[0].starts_with("│▸ 00:16 notify"), "{rows:?}");
-    app.apply(Ok(plain("e2", 1010)));
-    let screen = screen_text(&mut app, 46, 24).join("\n");
-    assert!(
-        !screen.contains("notify"),
-        "the old ring's row goes at once:\n{screen}"
-    );
-    assert!(app.home_rows.is_empty() && app.home_sel.is_none());
-}
-
-#[test]
-fn a_selection_home_no_longer_shows_falls_back_to_the_default_then_the_first_row() {
-    use super::Pick;
-    let mut app = home_app(home_busy());
-    screen_text(&mut app, 100, 24);
-    for _ in 0..9 {
-        app.key(KeyCode::Char('j'));
-    }
-    assert_eq!(app.home_sel, Some(Pick::Event((0, 5))));
-    screen_text(&mut app, 46, 24);
-    assert_eq!(
-        app.home_sel,
-        Some(Pick::Ask("ask-5d0c11e2".into())),
-        "the fan-out left the events box: the default"
-    );
-    for _ in 0..6 {
-        app.key(KeyCode::Char('j'));
-    }
-    assert_eq!(app.home_sel, Some(Pick::Event((0, 10))));
-    let lines = screen_text(&mut app, 46, 16);
-    let all = lines.join("\n");
-    assert_eq!(
-        app.home_sel,
-        Some(Pick::Chain("lint".into())),
-        "neither shows: the first row\n{all}"
-    );
-    assert!(
-        lines[2].starts_with("┌─ chains"),
-        "the asks give way first:\n{all}"
-    );
-    assert!(lines[3].starts_with("│▸ independent jobs"), "{all}");
-    assert!(
-        lines[6].starts_with("┌─ × 1 lint"),
-        "the card follows:\n{all}"
-    );
-}
-
-#[test]
-fn a_mode_takes_its_keys_before_any_screen_moves() {
-    for open in ['a', 'c'] {
-        let mut app = home_app(home_busy());
-        screen_text(&mut app, 46, 24);
-        app.key(KeyCode::Char(open));
-        let screen = (app.home, app.asks, app.events);
-        app.key(KeyCode::Char('/'));
-        for c in "cae".chars() {
-            app.key(KeyCode::Char(c));
-        }
-        assert_eq!(app.input.mode, Mode::Search("cae".into()), "{open}");
-        assert_eq!((app.home, app.asks, app.events), screen, "{open}: a query");
-        app.key(KeyCode::Esc);
-        assert_eq!(app.input.mode, Mode::Normal, "{open}");
-        assert_eq!(
-            (app.home, app.asks, app.events),
-            screen,
-            "{open}: esc cancels it"
-        );
-    }
-    let jobs: Vec<Job> = (0..12)
-        .map(|i| job(&format!("j{i}"), "queued", &[], i))
-        .collect();
-    let snap = Snapshot {
+    let mut run = job("Run the native clients", "running", &[], 100);
+    run.assigned_peer = Some("mesh-codex".into());
+    let mut done = job("Check the installer", "done", &[], 50);
+    done.finished_at = Some(700);
+    done.result = Some("All checks passed.\nsecond".into());
+    Snapshot {
         captured_at: 1000,
-        jobs,
+        jobs: vec![done, run, idle, failed],
+        roster: ["mesh-pi", "mesh-pi-2", "mesh-codex"]
+            .map(|name| peer(name, "online", None))
+            .into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn home_frames() {
+    let mut actual = String::new();
+    for (state, cols, rows) in [
+        ("needs", 46, 33),
+        ("running", 46, 33),
+        ("queued", 46, 33),
+        ("done", 46, 33),
+        ("quiet", 46, 33),
+        ("stale", 46, 33),
+        ("waiting", 46, 33),
+        ("needs", 80, 24),
+        ("needs", 120, 40),
+        ("needs", 30, 20),
+    ] {
+        let mut s = scene();
+        match state {
+            "running" => s.jobs.truncate(2),
+            "done" => s.jobs.truncate(1),
+            "queued" => {
+                s.jobs.truncate(1);
+                s.jobs.push(job("Next review", "queued", &[], 0));
+            }
+            "quiet" => s.jobs.clear(),
+            _ => (),
+        }
+        let mut a = home_app(s);
+        if state == "waiting" {
+            a = App::new(a.opts);
+            assert!(a.home);
+        }
+        if state == "stale" {
+            a.last_ok = Some(std::time::Instant::now() - std::time::Duration::from_millis(11500));
+        }
+        actual.push_str(&format!("--- {state} {cols}x{rows}\n"));
+        actual.push_str(&screen_text(&mut a, cols, rows).join("\n"));
+        actual.push('\n');
+    }
+    assert_eq!(actual, include_str!("home.txt"));
+}
+
+#[test]
+fn home_lists_work_once_in_priority_order() {
+    use crate::wire::{AskState, Delivery, DeliveryCondition, Stuck};
+    let mut s = scene();
+    let mut failed = job("Later failure", "failed", &[], 1);
+    failed.finished_at = Some(995);
+    s.jobs.push(failed);
+    let mut cancelled = job("Retired", "cancelled", &[], 1);
+    cancelled.finished_at = Some(820);
+    s.jobs.push(cancelled);
+    s.jobs.push(job("Next first", "queued", &[], 5));
+    s.jobs.push(job("Next second", "queued", &[], 4));
+    s.jobs[2].ask_id = Some("owned".into());
+    s.asks.push(Ask {
+        correlation_id: "owned".into(),
+        to_peer_id: "mesh-pi".into(),
+        open: true,
+        text: "duplicate".into(),
+        ..Default::default()
+    });
+    s.roster[0].liveness = Some(Liveness::Wait {
+        since: 1,
+        reason: None,
+    });
+    for (id, state) in [
+        ("gone", Progress::Gone),
+        ("off", Progress::Offline),
+        (
+            "attend",
+            Progress::Wait {
+                since: 640,
+                reason: Some("Grant access".into()),
+            },
+        ),
+        ("working", Progress::Work { since: 100 }),
+    ] {
+        s.asks.push(Ask {
+            correlation_id: id.into(),
+            text: format!("\n  ask {id}\nsecond"),
+            opened_at: Some(850),
+            state: Some(AskState::Open { progress: state }),
+            ..single_ask("boss", id, id)
+        });
+    }
+    let mut at = peer("mesh-terminal", "online", None);
+    at.liveness = Some(Liveness::Wait {
+        since: 800,
+        reason: Some("Confirm".into()),
+    });
+    s.roster.push(at);
+    let mut q = peer("mesh-queue", "online", None);
+    q.delivery = Some(Delivery {
+        condition: DeliveryCondition::NoPush,
+        awaiting_confirmation: 0,
+        stuck: Some(Stuck {
+            count: 3,
+            since: 700,
+        }),
+    });
+    s.roster.push(q);
+    let mut a = home_app(s);
+    let text = screen_text(&mut a, 100, 60).join("\n");
+    let mut rest = text.as_str();
+    for part in [
+        "Later failure",
+        "Fix the registration",
+        "pi-2 failed 9 s ago",
+        "the frozen patch",
+        "ask attend",
+        "attend is at a prompt for 6 min",
+        "Grant access",
+        "3 messages have not reached queue",
+        "queued for 5 min",
+        "Review the drainer",
+        "pi idle for 4 min, no answer yet",
+        "terminal is waiting at a prompt",
+        "answer it in its own terminal",
+        "Confirm",
+        "gone left the hub",
+        "off is offline",
+        "Run the native clients",
+        "codex, 15 min",
+        "ask working",
+        "Next first",
+        "Next second",
+        "Retired",
+        "cc, cancelled 3 min ago",
+        "Check the installer",
+        "All checks passed.",
+    ] {
+        rest = rest
+            .split_once(part)
+            .unwrap_or_else(|| panic!("missing {part}: {text}"))
+            .1;
+    }
+    for wrong in ["duplicate", "FAILED:", "mesh-", "pi is waiting at a prompt"] {
+        assert!(!text.contains(wrong), "{text}");
+    }
+}
+
+#[test]
+fn home_opens_a_working_ask_and_only_fetches_its_detail() {
+    let mut ask = single_ask("boss", "readerfixed", "readerfixed");
+    ask.text = "working question".into();
+    ask.state = Some(crate::wire::AskState::Open {
+        progress: Progress::Work { since: 800 },
+    });
+    let mut s = Snapshot {
+        captured_at: 1000,
+        asks: vec![ask],
         ..Default::default()
     };
-    let mut app = home_app((snap, Vec::new()));
-    screen_text(&mut app, 46, 24);
-    app.key(KeyCode::Char('c'));
-    screen_text(&mut app, 46, 24);
-    app.key(KeyCode::Char('1'));
-    for c in "cae".chars() {
-        app.key(KeyCode::Char(c));
-        assert_eq!(
-            app.input.mode,
-            Mode::Jump("1".into()),
-            "{c} waits for a digit"
-        );
-    }
-    app.key(KeyCode::Esc);
-    assert_eq!(app.input.mode, Mode::Normal);
+    let mut a = home_app(s.clone());
+    a.opts.ascii = true;
+    let text = screen_text(&mut a, 46, 33).join("\n");
     assert!(
-        !app.home && !app.asks && !app.events,
-        "esc cancels the jump"
+        text.is_ascii() && text.contains("1 running") && text.contains("readerfixed"),
+        "{text}"
     );
-    for c in "cae".chars() {
-        app.key(KeyCode::Char('f'));
-        assert_eq!(
-            app.key(KeyCode::Char(c)),
-            Act::Hint(super::HINT_KEYS.find(c).unwrap())
-        );
-        assert!(
-            !app.home && !app.asks && !app.events,
-            "{c} is a hint letter"
-        );
-    }
+    assert_eq!(a.wanted(), Want::default());
+    a.key(KeyCode::Enter);
+    assert_eq!(a.wanted().detail.as_deref(), Some("ask=ask-1"));
+    s.ask_detail = Some(crate::wire::AskDetail {
+        correlation_id: "ask-1".into(),
+        text: "full question".into(),
+        reply: None,
+    });
+    a.apply(Ok(s));
+    assert!(screen_text(&mut a, 46, 33)
+        .join("\n")
+        .contains("full question"));
+    a.key(KeyCode::Enter);
+    assert!(a.home && a.reading == Some(super::super::Pick::Ask("ask-1".into())));
 }
 
 #[test]
-fn home_says_what_it_lacks_and_what_went_wrong() {
-    let mut app = home_app((Snapshot::default(), Vec::new()));
-    let line = screen_text(&mut app, 46, 24)[1].clone();
-    assert!(
-        line.starts_with("no open asks, jobs or events yet") && line.ends_with(" ●"),
-        "nothing to show, and how fresh that is: {line}"
-    );
-    app.take_events(Err("GET /events: timed out".into()));
-    assert_eq!(
-        screen_text(&mut app, 46, 24)[1],
-        "! events: GET /events: timed out"
-    );
-    app.apply(Err(crate::cli::HUB_CONNECT_FAILED.to_string()));
-    assert_eq!(
-        screen_text(&mut app, 46, 24)[1],
-        "! hub unreachable",
-        "the snapshot read before the events"
-    );
-    let mut none = home_app((Snapshot::default(), Vec::new()));
-    none.snap = None;
-    let keys = "j/k move  c jobs  a asks  e events  enter card";
-    assert_eq!(
-        screen_text(&mut none, 46, 24)[23],
-        keys,
-        "waiting, HOME still names its keys"
-    );
-    none.apply(Err(crate::cli::HUB_CONNECT_FAILED.to_string()));
-    let lines = screen_text(&mut none, 46, 24);
-    assert_eq!(
-        (lines[1].as_str(), lines[23].as_str()),
-        ("hub unreachable", keys)
-    );
-    none.apply(Err("a long error ".repeat(60)));
-    let lines = screen_text(&mut none, 100, 8);
-    assert_eq!(lines.len(), 8);
-    assert_eq!(
-        lines[7], "j/k ↑↓ move  tab chain  enter card  c jobs  a asks  e events  i knowledge",
-        "a long error stops above the footer: {lines:?}"
-    );
-}
-
-#[test]
-fn home_walks_the_arrow_of_an_ask_at_work() {
-    let mut app = home_app(home_calm());
-    let row = |app: &mut App, tick| {
-        let line = &app.screen(46, 24, tick)[3];
-        line.spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>()
+fn home_keeps_the_selected_id_then_the_vacated_place() {
+    use KeyCode::*;
+    let mut s = scene();
+    let mut a = home_app(s.clone());
+    let selected = |app: &mut App| {
+        screen_text(app, 46, 33)
+            .into_iter()
+            .find(|l| l.contains('▶'))
+            .unwrap()
     };
-    assert!(row(&mut app, 0).contains("claude-code─▸─pi-2"));
+    assert!(selected(&mut a).contains("Fix the registration"));
+    let mut new = job("new", "failed", &[], 1);
+    new.finished_at = Some(999);
+    s.jobs.push(new);
+    a.apply(Ok(s.clone()));
+    assert!(selected(&mut a).contains("new"));
+    a.key(Down);
+    a.key(Tab);
+    a.key(BackTab);
+    assert!(selected(&mut a).contains("Fix the registration"));
+    s.jobs.pop();
+    a.apply(Ok(s.clone()));
+    assert!(selected(&mut a).contains("Fix the registration"));
+    a.key(Char('j'));
+    a.key(Up);
+    a.key(Down);
+    assert!(selected(&mut a).contains("Review the drainer"));
+    s.jobs.remove(2);
+    a.apply(Ok(s));
+    assert!(selected(&mut a).contains("Run the native clients"));
+    a.key(Enter);
+    assert_eq!(
+        a.wanted().detail.as_deref(),
+        Some("detail=Run the native clients")
+    );
+    a.key(Esc);
+    assert_eq!(a.wanted().detail, None);
+    a.key(Enter);
+    a.key(Enter);
+    assert!(a.home && a.reading == Some(super::super::Pick::Job("Run the native clients".into())));
+}
+
+#[test]
+fn home_shortcuts_copy_and_preview() {
+    use KeyCode::*;
+    let mut s = scene();
+    s.jobs[3].actions = Some(vec![
+        JobAction::Retry {
+            needs_assignee: false,
+        },
+        JobAction::Send,
+    ]);
+    s.detail = Some(crate::wire::JobDetail {
+        job_id: s.jobs[3].job_id.clone(),
+        result: Some("detail ".repeat(200)),
+        ..Default::default()
+    });
+    let mut a = home_app(s.clone());
+    a.screen(46, 33);
+    a.key(Enter);
+    let lines = screen_text(&mut a, 46, 33);
+    let excerpt: Vec<_> = lines.iter().filter(|l| l.contains("detail")).collect();
+    assert_eq!(excerpt.len(), 9);
+    assert!(excerpt[8].ends_with('…'));
+    for (n, k) in ['y', 'Y'].into_iter().enumerate() {
+        assert_eq!(a.key(Char(k)), Act::Copy(n));
+        let mut out = vec![];
+        a.copy_command(n, false, &mut out);
+        assert!(!out.is_empty());
+        assert!(screen_text(&mut a, 46, 33)
+            .last()
+            .unwrap()
+            .contains("sent to clipboard"));
+    }
+    assert_eq!(a.key(Char('r')), Act::Refresh);
+    assert_eq!(a.key(Char('q')), Act::Quit);
+    a.key(Char('c'));
+    assert_eq!(a.sel.as_ref(), Some(&s.jobs[3].job_id));
+    assert!(a.reading.is_none());
+    let mut a = home_app(s);
+    a.key(Char('e'));
+    assert!(a.wanted().events);
+    a.key(Esc);
+    a.key(Char('i'));
+    assert!(a.wanted().knowledge && !a.wanted().events);
+}
+
+#[test]
+fn home_scroll_counts_both_ends() {
+    let mut a = home_app(Snapshot {
+        jobs: (0..30)
+            .map(|i| job(&format!("line{i:02}"), "running", &[], i))
+            .collect(),
+        ..Default::default()
+    });
+    for (n, key) in (0..30)
+        .map(|n| (n, KeyCode::Down))
+        .chain((0..30).rev().map(|n| (n, KeyCode::Up)))
+    {
+        for (w, h) in [(46, 33), (30, 8)] {
+            let lines = screen_text(&mut a, w, h);
+            let jobs: Vec<usize> = lines
+                .iter()
+                .filter_map(|l| l.split_once(" line").map(|(_, n)| n.parse().unwrap()))
+                .collect();
+            let start = jobs[0];
+            let below = 30 - start - jobs.len();
+            assert!(
+                lines.iter().any(|l| l.contains(&format!("▶ line{n:02}"))),
+                "{lines:?}"
+            );
+            for (count, side) in [(start, "above"), (below, "below")] {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .find(|l| l.contains(&format!("more {side}")))
+                        .map(|l| l.trim_start_matches(['┃', '│', ' ']).to_string()),
+                    (count > 0).then(|| format!("{count} more {side}"))
+                );
+            }
+        }
+        a.key(key);
+    }
+}
+
+#[test]
+fn home_fits_every_pane() {
+    let mut s = scene();
+    s.jobs[1].title = "A长标题".repeat(24);
+    s.jobs[3].result = Some("long text ".repeat(80));
+    let mut a = home_app(s);
+    a.screen(46, 33);
+    a.key(KeyCode::Enter);
+    for cols in 30..=200 {
+        for rows in 8..=60 {
+            let lines = a.screen(cols, rows);
+            assert_eq!(lines.len(), rows);
+            assert!(lines.iter().all(|l| l.width() <= cols), "{cols}x{rows}");
+            assert!(
+                lines.last().unwrap().to_string().contains("c"),
+                "{cols}x{rows}"
+            );
+            assert!(lines.iter().any(|l| l.to_string().contains("▶ Fix")));
+        }
+    }
+}
+
+#[test]
+fn home_moves_only_when_fresh_and_glows_only_in_truecolor() {
+    let mut a = home_app(scene());
+    a.home_view.rgb = true;
+    assert!(a
+        .screen(46, 33)
+        .iter()
+        .flat_map(|l| &l.spans)
+        .all(|s| s.style.fg.is_none() && s.style.bg.is_none()));
+    a.opts.color = true;
+    a.home_view.rgb = true;
+    let frames = |a: &mut App| {
+        a.home_view.seconds = 0.;
+        let first = a.screen(46, 33);
+        a.home_view.seconds = 1.3;
+        (first, a.screen(46, 33))
+    };
+    let glow = |lines: &[ratatui::text::Line]| {
+        lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .any(|s| s.style.bg.is_some())
+    };
+    let (x, y) = frames(&mut a);
+    assert_eq!(
+        x.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        y.iter().map(ToString::to_string).collect::<Vec<_>>()
+    );
+    assert_ne!(x, y);
+    assert!(glow(&x));
+    a.home_view.rgb = false;
+    assert!(!glow(&a.screen(46, 33)));
+    a.home_view.rgb = true;
+    a.opts.anim = false;
+    let (x, y) = frames(&mut a);
+    assert_eq!(x, y);
+    a.opts.anim = true;
+    a.apply(Err("bad read".into()));
+    let (x, y) = frames(&mut a);
+    assert_eq!(x, y);
+    assert!(!glow(&x));
+    assert!(x[4].to_string().contains("bad read"));
+    a.error = None;
+    a.last_ok = None;
+    let (x, y) = frames(&mut a);
+    assert_eq!(x, y);
+    assert!(!glow(&x));
+    a.snap = None;
+    a.apply(Err("amesh hub response incomplete: outcome unknown".into()));
+    assert_eq!(screen_text(&mut a, 46, 33)[1], "hub response incomplete");
+}
+
+#[test]
+fn home_light_palette_keeps_user_colours() {
+    use ratatui::style::Color;
+    let file = std::env::temp_dir().join(format!("home-theme-{}.json", std::process::id()));
+    std::fs::write(&file, r##"{"done":"#112233"}"##).unwrap();
+    let t = theme::Theme::base([120, 140, 141]).with(theme::Theme::load(&file).unwrap());
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(t.done, Color::Rgb(17, 34, 51));
+    assert_eq!(t.run, Color::Rgb(0, 126, 178));
+    assert_eq!(theme::Theme::base([120, 140, 140]), theme::Theme::default());
+}
+
+#[test]
+fn home_does_not_hide_a_working_peers_queue() {
+    use crate::wire::{Delivery, DeliveryCondition, Stuck};
+    let mut s = scene();
+    s.roster[2].delivery = Some(Delivery {
+        condition: DeliveryCondition::NoPush,
+        awaiting_confirmation: 0,
+        stuck: Some(Stuck {
+            since: 120,
+            count: 2,
+        }),
+    });
+    let mut a = home_app(s);
+    let show = |app: &mut App| screen_text(app, 46, 33).join("\n");
+    assert!(show(&mut a).contains("2 messages have not reached codex"));
+    a.key(KeyCode::Down);
+    assert!(show(&mut a).contains("no push connection"));
+    a.key(KeyCode::Enter);
+    assert!(!a.home_view.opened);
+}
+
+#[test]
+fn home_prompt_opens_only_when_there_is_more_to_say() {
+    let mut s = scene();
+    s.jobs.truncate(1);
+    let mut a = home_app(s.clone());
+    for (reason, more) in [
+        ("Allow?".to_string(), false),
+        ("Please confirm ".repeat(12), true),
+    ] {
+        s.roster[0].liveness = Some(Liveness::Wait {
+            since: 900,
+            reason: Some(reason),
+        });
+        a.apply(Ok(s.clone()));
+        let before = screen_text(&mut a, 46, 33);
+        a.key(KeyCode::Enter);
+        let after = screen_text(&mut a, 46, 33);
+        assert_eq!(a.home_view.opened, more);
+        assert_eq!(after != before, more);
+        a.key(KeyCode::Esc);
+        assert_eq!(screen_text(&mut a, 46, 33), before);
+    }
+}
+
+#[test]
+fn home_flashes_only_on_a_change_of_kind() {
+    let mut s = scene();
+    s.jobs.truncate(1);
+    let mut a = home_app(s.clone());
+    a.opts.color = true;
+    a.home_view.rgb = true;
+    let flash = |app: &mut App| {
+        app.screen(46, 33)[6]
+            .spans
+            .iter()
+            .any(|s| s.style.bg.is_some())
+    };
+    assert!(!flash(&mut a));
+    s.jobs[0].state = "queued".into();
+    a.apply(Ok(s.clone()));
+    assert!(flash(&mut a));
+    a.home_view.seconds = 0.5;
+    a.apply(Ok(s));
+    assert!(flash(&mut a));
+    a.home_view.seconds = 0.91;
+    assert!(!flash(&mut a));
+}
+
+#[test]
+fn home_only_a_selected_ask_follows_the_asks_key() {
+    let mut s = scene();
+    s.asks.push(Ask {
+        text: "First".into(),
+        ..single_ask("boss", "a", "a")
+    });
+    s.asks.push(Ask {
+        text: "Second".into(),
+        correlation_id: "ask-2".into(),
+        ..single_ask("boss", "b", "b")
+    });
+    let mut a = home_app(s);
+    a.screen(46, 33);
+    for _ in 0..4 {
+        a.key(KeyCode::Down);
+    }
+    a.key(KeyCode::Char('a'));
+    assert!(a.asks && a.reading.is_none());
+    assert_eq!(a.ask_sel.as_deref(), Some("ask-2"));
+}
+
+#[test]
+fn home_counts_take_priority_over_presence() {
+    let mut s = scene();
+    s.jobs.push(job("Queued", "queued", &[], 3));
+    let mut app = home_app(s);
+    let row = &screen_text(&mut app, 46, 33)[4];
+    assert!(row.ends_with("1 running, 1 queued, 1 done"), "{row}");
+    assert!(screen_text(&mut app, 80, 33)[4].ends_with("3 agents online"));
+}
+
+#[test]
+fn home_keeps_active_gaps_before_old_results() {
+    let mut s = scene();
+    for i in 0..3 {
+        s.jobs.push(job(&format!("work-{i}"), "running", &[], i));
+    }
+    for i in 0..6 {
+        s.jobs.push(job(&format!("done-{i}"), "done", &[], i));
+    }
+    let mut app = home_app(s);
+    let lines = screen_text(&mut app, 46, 33);
+    let heads: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .skip(6)
+        .filter_map(|(n, l)| l.contains("┣━").then_some(n))
+        .collect();
+    assert_eq!(heads.len(), 6, "{lines:?}");
+    for n in heads.iter().skip(1) {
+        assert_eq!(lines[n - 1].trim(), "┃");
+    }
+    assert!(lines[31].contains("more below"), "{lines:?}");
+    for _ in 0..12 {
+        app.key(KeyCode::Down);
+    }
+    let bottom = screen_text(&mut app, 46, 33);
     assert!(
-        row(&mut app, 2).contains("claude-code──▸pi-2"),
-        "the arrow steps toward the recipient"
+        bottom
+            .iter()
+            .any(|line| line.contains("▶ Check the installer")),
+        "{bottom:?}"
     );
 }
 
 #[test]
-fn incomplete_transport_response_keeps_distinct_tui_diagnostic() {
-    let mut app = home_app(home_busy());
-    let error = "amesh hub response incomplete: outcome unknown".to_string();
-    app.apply(Err(error.clone()));
-    assert_eq!(app.error.as_deref(), Some("hub response incomplete"));
-    app.error = None;
-    app.take_events(Err(error));
-    let screen = screen_text(&mut app, 80, 30).join("\n");
+fn home_preview_preserves_lines_without_failure_prefix() {
+    let mut app = home_app(scene());
+    app.screen(46, 33);
+    app.key(KeyCode::Enter);
+    let lines = screen_text(&mut app, 46, 33);
     assert!(
-        screen.contains("! events: hub response incomplete"),
-        "{screen}"
+        lines[9].ends_with("the frozen patch does not apply") && !lines[9].contains("FAILED:"),
+        "{lines:?}"
     );
-    assert!(!screen.contains("outcome unknown"), "{screen}");
+    assert!(lines[10].ends_with("second"));
+}
+
+#[test]
+fn home_idle_needs_a_minute_for_jobs_and_questions() {
+    let mut s = scene();
+    s.jobs = vec![s.jobs.remove(2)];
+    let idle = Progress::Idle {
+        since: 941,
+        why: IdleWhy::TurnEnded,
+    };
+    s.jobs[0].progress.as_mut().unwrap().state = Some(idle.clone());
+    s.asks.push(Ask {
+        text: "Question".into(),
+        state: Some(crate::wire::AskState::Open { progress: idle }),
+        ..single_ask("boss", "reader", "reader")
+    });
+    let mut app = home_app(s.clone());
+    let lines = screen_text(&mut app, 30, 20);
+    assert!(lines[3].contains("2 running"), "{lines:?}");
+    s.captured_at += 1;
+    app.apply(Ok(s));
+    let lines = screen_text(&mut app, 30, 20);
+    assert!(lines[3].contains("2 need you"), "{lines:?}");
+    for who in ["pi", "reader"] {
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&format!("{who} idle for 1 min"))));
+    }
+}
+
+#[test]
+fn home_a_short_idle_does_not_hide_a_minute_old_queue() {
+    use crate::wire::{Delivery, DeliveryCondition, Stuck};
+    let mut s = scene();
+    s.jobs.clear();
+    s.roster[0].delivery = Some(Delivery {
+        condition: DeliveryCondition::Push,
+        awaiting_confirmation: 0,
+        stuck: Some(Stuck {
+            count: 3,
+            since: 941,
+        }),
+    });
+    let mut app = home_app(s.clone());
+    let view = |app: &mut App| screen_text(app, 46, 33).join("\n");
+    assert!(!view(&mut app).contains("not reached"));
+    s.captured_at += 1;
+    s.asks.push(Ask {
+        text: "Question".into(),
+        state: Some(crate::wire::AskState::Open {
+            progress: Progress::Idle {
+                since: 942,
+                why: IdleWhy::TurnEnded,
+            },
+        }),
+        ..single_ask("boss", "mesh-pi", "mesh-pi")
+    });
+    app.apply(Ok(s.clone()));
+    assert!(view(&mut app).contains("3 messages have not reached pi"));
+    s.captured_at += 1;
+    app.apply(Ok(s));
+    assert!(!view(&mut app).contains("not reached"));
+}
+
+#[test]
+fn home_x_moves_failures_by_end_time_and_keeps_the_cursor_in_place() {
+    let mut s = scene();
+    s.jobs.retain(|j| j.state == "failed" || j.state == "done");
+    s.jobs[0].finished_at = Some(990);
+    let mut older = job("Older failure", "failed", &[], 0);
+    older.finished_at = Some(980);
+    s.jobs.push(older);
+    let mut a = home_app(s);
+    let x = KeyCode::Char('x');
+    let lines = screen_text(&mut a, 46, 33);
+    assert!(lines[32].contains("x seen"), "{lines:?}");
+    a.key(KeyCode::Enter);
+    a.key(x);
+    let lines = screen_text(&mut a, 46, 33);
+    assert_eq!(a.wanted().detail, None);
+    assert!(
+        lines[6].contains("▶ Older failure") && lines[4].contains("1 done, 1 failed"),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l.contains("× Fix the registration")));
+    a.key(x);
+    let lines = screen_text(&mut a, 46, 33);
+    assert!(lines[4].contains("1 done, 2 failed"), "{lines:?}");
+    assert!(lines[6].contains("▶ Fix the registration"));
+    assert!(
+        lines
+            .iter()
+            .position(|l| l.contains("Check the installer"))
+            .unwrap()
+            < lines
+                .iter()
+                .position(|l| l.contains("Older failure"))
+                .unwrap()
+    );
+    a.key(KeyCode::Enter);
+    let text = screen_text(&mut a, 46, 33).join("\n");
+    assert!(text.contains("second") && !text.contains("FAILED:"));
+    a.key(x);
+    let lines = screen_text(&mut a, 30, 20);
+    assert!(
+        lines[3].contains("1 needs you") && lines[4].contains("1 done, 1 failed"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn home_seen_is_local_to_one_failure_and_one_tui() {
+    let mut s = scene();
+    s.jobs = vec![s.jobs.pop().unwrap()];
+    let mut a = home_app(s.clone());
+    a.key(KeyCode::Char('x'));
+    a.apply(Ok(s.clone()));
+    a.home_view.clear();
+    a.apply(Ok(s.clone()));
+    let lines = screen_text(&mut a, 30, 20);
+    assert!(lines[4].contains("1 failed"), "{lines:?}");
+    assert!(screen_text(&mut home_app(s.clone()), 30, 20)[3].contains("1 needs you"));
+    s.jobs[0].finished_at = Some(999);
+    a.apply(Ok(s));
+    assert!(screen_text(&mut a, 30, 20)[3].contains("1 needs you"));
+}
+
+#[test]
+fn home_x_leaves_other_kinds_alone() {
+    let mut s = scene();
+    s.jobs.push(job("Next", "queued", &[], 0));
+    s.jobs[0].finished_at = Some(999);
+    s.jobs[0].result = Some("Two\nlines".into());
+    let mut app = home_app(s);
+    app.key(KeyCode::Char('x'));
+    assert!(screen_text(&mut app, 30, 10)[1].contains("1 done, 1 failed"));
+    for _ in 0..4 {
+        app.screen(46, 33);
+        app.key(KeyCode::Enter);
+        let before = screen_text(&mut app, 46, 33);
+        assert!(before[4].contains("1 failed"));
+        app.key(KeyCode::Char('x'));
+        assert_eq!(screen_text(&mut app, 46, 33), before);
+        app.key(KeyCode::Down);
+    }
+}
+
+#[test]
+fn an_open_explanation_stays_on_its_peer() {
+    let mut s = scene();
+    s.jobs.clear();
+    s.roster.truncate(1);
+    s.roster[0].liveness = Some(Liveness::Wait {
+        since: 900,
+        reason: Some("Confirm the change ".repeat(15)),
+    });
+    let mut a = home_app(s.clone());
+    screen_text(&mut a, 46, 33);
+    let old = a.home_view.pick().cloned().unwrap();
+    a.key(KeyCode::Enter);
+    assert!(a.home_view.opened);
+    s.jobs.push(job("urgent", "failed", &[], 999));
+    a.apply(Ok(s));
+    assert_eq!(a.home_view.open_pick(), Some(&old));
+}
+
+#[test]
+fn a_direct_read_returns_to_the_opened_question() {
+    let mut s = Snapshot {
+        asks: vec![Ask {
+            text: "Can we start?".into(),
+            ..single_ask("lead", "peer", "peer")
+        }],
+        ..Default::default()
+    };
+    let mut a = home_app(s.clone());
+    screen_text(&mut a, 46, 33);
+    a.key(KeyCode::Enter);
+    let old = a.reading.clone().unwrap();
+    s.jobs.push(job("urgent", "failed", &[], 999));
+    a.apply(Ok(s));
+    a.key(KeyCode::Esc);
+    assert_eq!(a.home_view.pick(), Some(&old));
 }

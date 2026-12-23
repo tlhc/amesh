@@ -114,11 +114,12 @@ with tempfile.TemporaryDirectory(prefix="amesh-tui-") as tmp:
                                     "alternate screen entered and cursor hidden")
                     if key == "q":
                         start = terminal.key("a")
-                        terminal.expect(lambda: "asks | all circles" in terminal.text()[start:], "ask list opened")
+                        terminal.expect(lambda: all(word in terminal.text()[start:] for word in ("sender", "readerfixed")),
+                                        "ask list opened")
                         start = terminal.key("\r")
-                        terminal.expect(lambda: f"sent {clock}" in terminal.text()[start:], "ask local time rendered")
+                        terminal.expect(lambda: clock in terminal.text()[start:], "ask local time rendered")
                         start = terminal.key("\x1b")
-                        terminal.expect(lambda: all(word in terminal.text()[start:] for word in ("full", "card")),
+                        terminal.expect(lambda: all(word in terminal.text()[start:] for word in ("events", "notes")),
                                         "Esc returns to the ask list")
                     terminal.exit(key)
                 finally:

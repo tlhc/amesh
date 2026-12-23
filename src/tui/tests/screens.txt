@@ -1,0 +1,533 @@
+--- regular 46x33
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 to come
+ ┃
+ ┣━━━✓ Prepare
+ ┃     cc took 10 min
+ ┃
+ ┣━┳━● Compile
+ ┃ ┃   builder, 48 min
+ ┃ ┃
+ ┃ ┗━▶ Verify
+ ┇     cc failed 23 min ago
+ ┇     two checks need attention
+ ┇
+ ┗━━━○ Publish
+       waits for a job that failed
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- irregular 46x33
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 to come
+ ┃
+ ┣━━━✓ 1 Prepare
+ ┃     cc took 10 min
+ ┃
+ ┣━┳━● 2 Compile
+ ┃ ┃   builder, 48 min, after 1
+ ┃ ┃
+ ┃ ┗━▶ 3 Verify
+ ┇     cc failed 23 min ago, after 1
+ ┇     two checks need attention
+ ┇
+ ┗━━━○ 4 Publish
+       waits for a job that failed, after 1
+       and 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- single 46x33
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 to come
+ ┃
+ ┣━▶ Verify
+ ┃   cc failed 23 min ago
+ ┃   two checks need attention
+ ┃
+ ┣━● Compile
+ ┃   builder, 48 min
+ ┃
+ ┣━○ Publish
+ ┃   waits for a job that failed
+ ┃
+ ┗━✓ Prepare
+     cc took 10 min
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- time 46x33
+
+ ╺┓     ╻ ╻
+  ┃     ┣━┫
+ ┏┻╸    ╹ ╹
+ ┃   00:46                        now
+ ┃
+ ┣━✓ Prepare
+ ┃   ━━━━━✓                           10 min
+ ┃
+ ┣━● Compile
+ ┃   ╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━● 48 min
+ ┃
+ ┣━▶ Verify
+ ┃   ╌╌╌╌╌╌╌━━━━━━━━━━━━×             23 min
+ ┃
+ ┗━○ Publish
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- single-time 46x33
+
+ ╻ ╻ ┏━┓    ┏┳┓ ╻ ┏┓╻
+ ┗━┫ ┣━┫    ┃┃┃ ┃ ┃┃┃
+   ┃ ┗━┛    ╹ ╹ ╹ ╹┗┛
+ ┏━┛ the longest of them
+ ┃
+ ┣━▶ Verify
+ ┃   ━━━━━━━━━━━━━━━×                 23 min
+ ┃
+ ┣━● Compile
+ ┃   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━● 48 min
+ ┃
+ ┣━○ Publish
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+ ┃
+ ┗━✓ Prepare
+     ━━━━━━✓                          10 min
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- reading 46x33
+
+ ┏━╸ ┏━┓ ╻ ╻   ┏━╸ ╺┳┓
+ ┣╸  ┣━┫ ┃ ┃   ┣╸   ┃┃
+ ┃   ╹ ╹ ╹ ┗━╸ ┗━╸ ╺┻┛
+ ┃   cc failed 23 min ago
+ ┃
+ ┃   Verify
+ ┃
+ ┃   FAILED: two checks need attention
+ ┃   Review the sample input.
+ ┃
+ ┃   Checks
+ ┃   • first test
+ ┃   • second test
+ ┃
+ ┣━  the task
+ ┃   Inspect the sample build and report any
+ ┃   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+ │   sample build and report any differences.
+ │   Inspect the sample build and report any
+ │   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+ │   sample build and report any differences.
+ │   Inspect the sample build and report any
+ │   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+ │   sample build and report any differences.
+ │   Inspect the sample build and report any
+ │   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+
+ esc back  j k line  space b page         52%
+--- scrolled 46x33
+
+ ┏━╸ ┏━┓ ╻ ╻   ┏━╸ ╺┳┓
+ ┣╸  ┣━┫ ┃ ┃   ┣╸   ┃┃
+ ┃   ╹ ╹ ╹ ┗━╸ ┗━╸ ╺┻┛
+ │   cc failed 23 min ago
+ │
+ │   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+ │   sample build and report any differences.
+ │   Inspect the sample build and report any
+ │   differences. Inspect the sample build
+ │   and report any differences. Inspect the
+ │   sample build and report any differences.
+ │   Inspect the sample build and report any
+ │   differences.
+ │
+ ┣━  you can
+ ┃   y amesh jobs update Verify --state
+ ┃   queued
+ ┃   Y amesh jobs update Verify --state
+ ┃   queued --assigned-peer cc
+ ┃
+ ┣━  details
+ ┃   job Verify
+ ┃   lead to cc
+ ┃   sent 01:00
+ ┃   ended 01:23
+ ┃   took 23 min
+ ┃   after Prepare
+ ┃   before Publish
+ ┃   circle sample
+
+ esc back  j k line  space b page        100%
+--- empty 46x33
+
+ ┏┓╻ ┏━┓      ╻ ┏━┓ ┏┓  ┏━┓
+ ┃┃┃ ┃ ┃      ┃ ┃ ┃ ┣┻┓ ┗━┓
+ ╹┗┛ ┗━┛    ┗━┛ ┗━┛ ┗━┛ ┗━┛
+
+
+     Jobs your agents give each other show up
+     here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes
+--- irregular 30x20
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 …
+ ┃
+ ┣━━━✓ 1 Prepare
+ ┃
+ ┣━┳━● 2 Compile
+ ┃ ┃   builder, 48 min, after
+ ┃ ┃   1
+ ┃ ┗━▶ 3 Verify
+ ┇     cc failed 23 min ago,
+ ┇     after 1
+ ┇
+ ┗━━━○ 4 Publish
+       waits for a job that
+       failed, after 1 and 3
+
+ esc  c jobs  a  e  i
+--- time 30x20
+
+ ╺┓     ╻ ╻
+  ┃     ┣━┫
+ ┏┻╸    ╹ ╹
+ ┃   00:46        now
+ ┃
+ ┣━✓ Prepare
+ ┃   ━━━✓             10 min
+ ┃
+ ┣━● Compile
+ ┃   ╌╌╌━━━━━━━━━━━━● 48 min
+ ┃
+ ┣━▶ Verify
+ ┃   ╌╌╌━━━━━━×       23 min
+ ┃
+ ┗━○ Publish
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+
+
+ esc  c jobs  a  e  i
+--- reading 30x20
+
+ ┏━╸ ┏━┓ ╻ ╻   ┏━╸ ╺┳┓
+ ┣╸  ┣━┫ ┃ ┃   ┣╸   ┃┃
+ ┃   ╹ ╹ ╹ ┗━╸ ┗━╸ ╺┻┛
+ ┃   cc failed 23 min ago
+ ┃
+ ┃   Verify
+ │
+ │   FAILED: two checks need
+ │   attention
+ │   Review the sample input.
+ │
+ │   Checks
+ │   • first test
+ │   • second test
+ │
+ ┣━  the task
+ │   Inspect the sample build
+
+ esc back  j k line       18%
+--- irregular 80x24
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 to come
+ ┃
+ ┣━━━✓ 1 Prepare
+ ┃     cc took 10 min
+ ┃
+ ┣━┳━● 2 Compile
+ ┃ ┃   builder, 48 min, after 1
+ ┃ ┃
+ ┃ ┗━▶ 3 Verify
+ ┇     cc failed 23 min ago, after 1
+ ┇     two checks need attention
+ ┇
+ ┗━━━○ 4 Publish
+       waits for a job that failed, after 1 and 3
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  tab next  t time  enter open
+--- time 80x24
+
+ ╺┓     ╻ ╻
+  ┃     ┣━┫
+ ┏┻╸    ╹ ╹
+ ┃   00:46                                                          now
+ ┃
+ ┣━✓ Prepare
+ ┃   ━━━━━━━━━━━✓                                                       10 min
+ ┃
+ ┣━● Compile
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━● 48 min
+ ┃
+ ┣━▶ Verify
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━×                          23 min
+ ┃
+ ┗━○ Publish
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  tab next  t jobs  enter open
+--- reading 80x24
+
+ ┏━╸ ┏━┓ ╻ ╻   ┏━╸ ╺┳┓
+ ┣╸  ┣━┫ ┃ ┃   ┣╸   ┃┃
+ ┃   ╹ ╹ ╹ ┗━╸ ┗━╸ ╺┻┛
+ ┃   cc failed 23 min ago
+ ┃
+ ┃   Verify
+ ┃
+ ┃   FAILED: two checks need attention
+ ┃   Review the sample input.
+ ┃
+ ┃   Checks
+ │   • first test
+ │   • second test
+ │
+ ┣━  the task
+ │   Inspect the sample build and report any differences. Inspect the sample
+ │   build and report any differences. Inspect the sample build and report any
+ │   differences. Inspect the sample build and report any differences. Inspect
+ │   the sample build and report any differences. Inspect the sample build and
+ │   report any differences. Inspect the sample build and report any
+ │   differences. Inspect the sample build and report any differences. Inspect
+
+ esc back  j k line  space b page                                           44%
+--- irregular 120x40
+
+ ╺┓     ┏━┓ ┏━╸    ╻ ╻
+  ┃     ┃ ┃ ┣╸     ┗━┫
+ ┏┻╸    ┗━┛ ╹        ┃
+ ┃   1 failed, 1 running, 1 to come
+ ┃
+ ┣━━━✓ 1 Prepare
+ ┃     cc took 10 min
+ ┃
+ ┣━┳━● 2 Compile
+ ┃ ┃   builder, 48 min, after 1
+ ┃ ┃
+ ┃ ┗━▶ 3 Verify
+ ┇     cc failed 23 min ago, after 1
+ ┇     two checks need attention
+ ┇
+ ┗━━━○ 4 Publish
+       waits for a job that failed, after 1 and 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  tab next  t time  enter open  q quit
+--- time 120x40
+
+ ╺┓     ╻ ╻
+  ┃     ┣━┫
+ ┏┻╸    ╹ ╹
+ ┃   00:46                                                                      now
+ ┃
+ ┣━✓ Prepare
+ ┃   ━━━━━━━━━━━━━✓                                                                 10 min
+ ┃
+ ┣━● Compile
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━● 48 min
+ ┃
+ ┣━▶ Verify
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━×                               23 min
+ ┃
+ ┗━○ Publish
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc home  c jobs  a asks  e events  i notes  tab next  t jobs  enter open  q quit
+--- reading 120x40
+
+ ┏━╸ ┏━┓ ╻ ╻   ┏━╸ ╺┳┓
+ ┣╸  ┣━┫ ┃ ┃   ┣╸   ┃┃
+ ┃   ╹ ╹ ╹ ┗━╸ ┗━╸ ╺┻┛
+ ┃   cc failed 23 min ago
+ ┃
+ ┃   Verify
+ ┃
+ ┃   FAILED: two checks need attention
+ ┃   Review the sample input.
+ ┃
+ ┃   Checks
+ ┃   • first test
+ ┃   • second test
+ ┃
+ ┣━  the task
+ ┃   Inspect the sample build and report any differences. Inspect the sample build and
+ ┃   report any differences. Inspect the sample build and report any differences. Inspect
+ ┃   the sample build and report any differences. Inspect the sample build and report any
+ ┃   differences. Inspect the sample build and report any differences. Inspect the sample
+ ┃   build and report any differences. Inspect the sample build and report any differences.
+ ┃   Inspect the sample build and report any differences. Inspect the sample build and
+ ┃   report any differences. Inspect the sample build and report any differences. Inspect
+ ┃   the sample build and report any differences. Inspect the sample build and report any
+ ┃   differences. Inspect the sample build and report any differences. Inspect the sample
+ ┃   build and report any differences. Inspect the sample build and report any differences.
+ ┃
+ ┣━  you can
+ ┃   y amesh jobs update Verify --state queued
+ ┃   Y amesh jobs update Verify --state queued --assigned-peer cc
+ ┃
+ ┣━  details
+ ┃   job Verify
+ ┃   lead to cc
+ ┃   sent 01:00
+ ┃   ended 01:23
+ │   took 23 min
+ │   after Prepare
+
+ esc back  j k line  space b page                                                       94%

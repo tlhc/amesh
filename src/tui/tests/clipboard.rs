@@ -1,23 +1,6 @@
 use super::*;
 
 #[test]
-fn the_footer_offers_copy_only_when_the_card_has_a_command() {
-    let mut app = app_with(proto_s5());
-    app.sel = Some("job-58851116".into());
-    let footer = screen_text(&mut app, 100, 40).last().unwrap().clone();
-    assert!(
-        footer.contains("y copy"),
-        "a failed job can be retried: {footer}"
-    );
-    app.sel = Some("deploy".into());
-    let footer = screen_text(&mut app, 100, 40).last().unwrap().clone();
-    assert!(
-        !footer.contains("y copy"),
-        "a queued job has nothing to copy: {footer}"
-    );
-}
-
-#[test]
 fn copy_keys_leave_navigation_bindings_intact() {
     let mut input = Input::new();
     for (key, action) in [
@@ -30,7 +13,7 @@ fn copy_keys_leave_navigation_bindings_intact() {
         ('e', "Events"),
     ] {
         assert_eq!(
-            format!("{:?}", input.key(KeyCode::Char(key), 1)),
+            format!("{:?}", input.key(KeyCode::Char(key))),
             action,
             "{key}"
         );
@@ -168,16 +151,6 @@ fn a_clipboard_notice_preserves_search() {
     preserves_input_prompt(Mode::Search("review".into()), "/review_");
 }
 
-#[test]
-fn a_clipboard_notice_preserves_jump() {
-    preserves_input_prompt(Mode::Jump("1".into()), "jump 1_");
-}
-
-#[test]
-fn a_clipboard_notice_preserves_hints() {
-    preserves_input_prompt(Mode::Hint, "hint:");
-}
-
 fn command_text_drops_controls(field: &str, action: crate::wire::JobAction) {
     let mut job = model::Job {
         job_id: "j".into(),
@@ -203,8 +176,8 @@ fn command_text_drops_controls(field: &str, action: crate::wire::JobAction) {
 fn clipboard_payload_uses_the_sanitized_command() {
     let mut app = retry_app();
     let frame = app.snap.as_mut().unwrap();
-    frame.view.jobs[0].title = "x\u{1}echo PWNED #\n".into();
-    frame.view.jobs[0].actions = Some(vec![crate::wire::JobAction::Nudge { to: "codex".into() }]);
+    frame.jobs[0].title = "x\u{1}echo PWNED #\n".into();
+    frame.jobs[0].actions = Some(vec![crate::wire::JobAction::Nudge { to: "codex".into() }]);
     let mut bytes = Vec::new();
     app.copy_command(0, false, &mut bytes);
     assert_eq!(

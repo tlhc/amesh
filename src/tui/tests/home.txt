@@ -1,0 +1,325 @@
+--- needs 46x33
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ ┃   1 running, 1 done        3 agents online
+ ┃
+ ┣━▶ Fix the registration warning when the
+ ┃   hub refuses the session
+ ┃   pi-2 failed 9 s ago
+ ┃   the frozen patch does not apply
+ ┃
+ ┣━! Review the drainer fix
+ ┃   pi idle for 4 min, no answer yet
+ ┃
+ ┣━● Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  x seen
+--- running 46x33
+
+ ╺┓     ┏━┓ ╻ ╻ ┏┓╻ ┏┓╻ ╻ ┏┓╻ ┏━╸
+  ┃     ┣┳┛ ┃ ┃ ┃┃┃ ┃┃┃ ┃ ┃┃┃ ┃╺┓
+ ┏┻╸    ╹┗╸ ┗━┛ ╹┗┛ ╹┗┛ ╹ ╹┗┛ ┗━┛
+ ┃   1 done                   3 agents online
+ ┃
+ ┣━▶ Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  enter open
+--- queued 46x33
+
+ ╺┓     ┏━┓ ╻ ╻ ┏━╸ ╻ ╻ ┏━╸ ╺┳┓
+  ┃     ┃┓┃ ┃ ┃ ┣╸  ┃ ┃ ┣╸   ┃┃
+ ┏┻╸    ┗┻┛ ┗━┛ ┗━╸ ┗━┛ ┗━╸ ╺┻┛
+ │   1 done                   3 agents online
+ │
+ ├─▶ Next review
+ │   cc, not started
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  enter open
+--- done 46x33
+
+ ┏━┓ ╻   ╻      ╺┳┓ ┏━┓ ┏┓╻ ┏━╸
+ ┣━┫ ┃   ┃       ┃┃ ┃ ┃ ┃┃┃ ┣╸
+ ┃ ╹ ┗━╸ ┗━╸    ╺┻┛ ┗━┛ ╹┗┛ ┗━╸
+ │                            3 agents online
+ │
+ └─▶ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  enter open
+--- quiet 46x33
+
+ ┏━┓ ╻   ╻      ┏━┓ ╻ ╻ ╻ ┏━╸ ╺┳╸
+ ┣━┫ ┃   ┃      ┃┓┃ ┃ ┃ ┃ ┣╸   ┃
+ ╹ ╹ ┗━╸ ┗━╸    ┗┻┛ ┗━┛ ╹ ┗━╸  ╹
+                              3 agents online
+
+     Jobs and questions between your agents
+     show up here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  enter open
+--- stale 46x33
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ ┃   ○ 12s
+ ┃
+ ┣━▶ Fix the registration warning when the
+ ┃   hub refuses the session
+ ┃   pi-2 failed 9 s ago
+ ┃   the frozen patch does not apply
+ ┃
+ ┣━! Review the drainer fix
+ ┃   pi idle for 4 min, no answer yet
+ ┃
+ ┣━● Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  x seen
+--- waiting 46x33
+
+waiting for the hub
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  enter open
+--- needs 80x24
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ ┃   1 running, 1 done                                          3 agents online
+ ┃
+ ┣━▶ Fix the registration warning when the hub refuses the session
+ ┃   pi-2 failed 9 s ago
+ ┃   the frozen patch does not apply
+ ┃
+ ┣━! Review the drainer fix
+ ┃   pi idle for 4 min, no answer yet
+ ┃
+ ┣━● Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+ c jobs  a asks  e events  i notes  x seen  enter open  q quit
+--- needs 120x40
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ ┃   1 running, 1 done                                                      3 agents online
+ ┃
+ ┣━▶ Fix the registration warning when the hub refuses the session
+ ┃   pi-2 failed 9 s ago
+ ┃   the frozen patch does not apply
+ ┃
+ ┣━! Review the drainer fix
+ ┃   pi idle for 4 min, no answer yet
+ ┃
+ ┣━● Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+     cc, 5 min ago
+     All checks passed.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ c jobs  a asks  e events  i notes  x seen  enter open  q quit
+--- needs 30x20
+
+
+
+ ┏ 2 need you
+ ┃   1 running, 1 done
+ ┃
+ ┣━▶ Fix the registration
+ ┃   warning when the hub
+ ┃   refuses the session
+ ┃   pi-2 failed 9 s ago
+ ┃   the frozen patch does…
+ ┃
+ ┣━! Review the drainer fix
+ ┃   pi idle for 4 min, no a…
+ ┃
+ ┣━● Run the native clients
+ │   codex, 15 min
+ │
+ └─✓ Check the installer
+ c  a  e  i

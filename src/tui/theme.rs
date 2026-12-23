@@ -5,18 +5,13 @@ use std::path::Path;
 /* one colour per role on the screen; the default is the design's palette */
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
-    pub text: Color,
     pub title: Color,
     pub dim: Color,
-    pub line: Color,
     pub done: Color,
     pub run: Color,
     pub fail: Color,
     pub wait: Color,
-    pub worker: Color,
     pub near: Color,
-    pub select: Color,
-    pub select_bg: Color,
 }
 
 pub(crate) const KEYS: [&str; 12] = [
@@ -37,70 +32,85 @@ pub(crate) const KEYS: [&str; 12] = [
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            text: Color::Rgb(0xd7, 0xda, 0xe0),
-            title: Color::Rgb(0xff, 0xff, 0xff),
-            dim: Color::Rgb(0x7f, 0x84, 0x8e),
-            line: Color::Rgb(0x4f, 0x9e, 0xa8),
-            done: Color::Rgb(0x7e, 0xc1, 0x6e),
-            run: Color::Rgb(0x61, 0xaf, 0xef),
-            fail: Color::Rgb(0xe0, 0x6c, 0x75),
-            wait: Color::Rgb(0xe5, 0xc0, 0x7b),
-            worker: Color::Rgb(0x8f, 0xa1, 0xb3),
-            near: Color::Rgb(0x56, 0xb6, 0xc2),
-            select: Color::Rgb(0xff, 0xff, 0xff),
-            select_bg: Color::Rgb(0x3e, 0x44, 0x51),
+            title: Color::Rgb(0xf4, 0xf6, 0xfc),
+            dim: Color::Rgb(0x84, 0x8c, 0xa0),
+            done: Color::Rgb(0x6e, 0xec, 0xb0),
+            run: Color::Rgb(0x68, 0xe0, 0xff),
+            fail: Color::Rgb(0xff, 0x54, 0x5e),
+            wait: Color::Rgb(0xff, 0xb6, 0x40),
+            near: Color::Rgb(0x8e, 0x7a, 0xff),
         }
     }
 }
 
 impl Theme {
+    pub fn base(back: [u8; 3]) -> Self {
+        if back.into_iter().map(u16::from).sum::<u16>() <= 400 {
+            return Self::default();
+        }
+        Self {
+            title: Color::Rgb(16, 18, 26),
+            dim: Color::Rgb(112, 118, 134),
+            fail: Color::Rgb(206, 32, 52),
+            wait: Color::Rgb(176, 104, 0),
+            run: Color::Rgb(0, 126, 178),
+            near: Color::Rgb(92, 66, 214),
+            done: Color::Rgb(0, 140, 88),
+        }
+    }
+
     fn slot(&mut self, key: &str) -> Option<&mut Color> {
         Some(match key {
-            "text" => &mut self.text,
             "title" => &mut self.title,
             "dim" => &mut self.dim,
-            "line" => &mut self.line,
             "done" => &mut self.done,
             "run" => &mut self.run,
             "fail" => &mut self.fail,
             "wait" => &mut self.wait,
-            "worker" => &mut self.worker,
             "near" => &mut self.near,
-            "select" => &mut self.select,
-            "select_bg" => &mut self.select_bg,
             _ => return None,
         })
     }
 
     /* a JSON object of role to colour ("#rrggbb", a 256-colour index, an ANSI name or
     "reset"); roles it leaves out keep the default */
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path) -> Result<HashMap<String, Color>, String> {
         let at = |error: String| format!("{}: {error}", path.display());
         let text = std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
         let map: HashMap<String, serde_json::Value> =
             serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
-        let mut theme = Self::default();
-        for (key, value) in &map {
-            let slot = theme.slot(key).ok_or_else(|| {
-                at(format!(
+        let mut colors = HashMap::new();
+        for (key, value) in map {
+            if !KEYS.contains(&key.as_str()) {
+                return Err(at(format!(
                     "unknown colour role {key}; roles: {}",
                     KEYS.join(" ")
-                ))
-            })?;
+                )));
+            }
             let text = value
                 .as_str()
                 .ok_or_else(|| at(format!("{key}: {value} is not a colour string")))?;
-            *slot = text
+            let color = text
                 .parse()
                 .map_err(|_| at(format!("{key}: {text} is not a colour")))?;
+            colors.insert(key, color);
         }
-        Ok(theme)
+        Ok(colors)
+    }
+
+    pub fn with(mut self, colors: HashMap<String, Color>) -> Self {
+        for (key, color) in colors {
+            if let Some(slot) = self.slot(&key) {
+                *slot = color;
+            }
+        }
+        self
     }
 
     /* a terminal without 24-bit colour gets the nearest colour of the 256 */
     pub fn indexed(mut self) -> Self {
         for key in KEYS {
-            let slot = self.slot(key).expect("every key has a slot");
+            let Some(slot) = self.slot(key) else { continue };
             if let Color::Rgb(r, g, b) = *slot {
                 *slot = Color::Indexed(nearest(r, g, b));
             }

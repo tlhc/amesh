@@ -1,8 +1,10 @@
 use super::asks;
-use super::layout::{
-    self, brief, clock, fit, key, short, stamp, width, wrap, Fit, Grid, Row, Tone, KEY,
-};
 use super::model::{Ask, Event, Snapshot};
+use super::{
+    home::{age, Item as Row, Kind::*, Pick},
+    layout::brief,
+    tube::{mix, Canvas},
+};
 
 /* events the screen holds at most, as many as the hub keeps */
 pub(crate) const KEEP: usize = 500;
@@ -27,10 +29,6 @@ impl Item<'_> {
 /* the events held came from a hub that numbers none */
 pub(crate) fn unnumbered(held: &[Held]) -> bool {
     held.iter().any(|h| h.1.seq.is_none())
-}
-
-pub(crate) fn holds(held: &[Held], key: (u64, u64)) -> bool {
-    items(held).iter().any(|item| item.key() == Some(key))
 }
 
 /* the oldest go once more than `keep` events are held */
@@ -63,124 +61,6 @@ pub(crate) fn items(held: &[Held]) -> Vec<Item<'_>> {
     out
 }
 
-/* how many events are held, and when the newest happened */
-pub(crate) fn kept(held: &[Held]) -> (usize, Option<u64>) {
-    (held.len(), held.iter().filter_map(|h| h.1.at).max())
-}
-
-pub(crate) fn header(held: &[Held], all: bool) -> String {
-    let (n, newest) = kept(held);
-    let scope = if all { " · all circles" } else { "" };
-    let head = format!("events{scope} · {n} kept");
-    match newest {
-        Some(at) => format!("{head} · newest {}", stamp(Some(at))),
-        None => head,
-    }
-}
-
-/* an event's kind; the hub's own notices read hub */
-fn kind(e: &Event) -> &str {
-    match (e.kind.as_str(), e.from_peer.as_str()) {
-        ("notify", "amesh") => "hub",
-        (kind, _) => kind,
-    }
-}
-
-/* an event's text and the glyph and tone of its kind. An ack is × when its ask failed, which
-the hub says in `failed`; an older hub says it only by starting the text with "[failed]", the
-form runtimes read because they render the text alone. A failed ack loses that marker and the
-space after it; any other ack is ● */
-fn body(e: &Event) -> (&str, (char, Tone)) {
-    let text = if e.text.is_empty() {
-        &e.message
-    } else {
-        &e.text
-    };
-    let marked = text.strip_prefix("[failed]");
-    match kind(e) {
-        "ack" if e.failed.unwrap_or(marked.is_some()) => (
-            marked.map_or(text, |rest| rest.strip_prefix(' ').unwrap_or(rest)),
-            ('×', Tone::Fail),
-        ),
-        "ack" => (text, ('●', Tone::Done)),
-        "ask" => (text, ('•', Tone::Near)),
-        "hub" => (text, ('•', Tone::Wait)),
-        _ => (text, ('•', Tone::Dim)),
-    }
-}
-
-/* a kind in the list's column, six wide and a space; an ack's glyph says how it ended */
-fn label(kind: &str, (glyph, tone): (char, Tone)) -> Row {
-    let word = match kind {
-        "ack" => return vec![("ack ".into(), Tone::Dim), (format!("{glyph}  "), tone)],
-        "broadcast" => "bcast",
-        _ => kind,
-    };
-    vec![(format!("{} ", asks::pad(&fit(word, 6), 6)), tone)]
-}
-
-fn route(group: &[&Event], prefix: &str) -> String {
-    let e = group[0];
-    let from = match kind(e) {
-        "hub" => "",
-        _ => brief(&e.from_peer, prefix),
-    };
-    match (e.kind.as_str(), group.len()) {
-        ("chat", _) => format!("{} ({})", brief(&e.peer, prefix), e.role),
-        (_, 1) => format!("{from}▸{}", brief(&e.to_peer, prefix)),
-        (_, n) => format!("{from}▸{n} peers"),
-    }
-}
-
-fn shorten_job_preview(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("job job-")?;
-    let id = rest.get(..32)?;
-    let suffix = rest.get(32..)?;
-    (id.bytes().all(|byte| byte.is_ascii_hexdigit()) && suffix.starts_with([':', ' ']))
-        .then(|| format!("job job-{}{suffix}", &id[..8]))
-}
-
-/* one row per item: the time, to the second in a wide pane, the kind, who to whom in a column
-as wide as the widest route, and the text's first line where asks::PREVIEW_MIN columns are left
-for it. HOME's calm rows give the kind words no colour of their own */
-pub(crate) fn rows(items: &[Item], cols: usize, prefix: &str, calm: bool) -> Vec<Row> {
-    let wide = layout::columns(cols).0;
-    let time = |at| if wide { stamp(at) } else { clock(at) };
-    let rw = items
-        .iter()
-        .map(|Item(_, group)| width(&route(group, prefix)))
-        .max()
-        .unwrap_or(0)
-        .min(cols.saturating_sub(width(&time(None)) + 1 + 7));
-    items
-        .iter()
-        .map(|Item(_, group)| {
-            let e = group[0];
-            let (text, (glyph, tone)) = body(e);
-            let tone = match calm && kind(e) != "ack" {
-                true => Tone::Dim,
-                false => tone,
-            };
-            let mut row: Row = vec![(format!("{} ", time(e.at)), Tone::Dim)];
-            row.extend(label(kind(e), (glyph, tone)));
-            row.push((asks::pad(&fit(&route(group, prefix), rw), rw), Tone::Soft));
-            let used: usize = row.iter().map(|(t, _)| width(t)).sum();
-            let rest = cols.saturating_sub(used + 2);
-            let first = text.lines().next().unwrap_or("");
-            if rest >= asks::PREVIEW_MIN && !first.is_empty() {
-                let shortened = match kind(e) {
-                    "ask" | "hub" => shorten_job_preview(first),
-                    _ => None,
-                };
-                let preview = shortened.as_deref().unwrap_or(first);
-                row.push((format!("  {}", fit(preview, rest)), Tone::Plain));
-            }
-            row
-        })
-        .collect()
-}
-
-/* the ask a opens on the asks screen: of an ask's records, the one that screen lists first */
 pub(crate) fn opens<'a>(item: &Item, snap: &'a Snapshot) -> Option<&'a Ask> {
     match item {
         Item(_, group) if group[0].kind == "ask" => asks::order(snap)
@@ -190,175 +70,167 @@ pub(crate) fn opens<'a>(item: &Item, snap: &'a Snapshot) -> Option<&'a Ask> {
     }
 }
 
-/* an ask's recipients in the order of the asks screen, each with its ask's glyph, state and id
-while the snapshot holds the ask: a line each while every line fits, otherwise the name wrapped
-on lines of its own and those under it. The states share a column, cut where the card leaves no
-room for it and the id */
-fn recipients(group: &[&Event], snap: Option<&Snapshot>, prefix: &str, room: usize) -> Vec<Row> {
-    let order = snap.map(asks::order).unwrap_or_default();
-    let mut group = group.to_vec();
-    group.sort_by_key(|e| {
-        order
-            .iter()
-            .position(|ask| ask.correlation_id == e.correlation_id)
-            .unwrap_or(order.len())
-    });
-    let mut lines: Vec<(&str, Row)> = group
-        .iter()
-        .map(|e| {
-            let status = snap.and_then(|snap| {
-                let ask = snap.ask(Some(&e.correlation_id))?;
-                let (glyph, tone) = asks::glyph(ask);
-                let id = short(&ask.correlation_id).to_string();
-                Some(vec![
-                    (format!("{glyph} "), tone),
-                    asks::state(snap, ask),
-                    (id, Tone::Dim),
-                ])
-            });
-            (brief(&e.to_peer, prefix), status.unwrap_or_default())
-        })
-        .collect();
-    let name_w = lines.iter().map(|(name, _)| width(name)).max().unwrap_or(0);
-    let column = |k: usize| {
-        lines
-            .iter()
-            .filter_map(|(_, status)| status.get(k))
-            .map(|(text, _)| width(text))
-            .max()
-            .unwrap_or(0)
-    };
-    let state_w = column(1).min(room.saturating_sub(2 + 2 + column(2)));
-    /* the column pads in plain, so a badge or pill ends with its word */
-    for (_, status) in &mut lines {
-        if let Some((word, _)) = status.get_mut(1) {
-            *word = fit(word, state_w);
-            let pad = state_w.saturating_sub(width(word)) + 2;
-            status.insert(2, (" ".repeat(pad), Tone::Plain));
+impl Item<'_> {
+    pub(super) fn row(&self, pre: &str) -> Row {
+        let e = self.1[0];
+        let a = brief(
+            if e.from_peer.is_empty() {
+                &e.peer
+            } else {
+                &e.from_peer
+            },
+            pre,
+        );
+        let mut b = brief(&e.to_peer, pre).to_string();
+        if self.1.len() > 1 {
+            b.push_str(&format!(" and {} more", self.1.len() - 1));
+        }
+        let mut text = if e.text.is_empty() {
+            e.message.as_deref().unwrap_or_default()
+        } else {
+            &e.text
+        }
+        .trim();
+        let job = text
+            .strip_prefix("job job-")
+            .and_then(|s| s.split_once(": "))
+            .filter(|(id, _)| !id.is_empty() && !id.contains(char::is_whitespace));
+        let marked = text.strip_prefix("[failed]");
+        let (title, kind, mark, meta) = match e.kind.as_str() {
+            "ask" => {
+                if let Some((_, body)) = job {
+                    text = body;
+                    (format!("{a} gave {b} a job"), Run, '●', "ASKED")
+                } else {
+                    (format!("{a} asked {b}"), Run, '●', "ASKED")
+                }
+            }
+            "ack" if e.failed.unwrap_or(marked.is_some()) => {
+                text = marked.unwrap_or(text).trim_start();
+                text = text.strip_prefix("FAILED:").unwrap_or(text).trim_start();
+                (format!("{a} could not finish"), Fail, '×', "FAILED")
+            }
+            "ack" => (format!("{a} answered {b}"), Done, '✓', "ANSWERED"),
+            "broadcast" => (format!("{a} told everyone"), Next, '●', "TOLD"),
+            "chat" | "chat_turn" => (format!("{a} said"), Next, '●', "TOLD"),
+            _ => (format!("{a} told {b}"), Next, '●', "TOLD"),
+        };
+        Row {
+            id: Pick::Event(self.key()),
+            title,
+            kind,
+            mark,
+            meta: meta.into(),
+            note: text.to_owned(),
+            at: e.at.unwrap_or_default(),
+            flash: None,
         }
     }
-    let inline = lines.iter().all(|(_, status)| {
-        name_w + 1 + status.iter().map(|(t, _)| width(t)).sum::<usize>() <= room
-    });
-    lines
+}
+impl Canvas {
+    pub(super) fn event_hue(&self, kind: super::home::Kind) -> super::Color {
+        match kind {
+            Fail => self.theme.fail,
+            Done => self.theme.done,
+            Run => self.theme.run,
+            _ => self.theme.near,
+        }
+    }
+}
+pub(super) fn trace(c: &mut Canvas, list: &[Row], now: u64) {
+    let size = c.w - 3;
+    let ago = |i: &Row| now.saturating_sub(i.at);
+    let span = ago(list.last().unwrap()).min(86400);
+    let each = [1, 2, 5, 10, 15, 30, 60, 120]
         .into_iter()
-        .enumerate()
-        .flat_map(|(i, (name, status))| {
-            if inline {
-                let pad = " ".repeat(name_w + 1 - width(name));
-                return vec![[
-                    vec![key("to", i == 0), (format!("{name}{pad}"), Tone::Soft)],
-                    status,
-                ]
-                .concat()];
-            }
-            let mut rows: Vec<Row> = wrap(name, room)
-                .into_iter()
-                .enumerate()
-                .map(|(j, part)| vec![key("to", i == 0 && j == 0), (part, Tone::Soft)])
-                .collect();
-            if !status.is_empty() {
-                rows.push([vec![key("", false)], status].concat());
-            }
-            rows
-        })
-        .collect()
-}
-
-/* the selected row's card: who to whom, each recipient of an ask with how its ask stands, the
-topic when it says more than the id, the whole text and the keys. A card the pane gives no room
-for its frame is its keys alone */
-pub(crate) fn card(item: &Item, cols: usize, size: Fit, snap: Option<&Snapshot>) -> Grid {
-    card_in(item, cols, size, snap, layout::framed)
-}
-
-pub(crate) fn card_in(
-    item: &Item,
-    cols: usize,
-    size: Fit,
-    snap: Option<&Snapshot>,
-    frame: layout::Framing,
-) -> Grid {
-    let prefix = match (size, snap) {
-        (Fit::Rows(_), Some(snap)) => layout::prefix(snap),
-        _ => "",
-    };
-    let (two, colw) = layout::columns(cols);
-    let room = colw.saturating_sub(KEY);
-    let more: &[&str] = match snap.and_then(|snap| opens(item, snap)) {
-        Some(_) => &["a open in asks"],
-        None => &[],
-    };
-    let keys = layout::key_row(&[], more, size, colw);
-    if let Fit::Rows(1 | 2) = size {
-        let mut g = Grid::default();
-        let mut col = 0;
-        for (text, tone) in layout::card_keys(&fit(&keys, cols)) {
-            col = g.put(0, col, &text, tone);
-        }
-        return g;
-    }
-    let keys: Vec<Row> = wrap(&keys, colw)
-        .iter()
-        .map(|line| layout::card_keys(line))
-        .collect();
-    let (mut left, mut right): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
-    let Item(_, group) = item;
-    let e = group[0];
-    let (text, mark) = body(e);
-    let id = if e.correlation_id.is_empty() {
-        e.id.as_str()
+        .map(|m| m * 60)
+        .find(|&d| d * size as u64 >= span)
+        .unwrap_or(7200);
+    let recent = list.iter().filter(|i| ago(i) < 3600).count();
+    let fact = if recent > 0 {
+        format!("{recent} in the last hour")
     } else {
-        e.correlation_id.as_str()
+        format!("quiet for {}", age(ago(&list[0])))
     };
-    let from = match e.kind.as_str() {
-        "chat" => route(group, prefix),
-        _ => brief(&e.from_peer, prefix).to_string(),
-    };
-    layout::wrapped(&mut left, "from", &from, Tone::Soft, colw, usize::MAX);
-    match e.kind.as_str() {
-        "ask" => left.extend(recipients(group, snap, prefix, room)),
-        "chat" => {}
-        _ => {
-            let to: Vec<&str> = group.iter().map(|r| brief(&r.to_peer, prefix)).collect();
-            layout::wrapped(
-                &mut left,
-                "to",
-                &to.join(", "),
-                Tone::Soft,
-                colw,
-                usize::MAX,
-            );
+    let right = format!("{} ago", age(each * size as u64));
+    if c.ascii || c.rows < 14 {
+        let fg = if c.stale.is_some() {
+            c.theme.dim
+        } else {
+            c.theme.title
+        };
+        c.put(c.sub - 1, 1, &fact, |_| fg, true);
+        c.facts("", "");
+        return;
+    }
+    let mut bins = vec![0; size];
+    for item in list {
+        if let Some(b) = bins.get_mut((ago(item) / each) as usize) {
+            *b += 1;
         }
     }
-    if !e.topic.is_empty() && e.topic != id {
-        layout::wrapped(&mut left, "topic", &e.topic, Tone::Dim, colw, usize::MAX);
+    let most = *bins.iter().max().unwrap();
+    let mut prev = 0;
+    let theme = c.theme.clone();
+    let ink = if c.stale.is_some() {
+        theme.dim
+    } else {
+        theme.done
+    };
+    c.put(3, 1, "┏", |_| ink, true);
+    for x in 1..size {
+        let count = bins[x - 1];
+        let h = if count == 0 {
+            0
+        } else if count * 2 <= most {
+            1
+        } else {
+            2
+        };
+        let pos = x as f64 / size as f64;
+        let ray = list[0].flash.filter(|_| c.active).map_or(0., |at| {
+            let gap = (c.t - at) * 42. - x as f64;
+            if gap >= 0. {
+                (-gap / 6.).exp()
+            } else {
+                0.
+            }
+        });
+        let color = if c.stale.is_some() {
+            theme.dim
+        } else {
+            mix(
+                mix(mix(ink, theme.near, pos), c.back, 0.55 * pos),
+                theme.title,
+                ray,
+            )
+        };
+        if h == prev {
+            c.put(3 - h, x + 1, "━", |_| color, true)
+        } else {
+            c.put(
+                3 - prev,
+                x + 1,
+                if h > prev { "┛" } else { "┓" },
+                |_| color,
+                true,
+            );
+            c.put(
+                3 - h,
+                x + 1,
+                if h > prev { "┏" } else { "┗" },
+                |_| color,
+                true,
+            );
+            if h.abs_diff(prev) == 2 {
+                c.put(2, x + 1, "┃", |_| color, true);
+            }
+        }
+        for r in 0..h {
+            c.glow(3 - r, x + 1, color, 0.16 * (1. - pos));
+        }
+        prev = h;
     }
-    let lines: Vec<String> = text.split('\n').flat_map(|part| wrap(part, room)).collect();
-    let n = match size {
-        Fit::Whole => lines.len(),
-        Fit::Rows(h) if two => lines.len().min(h.saturating_sub(2)).max(1),
-        Fit::Rows(h) => lines
-            .len()
-            .min(h.saturating_sub(2 + left.len() + keys.len()))
-            .max(1),
-    };
-    let side = if two { &mut right } else { &mut left };
-    side.extend(layout::field("text", &lines, n, Tone::Plain, room));
-    let tag = match group.len() {
-        1 => id.to_string(),
-        n => format!("{n} peers"),
-    };
-    let head = match tag.as_str() {
-        "" => format!(" {} · {} ", kind(e), stamp(e.at)),
-        _ => format!(" {} · {} · {tag} ", kind(e), stamp(e.at)),
-    };
-    /* the keys end the card: under the text in a full one, on its last row under the list */
-    match size {
-        Fit::Whole => left.resize(left.len().max(right.len()), Vec::new()),
-        Fit::Rows(0) => {}
-        Fit::Rows(h) => left.resize(h.saturating_sub(2 + keys.len()), Vec::new()),
-    }
-    left.extend(keys);
-    frame(mark, &head, None, &left, &right, cols)
+    c.halo(20, (theme.done, theme.run), 0.12);
+    c.facts(&fact, &right)
 }

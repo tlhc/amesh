@@ -65,7 +65,7 @@ daemon
   uninstall [pi|claude-code|codex|opencode] [--home DIR] [--apply true]
                                    Default dry-run. --apply true strips amesh hooks and MCP entries.
   tui [--circle NAME | --all] [--ascii] [--no-color] [--no-anim]
-                                   Watch jobs as dependency flows; read-only. Default circle: this directory's.
+                                   Watch jobs, questions, messages and notes; read-only. Default circle: this directory's.
                                    Colours from tui-theme.json beside the state file (~/.amesh) when present.
 
 mesh
