@@ -544,7 +544,7 @@ fn home_counts_take_priority_over_presence() {
     let mut app = home_app(s);
     let row = &screen_text(&mut app, 46, 14)[4];
     assert!(row.ends_with("1 running, 1 queued, 1 done"), "{row}");
-    assert!(screen_text(&mut app, 90, 12)[1].ends_with("3 agents online"));
+    assert!(screen_text(&mut app, 90, 12)[1].ends_with("3 agents, none working"));
 }
 
 #[test]

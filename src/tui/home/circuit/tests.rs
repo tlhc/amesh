@@ -300,7 +300,10 @@ fn lanes_are_still_when_stale_or_too_small() {
     let mut a = home(day("running"));
     a.screen(30, 10);
     assert!(!a.moving_now);
+    let count = "3 agents, 2 working";
+    assert!(a.screen(80, 24)[5].to_string().contains(count));
     a.apply(Err("read failed".into()));
+    assert!(!a.screen(80, 24)[5].to_string().contains(count));
     let before = a.screen(256, 51);
     a.home_view.seconds = 3.;
     assert_eq!(before, a.screen(256, 51));

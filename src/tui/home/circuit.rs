@@ -38,6 +38,7 @@ pub(super) struct Day {
     keep_long: bool,
     colors: HashMap<String, usize>,
     agents: Vec<Agent>,
+    crew: String,
     dots: Vec<(String, u64)>,
     spans: Vec<(u64, u64)>,
     rest: usize,
@@ -217,6 +218,17 @@ impl Day {
                 needs: needs.contains(id) || state == "at a prompt",
             });
         }
+        let count = |state: &str| self.agents.iter().filter(|a| a.state == state).count();
+        let here = self.agents.len() - count("offline") - count("left the hub");
+        let busy = count("working");
+        let noun = if here == 1 { "agent" } else { "agents" };
+        self.crew = if busy > 0 {
+            format!("{here} {noun}, {busy} working")
+        } else if here == 0 {
+            "0 agents online".to_owned()
+        } else {
+            format!("{here} {noun}, none working")
+        };
         self.agents.sort_by_key(|a| {
             (
                 !roster.contains(a.id.as_str()),
@@ -752,7 +764,10 @@ impl Home {
             }
         }
         if day.spans.len() > 1 {
-            axis.ticks(c, lay.first - if step > 1 { 2 } else { 1 });
+            axis.ticks(c, lay.first - if step > 3 { 2 } else { 1 });
+        }
+        if step < 4 && c.stale.is_none() {
+            c.put(lay.first - 2, 5, &day.crew, |_| theme.dim, false);
         }
         let own = segments.len();
         for (n, i) in self.items.iter().enumerate().filter(|(_, i)| i.route.draw) {
@@ -881,6 +896,13 @@ impl Home {
                     false,
                 );
             } else {
+                let mark = match agent.state {
+                    "offline" | "left the hub" => "–",
+                    _ if agent.needs => "!",
+                    "working" => "●",
+                    _ => "○",
+                };
+                c.put(y, 3, mark, |_| tone, on);
                 c.put(y, 5, name, |_| tone, on);
             }
         }
@@ -1324,7 +1346,6 @@ impl App {
         let (words, mut facts, need, run) = h.summary(now, cols - 6);
         let span = c.header(&words, need, run, !h.items.is_empty());
         let lay = Layout::new(&c, h, span);
-        let online = s.roster.iter().filter(|p| p.status == "online").count();
         if c.stale.is_some() {
             c.facts("", "")
         } else if lay.beside {
@@ -1334,13 +1355,10 @@ impl App {
         } else {
             c.facts(&facts, "");
             let right = cols.min(92);
-            let count = format!(
-                "{online} agent{} online",
-                if online == 1 { "" } else { "s" }
-            );
+            let count = &h.day.crew;
             if lay.step == 0 && 5 + width(&facts) + 2 + count.len() < right {
                 let dim = c.theme.dim;
-                c.put(c.sub, right - 1 - count.len(), &count, |_| dim, false);
+                c.put(c.sub, right - 1 - count.len(), count, |_| dim, false);
             }
         }
         c.top = lay.top;
