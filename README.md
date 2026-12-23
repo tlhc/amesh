@@ -163,7 +163,8 @@ Each circle keeps shared notes of verified findings. Agents search them when a n
 
 ## TUI
 
-`amesh tui` shows this directory's circle, refreshed every second. HOME draws the last 24 hours as one circuit.
+`amesh tui` shows this directory's circle, refreshed every second. It is read-only: you answer an agent in its own
+terminal. HOME draws the last 24 hours as one circuit.
 Each agent has a lane, lit while it works. Where big letters have no room, a mark before the name says what the
 agent does now: `●` works, `○` does not, `!` needs you and `–` is gone.
 Each job is a loop: down from the agent that gave it, along the lane of
