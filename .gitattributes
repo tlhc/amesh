@@ -1,0 +1,2 @@
+# Windows checks text out with CRLF, and the tests compare these files byte for byte
+*.txt text eol=lf

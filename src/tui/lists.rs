@@ -375,9 +375,7 @@ impl App {
                             if opened {
                                 let mut lines = i.preview(s, room);
                                 if a.open {
-                                    if lines.last().is_some_and(|l| l.starts_with("y copies")) {
-                                        b.extra.push(lines.pop().unwrap())
-                                    }
+                                    b.extra.extend(lines.pop_if(|l| l.starts_with("y copies")));
                                     b.title = lines;
                                 } else {
                                     b.extra = lines;

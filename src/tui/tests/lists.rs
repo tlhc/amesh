@@ -1,6 +1,6 @@
 use super::super::{home::Kind, Pick};
 use super::*;
-use crate::wire::{AskOutcome, AskState};
+use crate::wire::{AskAction, AskOutcome, AskState};
 use KeyCode::{Char, Enter, Esc};
 
 fn text(a: &mut App) -> String {
@@ -423,6 +423,19 @@ fn long_question_repeats_in_full_below_a_short_title() {
             assert!(full.find("Complete").unwrap() < full.find("the question").unwrap());
         }
     }
+}
+
+#[test]
+fn an_opened_question_names_its_command_below_its_state() {
+    let mut a = scene('a', false);
+    let mut s = a.snap.clone().unwrap();
+    s.asks[0].actions = Some(vec![AskAction::CloseLeft]);
+    a.apply(Ok(s));
+    text(&mut a);
+    a.key(Enter);
+    let body = text(&mut a);
+    let (_, below) = body.split_once("no answer yet").expect(&body);
+    assert!(below.contains("y copies the command to close it"), "{body}");
 }
 
 #[test]
