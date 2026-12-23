@@ -1,6 +1,8 @@
-use super::tube::{capped, Body, Canvas};
-use super::{layout, model, Act, App, Color, KeyCode, Line, Mode};
+mod circuit;
+use super::tube::{capped, Body};
+use super::{layout, model, Act, App, Color, KeyCode, Mode};
 use crate::wire::{AskState, Liveness, Progress};
+use circuit::{Day, Route};
 use layout::{brief, fit, wrap};
 use std::collections::{HashMap, HashSet};
 
@@ -33,6 +35,7 @@ pub(super) struct Item {
     pub note: String,
     pub mark: char,
     pub flash: Option<f64>,
+    pub route: Route,
 }
 
 pub(super) fn age(seconds: u64) -> String {
@@ -82,6 +85,7 @@ fn items(
             note: String::new(),
             mark: '!',
             flash: None,
+            route: Default::default(),
         };
         item.meta = match state {
             Some(Progress::Wait { since, reason }) => {
@@ -186,6 +190,7 @@ fn items(
             note,
             mark,
             flash: None,
+            route: Default::default(),
         });
     }
     for a in s.asks_outside_jobs().into_iter().filter(|a| a.open) {
@@ -271,6 +276,7 @@ fn items(
             meta,
             note,
             flash: None,
+            route: Default::default(),
         });
     }
     out.sort_by_key(|i| {
@@ -289,6 +295,7 @@ fn items(
 #[derive(Default)]
 pub(super) struct Home {
     pub items: Vec<Item>,
+    day: Day,
     seen: HashSet<(String, Option<u64>)>,
     selected: usize,
     moved: bool,
@@ -317,6 +324,7 @@ impl Home {
 
     pub(super) fn update(&mut self, s: &model::Snapshot, groups: &[model::Chain], lit: bool) {
         let mut next = items(s, groups, &self.seen);
+        self.day.refresh(s, &mut next);
         let old: HashMap<_, _> = self.items.iter().map(|i| (&i.id, i)).collect();
         for i in &mut next {
             if lit {
@@ -356,6 +364,7 @@ impl App {
                     }
                     /* Keep the row, not the id, so repeated x steps through failures. */
                     h.items = items(s, &self.groups, &h.seen);
+                    h.day.refresh(s, &mut h.items);
                     super::jobs::sort_groups(&mut self.groups, s, h);
                     h.opened = false;
                 }
@@ -429,163 +438,6 @@ impl Item {
 
     pub fn quiet(&self) -> bool {
         matches!(self.kind, Done | Next)
-    }
-
-    fn body(&self, room: usize, level: usize, peek: &[String]) -> Body {
-        let quiet = self.quiet();
-        let short = quiet && level >= 1;
-        let fold = if quiet { 2 } else { 5 };
-        let title = if level >= fold {
-            vec![fit(&self.title, room)]
-        } else {
-            wrap(&self.title, room)
-        };
-        let extra = if !peek.is_empty() {
-            peek.to_vec()
-        } else if short || level >= 4 {
-            vec![]
-        } else {
-            capped(&self.note, room, if level == 0 && !quiet { 2 } else { 1 })
-        };
-        Body {
-            title,
-            meta: (!short)
-                .then(|| fit(&self.meta, room))
-                .into_iter()
-                .collect(),
-            extra,
-            gap: usize::from(!short && level < 3),
-            ..Body::default()
-        }
-    }
-}
-
-impl Home {
-    fn plan(&mut self, s: &model::Snapshot, room: usize, space: usize, busy: usize) -> Vec<Body> {
-        let sel = self.selected;
-        let selected = &self.items[sel];
-        let peer = matches!(selected.id, Pick::Peer(_));
-        let peek = if self.opened && !peer {
-            selected.preview(s, room)
-        } else if peer {
-            let text = selected.text(s);
-            let mut text = text.trim();
-            if selected.mark == '×' {
-                text = text.strip_prefix("FAILED:").unwrap_or(text);
-            }
-            capped(text, room, 9)
-        } else {
-            Vec::new()
-        };
-        let mut plan = Vec::new();
-        /* Each item needs at least a line. Skip the spacious plans on long lists. */
-        let start = if busy * 2 > space {
-            5
-        } else if self.items.len() > space {
-            2
-        } else {
-            0
-        };
-        for level in start..=5 {
-            plan = self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(n, i)| {
-                    i.body(
-                        room,
-                        level,
-                        if n == sel && self.opened { &peek } else { &[] },
-                    )
-                })
-                .collect();
-            let height = |body: &Body| body.height() + body.gap;
-            if plan.iter().map(height).sum::<usize>() <= space
-                || (level >= 2 && plan[..busy].iter().map(height).sum::<usize>() < space)
-            {
-                break;
-            }
-        }
-        self.can_open = if peer {
-            !peek.is_empty() && peek != plan[sel].extra
-        } else {
-            selected.adds_text(s, &plan[sel])
-        };
-        plan
-    }
-}
-impl App {
-    pub(super) fn home_screen(&mut self, cols: usize, rows: usize) -> Vec<Line<'static>> {
-        let mut canvas = Canvas::new(self, cols, rows);
-        let room = canvas.w - 6;
-        let Some(s) = &self.snap else {
-            canvas.waiting(self);
-            return canvas.lines();
-        };
-        let h = &mut self.home_view;
-        let count = |kind| h.items.iter().filter(|i| i.kind == kind).count();
-        let need = count(Fail) + count(Wait);
-        let failed = h
-            .items
-            .iter()
-            .filter(|i| i.kind == Done && i.mark == '×')
-            .count();
-        let unknown = h.items.iter().filter(|i| i.mark == '?').count();
-        let (run, next, done) = (count(Run), count(Next), count(Done) - failed - unknown);
-        let words = if need > 0 {
-            format!("{need} NEED{} YOU", if need == 1 { "S" } else { "" })
-        } else if run > 0 {
-            format!("{run} RUNNING")
-        } else if next > 0 {
-            format!("{next} QUEUED")
-        } else if unknown == 0 && done + failed > 0 {
-            "ALL DONE".into()
-        } else {
-            "ALL QUIET".into()
-        };
-
-        self.moving_now = need + run > 0 || h.items.iter().any(|i| i.lit(h.seconds));
-        canvas.header(&words, need > 0, run > 0, !h.items.is_empty());
-        let counts = [
-            (run, "running", need > 0),
-            (next, "queued", need + run > 0),
-            (done, "done", need + run + next + failed > 0),
-            (failed, "failed", true),
-        ]
-        .into_iter()
-        .filter(|(n, _, show)| *show && *n > 0)
-        .map(|(n, label, _)| format!("{n} {label}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-        /* Keep the failed count visible even when the other counts do not fit. */
-        let mut counts = counts.as_str();
-        while failed > 0 && counts.len() > room {
-            let Some((_, rest)) = counts.split_once(", ") else {
-                break;
-            };
-            counts = rest;
-        }
-        let online = s.roster.iter().filter(|p| p.status == "online").count();
-        let who = format!(
-            "{online} agent{} online",
-            if online == 1 { "" } else { "s" }
-        );
-
-        canvas.facts(counts, &who);
-        if h.items.is_empty() {
-            canvas.message("Jobs and questions between your agents show up here.");
-        } else {
-            let mut plan = h.plan(s, room, rows - 1 - canvas.top, need + run);
-            canvas.hang(
-                &h.items.iter().collect::<Vec<_>>(),
-                &mut plan,
-                h.selected,
-                h.opened,
-                rows,
-                false,
-            );
-        }
-        canvas.lines()
     }
 }
 
@@ -667,8 +519,15 @@ impl Item {
         } else {
             raw
         };
+        let shown = b
+            .side
+            .iter()
+            .chain(&b.extra)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
         !self.id.commands(s).is_empty()
-            || (!text.is_empty() && text != b.title.join(" ") && text != b.extra.join(" "))
+            || (!text.is_empty() && text != b.title.join(" ") && text != shown)
             || match &self.id {
                 Pick::Ask(id) => s.ask(Some(id)).is_some_and(|a| {
                     a.text_len > a.text.chars().count()

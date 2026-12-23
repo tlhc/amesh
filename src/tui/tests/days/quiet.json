@@ -1,0 +1,18 @@
+{
+  "schema_version": 2,
+  "captured_at": 1772616600,
+  "hub_epoch": "demo",
+  "event_count": 0,
+  "jobs": [],
+  "asks": [],
+  "peers": [],
+  "roster": [
+    {"peer_id":"demo-claude-code","name":"demo-claude-code","backend":"demo","circle":"demo","status":"online","last_seen":1772583000,"push":true,"acks":true,"queued":0,"running":0,"liveness":{"kind":"work","since":1772615520},"delivery":{"condition":"push","stuck":null}},
+    {"peer_id":"demo-codex","name":"demo-codex","backend":"demo","circle":"demo","status":"online","last_seen":1772583000,"push":true,"acks":true,"queued":0,"running":0,"liveness":{"kind":"idle","since":1772583000},"delivery":{"condition":"push","stuck":null}},
+    {"peer_id":"demo-pi","name":"demo-pi","backend":"demo","circle":"demo","status":"online","last_seen":1772583000,"push":true,"acks":true,"queued":0,"running":0,"liveness":{"kind":"idle","since":1772355600},"delivery":{"condition":"push","stuck":null}}
+  ],
+  "missing": {},
+  "detail": null,
+  "ask_detail": null,
+  "capabilities": {"job_created_at":true,"ask_opened_at":true,"ask_closed_by":true,"peer_activity":true,"roster":true,"event_count":true,"ask_list":true,"delivery":true}
+}

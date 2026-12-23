@@ -12,6 +12,7 @@ pub(crate) struct Theme {
     pub fail: Color,
     pub wait: Color,
     pub near: Color,
+    extra: [Color; 3],
 }
 
 pub(crate) const KEYS: [&str; 12] = [
@@ -39,11 +40,20 @@ impl Default for Theme {
             fail: Color::Rgb(0xff, 0x54, 0x5e),
             wait: Color::Rgb(0xff, 0xb6, 0x40),
             near: Color::Rgb(0x8e, 0x7a, 0xff),
+            extra: [
+                Color::Rgb(208, 132, 255),
+                Color::Rgb(112, 152, 255),
+                Color::Rgb(255, 142, 214),
+            ],
         }
     }
 }
 
 impl Theme {
+    pub(super) fn agent(&self, index: usize) -> Color {
+        let [orchid, azure, rose] = self.extra;
+        [orchid, self.run, self.done, azure, rose, self.near][index % 6]
+    }
     pub fn base(back: [u8; 3]) -> Self {
         if back.into_iter().map(u16::from).sum::<u16>() <= 400 {
             return Self::default();
@@ -55,6 +65,11 @@ impl Theme {
             wait: Color::Rgb(176, 104, 0),
             run: Color::Rgb(0, 126, 178),
             near: Color::Rgb(92, 66, 214),
+            extra: [
+                Color::Rgb(146, 52, 206),
+                Color::Rgb(36, 88, 214),
+                Color::Rgb(200, 40, 140),
+            ],
             done: Color::Rgb(0, 140, 88),
         }
     }
@@ -109,11 +124,15 @@ impl Theme {
 
     /* a terminal without 24-bit colour gets the nearest colour of the 256 */
     pub fn indexed(mut self) -> Self {
-        for key in KEYS {
-            let Some(slot) = self.slot(key) else { continue };
+        let index = |slot: &mut Color| {
             if let Color::Rgb(r, g, b) = *slot {
                 *slot = Color::Indexed(nearest(r, g, b));
             }
+        };
+        self.extra.iter_mut().for_each(index);
+        for key in KEYS {
+            let Some(slot) = self.slot(key) else { continue };
+            index(slot);
         }
         self
     }

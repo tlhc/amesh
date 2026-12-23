@@ -124,6 +124,7 @@ impl Item<'_> {
             note: text.to_owned(),
             at: e.at.unwrap_or_default(),
             flash: None,
+            route: Default::default(),
         }
     }
 }

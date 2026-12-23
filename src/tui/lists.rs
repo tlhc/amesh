@@ -76,6 +76,7 @@ impl App {
                         meta: n.ended(page.captured_at).into(),
                         note: String::new(),
                         flash: None,
+                        route: Default::default(),
                     }
                 })
                 .collect()

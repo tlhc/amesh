@@ -50,6 +50,10 @@ enum Background {
     Done,
 }
 
+enum Screen {
+    Home(tube::Canvas, Line<'static>),
+    Lines(Vec<Line<'static>>),
+}
 pub(crate) struct App {
     opts: Opts,
     snap: Option<Snapshot>,
@@ -426,15 +430,26 @@ impl App {
         self.scroll = 0;
     }
 
-    pub fn screen(&mut self, cols: usize, rows: usize) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    fn screen(&mut self, cols: usize, rows: usize) -> Vec<Line<'static>> {
+        match self.render(cols, rows) {
+            Screen::Home(canvas, footer) => {
+                let mut lines = canvas.lines();
+                lines[rows - 1] = footer;
+                lines
+            }
+            Screen::Lines(lines) => lines,
+        }
+    }
+    fn render(&mut self, cols: usize, rows: usize) -> Screen {
         self.moving_now = false;
         if cols < 30 || rows < 8 {
-            return vec![Line::raw(layout::fit("pane too small", cols))];
+            return Screen::Lines(vec![Line::raw(layout::fit("pane too small", cols))]);
         }
         let mut lines = if self.reading.is_some() {
             self.read_screen(cols, rows)
         } else if self.home {
-            self.home_screen(cols, rows)
+            return Screen::Home(self.home_screen(cols, rows), self.footer(cols));
         } else if self.on_jobs() {
             self.jobs_screen(cols, rows)
         } else {
@@ -444,7 +459,7 @@ impl App {
         if self.reading.is_none() {
             lines[rows - 1] = self.footer(cols);
         }
-        lines
+        Screen::Lines(lines)
     }
 
     fn wanted(&self) -> Want {
@@ -586,8 +601,11 @@ impl App {
 }
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let lines = app.screen(area.width as usize, area.height as usize);
-    frame.render_widget(Paragraph::new(lines), area);
+    let (w, h) = (area.width as usize, area.height as usize);
+    match app.render(w, h) {
+        Screen::Home(canvas, footer) => canvas.paint(frame, &footer),
+        Screen::Lines(lines) => frame.render_widget(Paragraph::new(lines), area),
+    }
     app.strike(frame);
 }
 
@@ -614,7 +632,9 @@ fn ascii(ch: char) -> char {
         '╸' | '╺' | '━' => '=',
         '╌' => '~',
         '│' | '┃' | '┇' | '╏' => '|',
-        '┣' | '┗' | '┏' | '┳' => '+',
+        '┣' | '┗' | '┏' | '┳' | '┰' | '┸' | '┻' | '╋' | '┛' | '┓' | '┫' => {
+            '+'
+        }
         '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '┼' | '├' | '┤' => '+',
         '●' => '*',
         '↓' => 'v',

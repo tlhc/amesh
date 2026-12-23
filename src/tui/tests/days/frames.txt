@@ -1,0 +1,327 @@
+--- needs-46x33-ascii
+
+
+
+ + 4 need you
+ |   1 running, 10 done
+ |
+ |            07:12      11:40    15:31
+ |   claude   +  + + + + + ++  +  + ++++==!
+ |   codex    +==+ +=+ | +=++==+  +==+=x==*
+ |   pi          +=+ +=+ +==+.~-  +=+ +===!
+ |   pi-2
+ |
+ +-> Publish the test build
+ |   codex failed 40 min ago
+ |   the signing key is not on this machine
+ |
+ +-! Which signing key do we use?
+ |   claude idle for 34 min, no answer yet
+ |
+ +-! Review the help text
+ |   pi is at a prompt for 18 min
+ |   Allow editing docs/import.md?
+ |
+ +-! 2 messages have not reached pi-2
+ |   queued for 12 min
+ |
+ +-* Add a preview to the import screen
+ |   codex, 35 min
+ |
+ +-+ Test the import on a slow disk
+ +-+ Write the help text for imports
+     8 more below
+--- running-80x24
+
+ ┏━┓    ┏━┓ ╻ ╻ ┏┓╻ ┏┓╻ ╻ ┏┓╻ ┏━╸
+  ━┫    ┣┳┛ ┃ ┃ ┃┃┃ ┃┃┃ ┃ ┃┃┃ ┃╺┓
+ ┣━┛    ╹┗╸ ┗━┛ ╹┗┛ ╹┗┛ ╹ ╹┗┛ ┗━┛
+ │   2 queued, 10 done, 5 h 19 min of work since 07:12
+ │
+ │            07:12     08:00          11:40                15:31         now
+ │   claude   ┰────────┰┰───┰─────┰─┰┄ ┰┰───┰───┰────────┰ ┄┰─┰────┰┰───┰─┏━●
+ │   codex    ┗━━━━━━━━┛┃───┣━━━━━┫─┃┄ ┗━━━━┛───┣━━━━━━━━┛ ┄┣━━━━━━┛┗━━━━━┻━●
+ │   pi       ──────────┗━━━┛─────┗━┛┄ ─┗━━━━━━━┛─╌╌•───── ┄┗━┛─────────┗━━━●
+ │
+ ├─▶ Add a preview to the import screen                 codex   38 min     now
+ ├─● Review the help text                               pi      21 min     now
+ ├─● Should the preview show the first ten rows?        claude   5 min     now
+ ├─○ Translate the help text                            pi              queued
+ ├─○ Publish the manual                                 pi              queued
+ ├─✓ Test the import on a slow disk                     codex   33 min   16:06
+ ├─✓ Write the help text for imports                    pi      13 min   15:44
+ ├─✓ Try the parser we already have                     codex   41 min   13:05
+ ├─– Rename the settings page                           pi       4 min   12:34
+ ├─✓ Look for a faster parser                           pi      39 min   12:20
+ └─✓ Measure the import of a large file                 codex   22 min   12:02
+     4 more below
+--- many-256x51-40
+
+ ╺┓     ┏┓╻ ┏━╸ ┏━╸ ╺┳┓ ┏━┓    ╻ ╻ ┏━┓ ╻ ╻
+  ┃     ┃┃┃ ┣╸  ┣╸   ┃┃ ┗━┓    ┗┳┛ ┃ ┃ ┃ ┃
+ ┏┻╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛ ┗━┛     ╹  ┗━┛ ┗━┛     1 running, 60 done, 6 h 18 min of work since 06:00
+ │
+ │             06:00                  07:00                  08:00                  09:00                  10:00                  11:00                  12:00                  13:00                 14:00                  15:00                        now
+ │
+ │   claude    ┰──┰──────┰─┰──────────┰──┰──────┰─┰──────────┰─┰───────┰──┰─────────┰─┰───────┰──┰─────────┰─┰───────┰─┰──────────┰──┰──────┰─┰──────────┰─┰───────┰─┰──────────┰─┰───────┰──┰────────┰─┰────────┰─┰─────────┰─┰────────┰─┰──────┰───┰───────
+ │             ┃  ┃      ┃ ┃          ┃  ┃      ┃ ┃          ┃ ┃       ┃  ┃         ┃ ┃       ┃  ┃         ┃ ┃       ┃ ┃          ┃  ┃      ┃ ┃          ┃ ┃       ┃ ┃          ┃ ┃       ┃  ┃        ┃ ┃        ┃ ┃         ┃ ┃        ┃ ┃      ┃   ┃
+ │   codex     ┗━━┫──┰───┃─┃─┰─┰──────┃──┃──┰───┃─┃─┰──┏━━┓──┃─┃┰─┰────┃──┃┰─┰──────┃─┃┰─┰────┃──┃╺━╸──────┃─┃┰──┰───┃─┃─┰─┰──────┃──┃──┰───┗━┛┰─┰───────┃─┃┰─┰────┃─┃┰──┰──────┃─┃┰─┰┏━┓─┃──┃──┰─────┃─┃─┰─┰────┃─┃┰──┰─────┃─┃─╺━━╸───┃─┃┰─┰───┃───┃───────
+ │                ┃  ┃   ┃ ┃ ┃ ┃      ┃  ┃  ┃   ┃ ┃ ┃  ┃  ┃  ┃ ┃┃ ┃    ┃  ┃┃ ┃      ┃ ┃┃ ┃    ┃  ┃         ┃ ┃┃  ┃   ┃ ┃ ┃ ┃      ┃  ┃  ┃      ┃ ┃       ┃ ┃┃ ┃    ┃ ┃┃  ┃      ┃ ┃┃ ┃┃ ┃ ┃  ┃  ┃     ┃ ┃ ┃ ┃    ┃ ┃┃  ┃     ┃ ┃        ┃ ┃┃ ┃   ┃   ┃
+ │   pi        ───┗━━┛┰─┰┃─┃─┃─┃┰──┰──┃──┃──┃┰─┰┃─┃─┃──┃──┸──┗━┛┃─┃─┰─┰┃──┃┃─┃┰─┰───┃─┃┃─┃─┰──┃──┃───╺━╸───┃─┃┃──┃┰─┰┃─┃─┃─┃┰─┰───┃──┃──┃┰─┰───┗━┛─┰──┰──┃─┃┃─┃┰─┰─┃─┃┃──┃┰─┰───┃─┃┃─┃┸─┸─┗━━┫──┃┰─┰──┃─┃─┃─┃┰──┰┃─┃┃──┃┰─┰──┃─┃────╺━━╸┃─┃┃─┃─┰─┃───┃───────
+ │                    ┃ ┃┃ ┃ ┃ ┃┃  ┃  ┃  ┃  ┃┃ ┃┃ ┃ ┃  ┃        ┃ ┃ ┃ ┃┃  ┃┃ ┃┃ ┃   ┃ ┃┃ ┃ ┃  ┃  ┃         ┃ ┃┃  ┃┃ ┃┃ ┃ ┃ ┃┃ ┃   ┃  ┃  ┃┃ ┃       ┃  ┃  ┃ ┃┃ ┃┃ ┃ ┃ ┃┃  ┃┃ ┃   ┃ ┃┃ ┃       ┃  ┃┃ ┃  ┃ ┃ ┃ ┃┃  ┃┃ ┃┃  ┃┃ ┃  ┃ ┃        ┃ ┃┃ ┃ ┃ ┃   ┃
+ │   builder   ───────┃─┃┃─┃─┃─┃┃──┃──┗━━┫──┃┃─┃┃─┃─┃──┃────────┃─┃─┃─┃┃──┃┃─┃┗━┛───┃─┃┃─┃─┃──┃──┃─────────┃─┃┃──┃┃─┃┃─┃─┗━┛┃─┃───┃──┃──┃┃─┃───────┃──┃──┃─┃┃─┃┃─┃─┗━┛┃──┃┃─┃───┃─┃┃─┃───────┃──┃┃─┃──┃─┃─┃─┃┗━━┛┃─┃┃──┃┃─┃──┃─┃────────┃─┃┃─┃─┃─┃───┃───────
+ │                    ┃ ┃┃ ┃ ┃ ┃┃  ┃     ┃  ┃┃ ┃┃ ┃ ┃  ┃        ┃ ┃ ┃ ┃┃  ┃┃ ┃      ┃ ┃┃ ┃ ┃  ┃  ┃         ┃ ┃┃  ┃┃ ┃┃ ┃    ┃ ┃   ┃  ┃  ┃┃ ┃       ┃  ┃  ┃ ┃┃ ┃┃ ┃    ┃  ┃┃ ┃   ┃ ┃┃ ┃       ┃  ┃┃ ┃  ┃ ┃ ┃ ┃    ┃ ┃┃  ┃┃ ┃  ┃ ┃        ┃ ┃┃ ┃ ┃ ┃   ┃
+ │   docs      ───────┃─┃┃─┃─┃─┃┃──┃─────┃──┃┗━┛┃─┃─┃──┃────────┃─┃─┃─┃┃──┃┃─┃──────┃─┃┗━┛─┃──┃──┃─────────┃─┃┃──┃┃─┃┃─┃────┃─┃───┗━━┫──┃┃─┃───────┃──┃──┃─┃┃─┃┃─┃────┃──┃┗━┛───┃─┃┃─┃───────┃──┃┃─┃──┃─┃─┃─┃────┃─┃┗━━┛┃─┃──┃─┃────────┃─┃┃─┃─┃─┃───┃───────
+ │                    ┃ ┃┃ ┃ ┃ ┃┃  ┃     ┃  ┃   ┃ ┃ ┃  ┃        ┃ ┃ ┃ ┃┃  ┃┃ ┃      ┃ ┃    ┃  ┃  ┃         ┃ ┃┃  ┃┃ ┃┃ ┃    ┃ ┃      ┃  ┃┃ ┃       ┃  ┃  ┃ ┃┃ ┃┃ ┃    ┃  ┃      ┃ ┃┃ ┃       ┃  ┃┃ ┃  ┃ ┃ ┃ ┃    ┃ ┃    ┃ ┃  ┃ ┃        ┃ ┃┃ ┃ ┃ ┃   ┃
+ │   gemini    ───────┃─┃┗━┛─┃─┃┃──┃─────┃──┃───┃─┃─┃──┃────────┃─┃─┗━┛┃──┃┃─┃──────┃─┃────┃──┃──┃─────────┃─┃┗━━┛┃─┃┃─┃────┃─┃──────┃──┃┃─┃───────┃──┃──┗━┛┃─┃┃─┃────┃──┃──────┃─┃┃─┃───────┃──┃┗━┛──┃─┃─┃─┃────┃─┃────┃─┃──┃─┃────────┃─┃┗━┛─┃─┃───┃───────
+ │                    ┃ ┃    ┃ ┃┃  ┃     ┃  ┃   ┃ ┃ ┃  ┃        ┃ ┃    ┃  ┃┃ ┃      ┃ ┃    ┃  ┃  ┃         ┃ ┃    ┃ ┃┃ ┃    ┃ ┃      ┃  ┃┃ ┃       ┃  ┃     ┃ ┃┃ ┃    ┃  ┃      ┃ ┃┃ ┃       ┃  ┃     ┃ ┃ ┃ ┃    ┃ ┃    ┃ ┃  ┃ ┃        ┃ ┃    ┃ ┃   ┃
+ │   ops       ───────┃─┃────┃─┃┃──┃─────┃──┃───┗━┛─┃──┃────────┃─┃────┃──┃┃─┃──────┃─┃────┗━━┫──┃─────────┃─┃────┃─┃┃─┃────┃─┃──────┗━━┛┃─┃───────┃──┃─────┃─┃┃─┃────┃──┃──────┗━┛┃─┃───────┃──┃─────┃─┃─┃─┃────┃─┃────┗━┛──┃─┃────────┃─┃────┃─┃───┃───────
+ │                    ┃ ┃    ┃ ┃┃  ┃     ┃  ┃       ┃  ┃        ┃ ┃    ┃  ┃┃ ┃      ┃ ┃       ┃  ┃         ┃ ┃    ┃ ┃┃ ┃    ┃ ┃          ┃ ┃       ┃  ┃     ┃ ┃┃ ┃    ┃  ┃         ┃ ┃       ┃  ┃     ┃ ┃ ┃ ┃    ┃ ┃         ┃ ┃        ┃ ┃    ┃ ┃   ┃
+ │   pi-2      ───────┗━┛────┃─┃┃──┃─────┃──┃───────┃──┃────────┗━┛────┃──┃┃─┃──────┃─┃───────┃──┃─────────┗━┛────┃─┃┃─┃────┃─┃──────────┃─┃───────┗━━┛─────┃─┃┃─┃────┃──┃─────────┃─┃───────┗━━┛─────┃─┃─┃─┃────┃─┃─────────┃─┃────────┗━┛────┃─┃───┃───────
+ │                           ┃ ┃┃  ┃     ┃  ┃       ┃  ┃               ┃  ┃┃ ┃      ┃ ┃       ┃  ┃                ┃ ┃┃ ┃    ┃ ┃          ┃ ┃                ┃ ┃┃ ┃    ┃  ┃         ┃ ┃                ┃ ┃ ┃ ┃    ┃ ┃         ┃ ┃               ┃ ┃   ┃
+ │   qa        ──────────────┃─┃┃──┃─────┃──┃───────┗━━┛───────────────┃──┃┃─┃──────┃─┃───────┗━━┛────────────────┃─┃┃─┃────┃─┃──────────┗━┛────────────────┃─┃┃─┃────┃──┃─────────┗━┛────────────────┃─┃─┃─┃────┃─┃─────────┗━┛───────────────┃─┃───┃───────
+ │                           ┃ ┃┃  ┃     ┃  ┃                          ┃  ┃┃ ┃      ┃ ┃                           ┃ ┃┃ ┃    ┃ ┃                             ┃ ┃┃ ┃    ┃  ┃                            ┃ ┃ ┃ ┃    ┃ ┃                           ┃ ┃   ┃
+ │   scout     ──────────────┃─┃┃──┃─────┗━━┛──────────────────────────┃──┃┃─┃──────┗━┛───────────────────────────┃─┃┃─┃────┗━┛─────────────────────────────┃─┃┃─┃────┗━━┛────────────────────────────┃─┃─┃─┃────┗━┛───────────────────────────┃─┃───┃───────
+ │                           ┃ ┃┃  ┃                                   ┃  ┃┃ ┃                                    ┃ ┃┃ ┃                                    ┃ ┃┃ ┃                                    ┃ ┃ ┃ ┃                                  ┃ ┃   ┃
+ │   tester    ──────────────┃─┃┗━━┛───────────────────────────────────┃──┃┗━┛────────────────────────────────────┃─┃┗━┛────────────────────────────────────┃─┃┗━┛────────────────────────────────────┃─┃─┗━┛──────────────────────────────────┃─┣━━━━━━━━━━!
+ │                           ┃ ┃                                       ┃  ┃                                       ┃ ┃                                       ┃ ┃                                       ┃ ┃                                      ┃ ┃   ┃
+ │   writer    ──────────────┗━┛───────────────────────────────────────┗━━┛───────────────────────────────────────┗━┛───────────────────────────────────────┗━┛───────────────────────────────────────┗━┛──────────────────────────────────────┗━┛───┗━━━━━━●
+ │
+ │   2 more agents, all free
+ │
+ │   26 more above
+ ├─✓ Task 36 of a long list with a title of some length   pi-2       8 min   11:53    Result 36
+ ├─✓ Task 35 of a long list with a title of some length   pi         4 min   11:40    Result 35
+ ├─✓ Task 34 of a long list with a title of some length   codex      5 min   11:32    Result 34
+ ├─✓ Task 33 of a long list with a title of some length   qa         6 min   11:24    Result 33
+ ├─✓ Task 32 of a long list with a title of some length   ops        7 min   11:16    Result 32
+ ├─✓ Task 31 of a long list with a title of some length   docs       8 min   11:08    Result 31
+ ├─✓ Task 30 of a long list with a title of some length   scout      4 min   10:49    Result 30
+ ├─✓ Task 29 of a long list with a title of some length   builder    5 min   10:41    Result 29
+ ├─✓ Task 28 of a long list with a title of some length   tester     6 min   10:33    Result 28
+ ├─✓ Task 27 of a long list with a title of some length   writer     7 min   10:25    Result 27
+ ├─✓ Task 26 of a long list with a title of some length   gemini     8 min   10:17    Result 26
+ ├─✓ Task 25 of a long list with a title of some length   pi-2       4 min   10:04    Result 25
+ ├─✓ Task 24 of a long list with a title of some length   pi         5 min   09:50    Result 24
+ ├─✓ Task 23 of a long list with a title of some length   codex      6 min   09:42    Result 23
+ └─▶ Task 22 of a long list with a title of some length   qa         7 min   09:34    Result 22
+     21 more below
+--- odd-90x40
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ │   1 running, 8 done, 1 h 14 min of work since 09:10
+ │                      11:00            09:30                   10:31              now
+ │
+ │   claude             ┰┄ ┰────────────────────┰──────┰─┰────┰┄┰┰─────────┰──────────┰
+ │                      ┃  ┃                    ┃      ┃ ┃    ┃ ┃┃         ┃          ┃
+ │                      ┃  ┃                    ┃      ┃ ┃    ┃ ┃┃         ┃          ┃
+ │   a_very-long-age…   ┃┄ ┃────────────────────┃──────┃─┃────┃┄┃┃────────╺━━━━━━━━━━━●
+ │                      ┃  ┃                    ┃      ┃ ┃    ┃ ┃┃         ┃          ┃
+ │                      ┃  ┃                    ┃      ┃ ┃    ┃ ┃┃         ┃          ┃
+ │   codex              ┃┄ ┗━━━━━━━━━━━━━━━━━━━━┛──────┃─┃────┗━┛┃─────────┃──────────┃
+ │                      ┃    标题很长的任务标…         ┃ ┃       ┃         ┃          ┃
+ │                      ┃                              ┃ ┃       ┃         ┃          ┃
+ │   pi                 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┻━┻━━━━━━━┻━━━━━━━━━┻━━━━━━━━━━!
+ │                        a question with a tab                    Ends tomorrow
+ │
+ ├─▶ a question with a tab                               pi                3 days    now
+ │   pi is offline
+ │
+ ├─! Its worker is only a name                           pi                16 min    now
+ │   pi idle for 15 min, no answer yet
+ │
+ ├─● Running since nobody knows when                     pi
+ ├─✓ Ends tomorrow                                       pi                29 min  11:00
+ │   y
+ │
+ ├─✓ No times at all                                     codex
+ ├─? A state from a newer hub                            codex                0 s  10:40
+ │   paused
+ │
+ ├─✓ Given from elsewhere                                a_very-long-age…  15 min  10:58
+ ├─– Nobody took this                                    nobody             1 min  10:42
+ ├─– Never sent, then cancelled                          pi                 5 min  10:25
+ ├─✓ Ends before it starts                               codex                0 s  10:00
+ ├─✓ Tab here and there                                  pi                   0 s  09:50
+ └─✓ 标题很长的任务标题很长的任务标题很长的任务标题很…   codex             30 min  09:40
+--- quiet-120x40
+
+ ┏━┓ ╻   ╻      ┏━┓ ╻ ╻ ╻ ┏━╸ ╺┳╸
+ ┣━┫ ┃   ┃      ┃┓┃ ┃ ┃ ┃ ┣╸   ┃
+ ╹ ╹ ┗━╸ ┗━╸    ┗┻┛ ┗━┛ ╹ ┗━╸  ╹
+
+
+                                                              09:12                                               now
+     ┏━╸ ╻   ┏━┓ ╻ ╻ ╺┳┓ ┏━╸
+     ┃   ┃   ┣━┫ ┃ ┃  ┃┃ ┣╸    ───────────────────────────────╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━●
+     ┗━╸ ┗━╸ ╹ ╹ ┗━┛ ╺┻┛ ┗━╸
+     working for 18 min
+
+     ┏━╸ ┏━┓ ╺┳┓ ┏━╸ ╻ ╻
+     ┃   ┃ ┃  ┃┃ ┣╸  ┗┳┛       ──────────────────────────────────────────────────────────────────────────────────────
+     ┗━╸ ┗━┛ ╺┻┛ ┗━╸ ┏┻┓
+     free for 9 h
+
+     ┏━┓ ╻
+     ┣━┛ ┃                     ──────────────────────────────────────────────────────────────────────────────────────
+     ╹   ╹
+     free for 3 days
+
+     Jobs and questions between your agents show up here.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--- needs-120x40-open
+
+ ╻ ╻    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┗━┫    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+   ┃    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛     1 running, 10 done, 5 h 16 min of work since 07:12
+ ┏━┛
+ │
+ │                             07:12       08:00               11:40                    15:31  16:00              now
+ │   ┏━╸ ╻   ┏━┓ ╻ ╻ ╺┳┓ ┏━╸
+ │   ┃   ┃   ┣━┫ ┃ ┃  ┃┃ ┣╸    ┰───────────┰─────┰───────┰──┰┄ ┰────┰────┰┰──────────┰ ┄┰──┰─────┰─┰───┰──┏┳━━━━━━━━!
+ │   ┗━╸ ┗━╸ ╹ ╹ ┗━┛ ╺┻┛ ┗━╸   ┃           ┃     ┃       ┃  ┃  ┃    ┃    ┃┃          ┃  ┃  ┃     ┃ ┃   ┃  ┃┃
+ │   idle for 34 min           ┃           ┃     ┃       ┃  ┃  ┃    ┃    ┃┃          ┃  ┃  ┃     ┃ ┃   ┃  ┃┃
+ │   ┏━╸ ┏━┓ ╺┳┓ ┏━╸ ╻ ╻       ┃           ┃     ┃       ┃  ┃  ┃    ┃    ┃┃          ┃  ┃  ┃     ┃ ┃   ┃  ┃┃
+ │   ┃   ┃ ┃  ┃┃ ┣╸  ┗┳┛       ┗━━━━━━━━━━━┫─────┣━━━━━━━┫──┃┄ ┣━━━━┛────┃┗━━━━━━━━━━┛ ┄┣━━━━━━━━┛•┗━━━━━━×┗━━━━━━━━●
+ │   ┗━╸ ┗━┛ ╺┻┛ ┗━╸ ┏┻┓                   ┃     ┃       ┃  ┃  ┃         ┃              ┃  ┃    Publish the test build
+ │   working for 35 min                    ┃     ┃       ┃  ┃  ┃         ┃              ┃  ┃           ┃
+ │   ┏━┓ ╻                                 ┃     ┃       ┃  ┃  ┃         ┃              ┃  ┃           ┃
+ │   ┣━┛ ┃                     ────────────┗━━━━━┛───────┗━━┛┄ ┗━━━━━━━━━┛──╌╌•─────── ┄┗━━┛───────────┗━━━━━━━━━━━━!
+ │   ╹   ╹
+ │   at a prompt for 18 min
+ │   ┏━┓ ╻    ┏━┓
+ │   ┣━┛ ┃ ╺╸ ┏━┛              ──────────────────────────────┄ ─────────────────────── ┄─────────────────────────────
+ │   ╹   ╹    ┗━╸
+ │   idle for 1 h
+ │
+ ├─▶ Publish the test build                                                                      codex   26 min  16:40
+ │   the signing key is not on this machine
+ │   It was moved in March.
+ │   y copies the command to retry it
+ │
+ ├─! Which signing key do we use?                                                                claude  39 min    now
+ │   claude idle for 34 min, no answer yet
+ │
+ ├─! Review the help text                                                                        pi      49 min    now
+ │   pi is at a prompt for 18 min. Allow editing docs/import.md?
+ │
+ └─! 2 messages have not reached pi-2                                                            pi-2
+     queued for 12 min
+
+     11 more below
+--- needs-256x51-seen
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+  ━┫    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━┛    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛     1 running, 10 done, 1 failed, 5 h 16 min of work since 07:12
+ │
+ │
+ │                             07:12       07:30               08:00               08:30                    2 h   11:40        12:00               12:30                     2 h   15:31               16:00               16:30               17:00      now
+ │   ┏━╸ ╻   ┏━┓ ╻ ╻ ╺┳┓ ┏━╸
+ │   ┃   ┃   ┣━┫ ┃ ┃  ┃┃ ┣╸    ┰──────────────────────────────┰┰─────────────┰┰──────────────────┰┰──────┰ ┄ ┄ ┄ ┄┰┰─────────────┰───────────┰─┰──────────────────────────┰┄ ┄ ┄ ┄ ┰─┰──────┰──────────────┰────┰──────────┰──────┏━━┳━━━━━━━━━━━━━━━━━━━━━━!
+ │   ┗━╸ ┗━╸ ╹ ╹ ┗━┛ ╺┻┛ ┗━╸   ┃                              ┃┃             ┃┃                  ┃┃      ┃        ┃┃             ┃           ┃ ┃                          ┃        ┃ ┃      ┃              ┃    ┃          ┃      Which signing key do we use?
+ │   idle for 34 min           ┃                              ┃┃             ┃┃                  ┃┃      ┃        ┃┃             ┃           ┃ ┃                          ┃        ┃ ┃      ┃              ┃    ┃          ┃      ┃  ┃
+ │                             ┃                              ┃┃             ┃┃                  ┃┃      ┃        ┃┃             ┃           ┃ ┃                          ┃        ┃ ┃      ┃              ┃    ┃          ┃      ┃  ┃
+ │   ┏━╸ ┏━┓ ╺┳┓ ┏━╸ ╻ ╻       ┃                              ┃┃             ┃┃                  ┃┃      ┃        ┃┃             ┃           ┃ ┃                          ┃        ┃ ┃      ┃              ┃    ┃          ┃      ┃  ┃
+ │   ┃   ┃ ┃  ┃┃ ┣╸  ┗┳┛       ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┃─────────────┃┗━━━━━━━━━━━━━━━━━━┛┃──────┃ ┄ ┄ ┄ ┄┗━━━━━━━━━━━━━━┛───────────┃─┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛┄ ┄ ┄ ┄ ┃─┗━━━━━━━━━━━━━━━━━━━━━┛─•──┗━━━━━━━━━━━━━━━━×┸──┗━━━━━━━━━━━━━━━━━━━━━━●
+ │   ┗━╸ ┗━┛ ╺┻┛ ┗━╸ ┏┻┓         Draft the import screen       ┃             ┃  Fix the finding…  ┃      ┃         ┃Measure the…             ┃   Try the parser we alrea…          ┃   Test the import on…        Publish the t…       Add a preview to th…
+ │   working for 35 min                                        ┃             ┃                    ┃      ┃         ┃                         ┃                                     ┃        ┃                              ┃
+ │                                                             ┃             ┃                    ┃      ┃         ┃                         ┃                                     ┃        ┃                              ┃
+ │   ┏━┓ ╻                                                     ┃             ┃                    ┃      ┃         ┃                         ┃                                     ┃        ┃                              ┃
+ │   ┣━┛ ┃                     ────────────────────────────────┗━━━━━━━━━━━━━┛────────────────────┗━━━━━━┛ ┄ ┄ ┄ ┄─┗━━━━━━━━━━━━━━━━━━━━━━━━━┛─────╌╌╌–───•────────────────┄ ┄ ┄ ┄ ┗━━━━━━━━┛──────────────────────────────┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━!
+ │   ╹   ╹                                                                                                           Look for a faster pars…                                                                                 Review the help text
+ │   at a prompt for 18 min
+ │
+ │   ┏━┓ ╻    ┏━┓
+ │   ┣━┛ ┃ ╺╸ ┏━┛              ─────────────────────────────────────────────────────────────────────────── ┄ ┄ ┄ ┄─────────────────────────────────────────────────────────┄ ┄ ┄ ┄ ──────────────────────────────────────────────────────────────────────────
+ │   ╹   ╹    ┗━╸
+ │   idle for 1 h
+ │
+ ├─▶ Which signing key do we use?            claude   39 min     now    claude idle for 34 min, no answer yet
+ │
+ ├─! Review the help text                    pi       49 min     now    pi is at a prompt for 18 min. Allow editing docs/import.md?
+ │
+ ├─! 2 messages have not reached pi-2        pi-2                       queued for 12 min
+ │
+ ├─● Add a preview to the import screen      codex    35 min     now
+ │
+ ├─× Publish the test build                  codex    26 min   16:40    the signing key is not on this machine
+ ├─✓ Test the import on a slow disk          codex    33 min   16:06    19 s, and the bar moves all the time.
+ ├─✓ Write the help text for imports         pi       13 min   15:44    Added to the manual, with a table of the formats.
+ │
+ ├─✓ Try the parser we already have          codex    41 min   13:05    4 s for the same file. All tests pass.
+ ├─– Rename the settings page                pi        4 min   12:34    cancelled
+ ├─✓ Look for a faster parser                pi       39 min   12:20    Two candidates, one of them is already a dependency.
+ ├─✓ Measure the import of a large file      codex    22 min   12:02    12 s for 40 MB, most of it in the parser.
+ │
+ ├─✓ Check the import screen once more       pi       11 min   09:03    No findings.
+ ├─✓ Fix the findings of the import review   codex    29 min   08:51    Fixed. The bar now stops with the error.
+ ├─✓ Review the import screen draft          pi       21 min   08:21    One finding: the progress bar keeps running after an error.
+ └─✓ Draft the import screen                 codex    46 min   07:58    Built and tested. Two open points are listed below.
+
+
+--- done-120x40
+
+ ┏━┓ ╻   ╻      ╺┳┓ ┏━┓ ┏┓╻ ┏━╸
+ ┣━┫ ┃   ┃       ┃┃ ┃ ┃ ┃┃┃ ┣╸
+ ┃ ╹ ┗━╸ ┗━╸    ╺┻┛ ┗━┛ ╹┗┛ ┗━╸     10 jobs, 4 h 15 min of work since 07:12, the last one ended 2 h ago
+ │
+ │
+ │                             07:12          08:00                 11:40                        15:31       1 h  now
+ │   ┏━╸ ╻   ┏━┓ ╻ ╻ ╺┳┓ ┏━╸
+ │   ┃   ┃   ┣━┫ ┃ ┃  ┃┃ ┣╸    ┰─────────────┰┰─────┰────────┰┰──┰ ┄┰──────┰────┰┰────────────┰┄ ┰───┰──────┰─ ┄╺━━━●
+ │   ┗━╸ ┗━╸ ╹ ╹ ┗━┛ ╺┻┛ ┗━╸   ┃             ┃┃     ┃        ┃┃  ┃  ┃      ┃    ┃┃            ┃  ┃   ┃      ┃
+ │   working for 13 min        ┃             ┃┃     ┃        ┃┃  ┃  ┃      ┃    ┃┃            ┃  ┃   ┃      ┃
+ │                             ┃             ┃┃     ┃        ┃┃  ┃  ┃      ┃    ┃┃            ┃  ┃   ┃      ┃
+ │   ┏━╸ ┏━┓ ╺┳┓ ┏━╸ ╻ ╻       ┃             ┃┃     ┃        ┃┃  ┃  ┃      ┃    ┃┃            ┃  ┃   ┃      ┃
+ │   ┃   ┃ ┃  ┃┃ ┣╸  ┗┳┛       ┗━━━━━━━━━━━━━┛┃─────┣━━━━━━━━┛┃──┃ ┄┣━━━━━━┛────┃┗━━━━━━━━━━━━┛┄ ┣━━━━━━━━━━┛• ┄─────
+ │   ┗━╸ ┗━┛ ╺┻┛ ┗━╸ ┏┻┓                      ┃     ┃         ┃  ┃  ┃           ┃       Test the import on a slow disk
+ │   free for 2 h                             ┃     ┃         ┃  ┃  ┃           ┃                ┃   ┃
+ │                                            ┃     ┃         ┃  ┃  ┃           ┃                ┃   ┃
+ │   ┏━┓ ╻                                    ┃     ┃         ┃  ┃  ┃           ┃                ┃   ┃
+ │   ┣━┛ ┃                     ───────────────┗━━━━━┛─────────┗━━┛ ┄┗━━━━━━━━━━━┛──╌╌–•────────┄ ┗━━━┛──────── ┄─────
+ │   ╹   ╹
+ │   free for 2 h
+ │
+ ├─▶ Test the import on a slow disk                                                               codex  33 min  16:06
+ │   19 s, and the bar moves all the time.
+ │
+ ├─✓ Write the help text for imports                                                              pi     13 min  15:44
+ │   Added to the manual, with a table of the formats.
+ │
+ ├─✓ Try the parser we already have                                                               codex  41 min  13:05
+ │   4 s for the same file. All tests pass.
+ │
+ ├─– Rename the settings page                                                                     pi      4 min  12:34
+ ├─✓ Look for a faster parser                                                                     pi     39 min  12:20
+ ├─✓ Measure the import of a large file                                                           codex  22 min  12:02
+ ├─✓ Check the import screen once more                                                            pi     11 min  09:03
+ ├─✓ Fix the findings of the import review                                                        codex  29 min  08:51
+ ├─✓ Review the import screen draft                                                               pi     21 min  08:21
+ └─✓ Draft the import screen                                                                      codex  46 min  07:58
+
+--- needs-30x8
+ ┏ 4 need you
+ │   1 running, 10 done
+ ├─▶ Publish the test build
+ ├─! Which signing key do we…
+ ├─! Review the help text
+ └─! 2 messages have not rea…
+     11 more below

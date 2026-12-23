@@ -3,7 +3,7 @@ use super::jobs::Bar;
 use super::{ascii, layout, App, Color, Frame, Line, Mode, Modifier, Span, Style, Theme};
 use layout::{fit, width, wrap};
 use unicode_width::UnicodeWidthChar;
-fn glyph(c: char) -> [&'static str; 3] {
+pub(super) fn glyph(c: char) -> [&'static str; 3] {
     match c {
         '0' => ["┏━┓", "┃ ┃", "┗━┛"],
         '1' => ["╺┓ ", " ┃ ", "┏┻╸"],
@@ -33,7 +33,9 @@ fn glyph(c: char) -> [&'static str; 3] {
         'B' => ["┏┓ ", "┣┻┓", "┗━┛"],
         'J' => ["  ╻", "  ┃", "┗━┛"],
         'P' => ["┏━┓", "┣━┛", "╹  "],
-        'X' => ["╻ ╻", "┏╋┛", "╹ ╹"],
+        'X' => ["╻ ╻", "┗┳┛", "┏┻┓"],
+        '-' => ["  ", "╺╸", "  "],
+        '.' => [" ", " ", "╹"],
         'Z' => ["╺━┓", "┏━┛", "┗━╸"],
         'C' => ["┏━╸", "┃  ", "┗━╸"],
         'F' => ["┏━╸", "┣╸ ", "╹  "],
@@ -83,7 +85,9 @@ impl Canvas {
         fg: impl Fn(usize) -> Color,
         bold: bool,
     ) {
-        let row = &mut self.cells[y];
+        let Some(row) = self.cells.get_mut(y) else {
+            return;
+        };
         for ch in text.chars().map(layout::expand_tab) {
             let ch = if self.ascii { ascii(ch) } else { ch };
             let w = ch.width().unwrap_or(0);
@@ -97,9 +101,7 @@ impl Canvas {
             if self.color {
                 style.fg = Some(fg(x));
             }
-            if bold {
-                style.add_modifier |= Modifier::BOLD;
-            }
+            style.add_modifier.set(Modifier::BOLD, bold);
             row[x].0 = ch;
             if w == 2 {
                 row[x + 1].0 = '\0';
@@ -109,10 +111,36 @@ impl Canvas {
     }
 
     pub fn glow(&mut self, y: usize, x: usize, hue: Color, amount: f64) {
-        if self.rgb && self.stale.is_none() && amount > 0.012 {
+        if self.rgb && self.stale.is_none() && amount > 0.012 && y < self.rows && x < self.w {
             let bg = &mut self.cells[y][x].1.bg;
             *bg = Some(mix(bg.unwrap_or(self.back), hue, amount));
         }
+    }
+
+    pub fn empty_at(&self, y: usize, x: usize) -> bool {
+        self.cells[y][x].0 == ' '
+    }
+    /* HOME already has one cell per column. Reflowing the entire pane through
+    Paragraph repeats width and grapheme work on every animation frame. */
+    pub fn paint(self, frame: &mut Frame, footer: &Line<'_>) {
+        let area = frame.area();
+        let buffer = frame.buffer_mut();
+        for (dst, row) in buffer
+            .content
+            .chunks_exact_mut(self.w)
+            .zip(self.cells)
+            .take(self.rows - 1)
+        {
+            for (cell, (ch, style)) in dst.iter_mut().zip(row) {
+                if ch != '\0' {
+                    if ch != ' ' {
+                        cell.set_char(ch);
+                    }
+                    cell.set_style(style);
+                }
+            }
+        }
+        buffer.set_line(area.x, area.bottom() - 1, footer, area.width);
     }
 
     pub fn lines(self) -> Vec<Line<'static>> {
@@ -163,13 +191,14 @@ pub(super) struct Body {
 
     pub title: Vec<String>,
     pub meta: Vec<String>,
+    pub side: Vec<String>,
     pub extra: Vec<String>,
     pub gap: usize,
 }
 
 impl Body {
     pub fn height(&self) -> usize {
-        self.title.len()
+        self.title.len().max(self.side.len())
             + self.meta.len()
             + usize::from(self.bar.is_some() || self.band.is_some())
             + self.extra.len()
@@ -177,17 +206,25 @@ impl Body {
 }
 
 /* Reserve both counts even when an opened item alone fills a short pane. */
-fn window(plan: &mut [Body], sel: usize, space: usize, room: usize) -> std::ops::Range<usize> {
+pub(super) fn window(
+    plan: &mut [Body],
+    sel: usize,
+    space: usize,
+    room: usize,
+) -> std::ops::Range<usize> {
     let n = plan.len();
     for (idx, b) in plan.iter_mut().enumerate() {
         let available = space - usize::from(idx > 0) - usize::from(idx + 1 < n);
         if b.height() > available {
             b.gap = 0;
             b.title.truncate(1);
+            b.side.truncate(available);
             b.meta
                 .truncate(available - 1 - usize::from(b.band.is_some()));
             let left = available.saturating_sub(
-                b.title.len() + b.meta.len() + usize::from(b.bar.is_some() || b.band.is_some()),
+                b.title.len().max(b.side.len())
+                    + b.meta.len()
+                    + usize::from(b.bar.is_some() || b.band.is_some()),
             );
             b.extra.truncate(left);
             if let Some(last) = b.extra.last_mut() {
@@ -218,8 +255,10 @@ impl Canvas {
             .as_ref()
             .map(|e| a.stale(e))
             .or_else(|| (!a.fresh()).then(|| format!("○ {}", a.age())));
-        let active = stale.is_none() && a.opts.anim;
-        let w = cols.min(92);
+        let home = a.home && a.reading.is_none();
+        let rgb = a.home_view.rgb && a.opts.color && !a.opts.ascii;
+        let active = stale.is_none() && a.opts.anim && (!home || rgb);
+        let w = if home { cols } else { cols.min(92) };
         Self {
             cells: vec![vec![(' ', Style::default()); w]; rows],
             ascii: a.opts.ascii,
@@ -230,7 +269,7 @@ impl Canvas {
             stale,
             active,
             motion: false,
-            rgb: a.home_view.rgb && a.opts.color && !a.opts.ascii,
+            rgb,
             t: if active { a.home_view.seconds } else { 0. },
             theme: a.opts.theme.clone(),
             top: if rows < 14 { 2 } else { 6 },
@@ -239,7 +278,7 @@ impl Canvas {
             bend: false,
         }
     }
-    pub fn header(&mut self, words: &str, warm: bool, running: bool, line: bool) {
+    pub fn header(&mut self, words: &str, warm: bool, running: bool, line: bool) -> usize {
         let theme = &self.theme;
         let ends = if warm {
             (theme.fail, theme.wait)
@@ -250,10 +289,27 @@ impl Canvas {
         } else {
             (theme.done, theme.run)
         };
-        self.letters(words, warm, line, ends);
+        self.letters(words, warm, line, ends)
     }
 
-    pub fn letters(&mut self, words: &str, warm: bool, line: bool, ends: (Color, Color)) {
+    pub fn sign(
+        &mut self,
+        y: usize,
+        mut x: usize,
+        text: &str,
+        shade: impl Fn(usize) -> Color,
+    ) -> usize {
+        for ch in text.chars() {
+            let font = glyph(ch);
+            for (r, line) in font.iter().enumerate() {
+                self.put(y + r, x, line, &shade, true);
+            }
+            x += font[0].chars().count() + 1;
+        }
+        x
+    }
+
+    pub fn letters(&mut self, words: &str, warm: bool, line: bool, ends: (Color, Color)) -> usize {
         let canvas = self;
         let theme = &canvas.theme.clone();
         let (w, rows) = (canvas.w, canvas.rows);
@@ -282,14 +338,7 @@ impl Canvas {
         let sub = canvas.sub;
         let big = !canvas.ascii && !compact && span < w;
         if big {
-            let mut x = 1;
-            for ch in words.chars() {
-                let font = glyph(ch);
-                for (r, line) in font.iter().enumerate() {
-                    canvas.put(r + 1, x, line, shade, true);
-                }
-                x += font[0].chars().count() + 1;
-            }
+            canvas.sign(1, 1, words, shade);
             if line {
                 let join = match canvas.cells[3][1].0 {
                     '┗' => "┣",
@@ -321,6 +370,11 @@ impl Canvas {
         }
         if !compact {
             canvas.halo(span, ends, if warm { 0.17 + 0.06 * beat } else { 0.12 });
+        }
+        if big {
+            span
+        } else {
+            w
         }
     }
     pub fn halo(&mut self, span: usize, ends: (Color, Color), strength: f64) {

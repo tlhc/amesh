@@ -151,6 +151,7 @@ pub(super) fn rows(app: &App, s: &Snapshot) -> Vec<Item> {
                 note,
                 mark,
                 flash: None,
+                route: Default::default(),
             }
         })
         .collect()

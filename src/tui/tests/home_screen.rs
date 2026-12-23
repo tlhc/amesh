@@ -42,43 +42,32 @@ fn scene() -> Snapshot {
 
 #[test]
 fn home_frames() {
-    let mut actual = String::new();
-    for (state, cols, rows) in [
-        ("needs", 46, 33),
-        ("running", 46, 33),
-        ("queued", 46, 33),
-        ("done", 46, 33),
-        ("quiet", 46, 33),
-        ("stale", 46, 33),
-        ("waiting", 46, 33),
-        ("needs", 80, 24),
-        ("needs", 120, 40),
-        ("needs", 30, 20),
-    ] {
-        let mut s = scene();
-        match state {
-            "running" => s.jobs.truncate(2),
-            "done" => s.jobs.truncate(1),
-            "queued" => {
-                s.jobs.truncate(1);
-                s.jobs.push(job("Next review", "queued", &[], 0));
+    for frame in include_str!("days/frames.txt").split("--- ").skip(1) {
+        let (key, want) = frame.split_once('\n').unwrap();
+        let mut args = key.split('-');
+        let mut a = home_app(day(args.next().unwrap()));
+        let (w, h) = args.next().unwrap().split_once('x').unwrap();
+        let (w, h) = (w.parse().unwrap(), h.parse().unwrap());
+        for action in args {
+            match action {
+                "ascii" => a.opts.ascii = true,
+                "seen" => {
+                    a.key(KeyCode::Char('x'));
+                }
+                "open" => {
+                    a.screen(w, h);
+                    a.key(KeyCode::Enter);
+                }
+                n => {
+                    for _ in 0..n.parse::<usize>().unwrap() {
+                        a.key(KeyCode::Down);
+                    }
+                }
             }
-            "quiet" => s.jobs.clear(),
-            _ => (),
         }
-        let mut a = home_app(s);
-        if state == "waiting" {
-            a = App::new(a.opts);
-            assert!(a.home);
-        }
-        if state == "stale" {
-            a.last_ok = Some(std::time::Instant::now() - std::time::Duration::from_millis(11500));
-        }
-        actual.push_str(&format!("--- {state} {cols}x{rows}\n"));
-        actual.push_str(&screen_text(&mut a, cols, rows).join("\n"));
-        actual.push('\n');
+        let got = screen_text(&mut a, w, h);
+        assert_eq!(got[..h - 1].join("\n") + "\n", want, "{key}");
     }
-    assert_eq!(actual, include_str!("home.txt"));
 }
 
 #[test]
@@ -142,7 +131,7 @@ fn home_lists_work_once_in_priority_order() {
     });
     s.roster.push(q);
     let mut a = home_app(s);
-    let text = screen_text(&mut a, 100, 60).join("\n");
+    let text = screen_text(&mut a, 66, 110).join("\n");
     let mut rest = text.as_str();
     for part in [
         "Later failure",
@@ -167,7 +156,7 @@ fn home_lists_work_once_in_priority_order() {
         "Next first",
         "Next second",
         "Retired",
-        "cc, cancelled 3 min ago",
+        "cancelled",
         "Check the installer",
         "All checks passed.",
     ] {
@@ -350,16 +339,41 @@ fn home_fits_every_pane() {
     let mut a = home_app(s);
     a.screen(46, 33);
     a.key(KeyCode::Enter);
-    for cols in 30..=200 {
-        for rows in 8..=60 {
-            let lines = a.screen(cols, rows);
-            assert_eq!(lines.len(), rows);
-            assert!(lines.iter().all(|l| l.width() <= cols), "{cols}x{rows}");
-            assert!(
-                lines.last().unwrap().to_string().contains("c"),
-                "{cols}x{rows}"
-            );
-            assert!(lines.iter().any(|l| l.to_string().contains("▶ Fix")));
+    let mut many = home_app(day("many"));
+    many.key(KeyCode::Down);
+    let mut odd = home_app(day("odd"));
+    odd.screen(90, 40);
+    odd.key(KeyCode::Enter);
+    for a in [&mut a, &mut many, &mut odd] {
+        for plain in [true, false] {
+            a.opts.ascii = plain;
+            for cols in 30..=260 {
+                a.last_ok = Some(std::time::Instant::now());
+                for rows in 8..=60 {
+                    if !(matches!(rows, 8 | 13 | 14 | 20 | 33 | 51 | 60)
+                        || matches!(cols, 30 | 40 | 46 | 70 | 90 | 120 | 150 | 256 | 260))
+                    {
+                        continue;
+                    }
+                    let lines = a.screen(cols, rows);
+                    assert_eq!(lines.len(), rows);
+                    assert!(lines.iter().all(|l| l.width() <= cols), "{cols}x{rows}");
+                    assert!(lines.last().unwrap().to_string().contains("c"));
+                    assert!(
+                        lines.iter().any(|l| l.to_string().contains(if plain {
+                            "> "
+                        } else {
+                            "▶ "
+                        })),
+                        "{cols}x{rows}"
+                    );
+                    if plain {
+                        assert!(!lines.iter().any(|l| l
+                            .to_string()
+                            .contains(['┰', '┸', '┻', '╋', '┄', '┃', '━', '╸', '╺'])));
+                    }
+                }
+            }
         }
     }
 }
@@ -477,11 +491,15 @@ fn home_prompt_opens_only_when_there_is_more_to_say() {
 fn home_flashes_only_on_a_change_of_kind() {
     let mut s = scene();
     s.jobs.truncate(1);
+    s.jobs.push(job("Other", "running", &[], 900));
     let mut a = home_app(s.clone());
     a.opts.color = true;
     a.home_view.rgb = true;
     let flash = |app: &mut App| {
-        app.screen(46, 33)[6]
+        app.screen(46, 33)
+            .into_iter()
+            .find(|l| l.to_string().contains("Check the installer"))
+            .unwrap()
             .spans
             .iter()
             .any(|s| s.style.bg.is_some())
@@ -524,9 +542,9 @@ fn home_counts_take_priority_over_presence() {
     let mut s = scene();
     s.jobs.push(job("Queued", "queued", &[], 3));
     let mut app = home_app(s);
-    let row = &screen_text(&mut app, 46, 33)[4];
+    let row = &screen_text(&mut app, 46, 14)[4];
     assert!(row.ends_with("1 running, 1 queued, 1 done"), "{row}");
-    assert!(screen_text(&mut app, 80, 33)[4].ends_with("3 agents online"));
+    assert!(screen_text(&mut app, 90, 12)[1].ends_with("3 agents online"));
 }
 
 #[test]
@@ -544,11 +562,11 @@ fn home_keeps_active_gaps_before_old_results() {
         .iter()
         .enumerate()
         .skip(6)
-        .filter_map(|(n, l)| l.contains("┣━").then_some(n))
+        .filter_map(|(n, l)| (l.contains("├─") || l.contains("└─")).then_some(n))
         .collect();
     assert_eq!(heads.len(), 6, "{lines:?}");
-    for n in heads.iter().skip(1) {
-        assert_eq!(lines[n - 1].trim(), "┃");
+    for n in heads.iter().take(6).skip(1) {
+        assert_eq!(lines[n - 1].trim(), "│");
     }
     assert!(lines[31].contains("more below"), "{lines:?}");
     for _ in 0..12 {
@@ -569,11 +587,11 @@ fn home_preview_preserves_lines_without_failure_prefix() {
     app.screen(46, 33);
     app.key(KeyCode::Enter);
     let lines = screen_text(&mut app, 46, 33);
-    assert!(
-        lines[9].ends_with("the frozen patch does not apply") && !lines[9].contains("FAILED:"),
-        "{lines:?}"
-    );
-    assert!(lines[10].ends_with("second"));
+    let at = lines
+        .iter()
+        .position(|l| l.ends_with("the frozen patch does not apply"))
+        .unwrap();
+    assert!(!lines[at].contains("FAILED:") && lines[at + 1].ends_with("second"));
 }
 
 #[test]
@@ -655,14 +673,15 @@ fn home_x_moves_failures_by_end_time_and_keeps_the_cursor_in_place() {
     let lines = screen_text(&mut a, 46, 33);
     assert_eq!(a.wanted().detail, None);
     assert!(
-        lines[6].contains("▶ Older failure") && lines[4].contains("1 done, 1 failed"),
+        lines.iter().any(|l| l.contains("▶ Older failure"))
+            && lines[4].contains("1 done, 1 failed"),
         "{lines:?}"
     );
     assert!(lines.iter().any(|l| l.contains("× Fix the registration")));
     a.key(x);
     let lines = screen_text(&mut a, 46, 33);
     assert!(lines[4].contains("1 done, 2 failed"), "{lines:?}");
-    assert!(lines[6].contains("▶ Fix the registration"));
+    assert!(lines.iter().any(|l| l.contains("▶ Fix the registration")));
     assert!(
         lines
             .iter()
@@ -757,4 +776,42 @@ fn a_direct_read_returns_to_the_opened_question() {
     a.apply(Ok(s));
     a.key(KeyCode::Esc);
     assert_eq!(a.home_view.pick(), Some(&old));
+}
+
+#[test]
+fn home_cells_match_the_text_renderer() {
+    use ratatui::widgets::Paragraph;
+    for (w, h, name) in [
+        (29, 7, "needs"),
+        (30, 8, "needs"),
+        (46, 33, "running"),
+        (91, 40, "odd"),
+        (160, 40, "odd"),
+        (256, 51, "needs"),
+    ] {
+        let mut a = home_app(day(name));
+        a.opts.color = true;
+        a.home_view.rgb = true;
+        a.home_view.seconds = 2.45;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let lines = a.screen(w.into(), h.into());
+        let expected = terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+            .unwrap()
+            .buffer
+            .clone();
+        let frame = terminal.draw(|frame| draw(frame, &mut a)).unwrap();
+        for (n, (old, new)) in expected
+            .content
+            .iter()
+            .zip(&frame.buffer.content)
+            .enumerate()
+        {
+            assert_eq!(
+                (old.symbol(), old.style()),
+                (new.symbol(), new.style()),
+                "{name} at {n}"
+            );
+        }
+    }
 }

@@ -74,7 +74,20 @@ fn mixed() -> Snapshot {
     snap
 }
 
-fn app_with(snap: Snapshot) -> App {
+pub(super) fn day(name: &str) -> Snapshot {
+    let text = match name {
+        "needs" => include_str!("tests/days/needs.json"),
+        "running" => include_str!("tests/days/running.json"),
+        "done" => include_str!("tests/days/done.json"),
+        "many" => include_str!("tests/days/many.json"),
+        "quiet" => include_str!("tests/days/quiet.json"),
+        "odd" => include_str!("tests/days/odd.json"),
+        "left" => include_str!("tests/days/left.json"),
+        _ => unreachable!(),
+    };
+    decoded(serde_json::from_str(text).unwrap()).unwrap().1
+}
+pub(super) fn app_with(snap: Snapshot) -> App {
     let mut app = App::new(Opts {
         circle: None,
         ascii: false,

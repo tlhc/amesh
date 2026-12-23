@@ -163,7 +163,15 @@ Each circle keeps shared notes of verified findings. Agents search them when a n
 
 ## TUI
 
-`amesh tui` shows this directory's circle, refreshed every second: HOME lists failed jobs and work that needs attention first, then running jobs and questions, queued jobs and finished work. Prompts and disconnected workers need attention immediately. An idle worker or stuck queue needs attention after one minute.
+`amesh tui` shows this directory's circle, refreshed every second. HOME draws the last 24 hours as one circuit.
+Each agent has a lane, lit while it works. Each job is a loop: down from the agent that gave it, along the lane of
+the agent that works on it, and back up when it is done. An open loop is still running, red or amber needs you, and
+long pauses are folded. Below it, each job or open question has one row: who has it, how long it took, when it ended
+and, in a wide window, the first line of the answer.
+
+Failed jobs and work that needs attention come first, then running jobs and questions, queued jobs and finished
+work. Prompts and disconnected workers need attention immediately. An idle worker or stuck queue needs attention
+after one minute.
 
 ```bash
 amesh tui                    # this directory's circle
