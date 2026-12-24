@@ -277,7 +277,7 @@ async fn a_wait_ends_when_its_recipient_stops_during_it() {
     }
     let started = tokio::time::Instant::now();
     let (wakes, waker) = counted_waker();
-    let mut waiter = Box::pin(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
+    let mut waiter = std::pin::pin!(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
     assert!(
         poll_now(waiter.as_mut(), &waker).is_pending(),
         "the first look must leave the wait pending"
@@ -318,7 +318,7 @@ async fn a_wait_ends_when_its_recipient_stops_during_it() {
     );
     let started = tokio::time::Instant::now();
     let (wakes, waker) = counted_waker();
-    let mut again = Box::pin(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
+    let mut again = std::pin::pin!(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
     assert!(
         poll_now(again.as_mut(), &waker).is_pending(),
         "the second wait must be pending"

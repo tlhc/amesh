@@ -143,9 +143,9 @@ async fn consistency_fix_deleted_schedule_skips_dispatch() {
     assert_eq!(status, StatusCode::OK);
     let id = sched["schedule_id"].as_str().unwrap();
     let held = f.0.inner.lock().await;
-    let mut tick = Box::pin(tick_schedules(&f.0));
+    let mut tick = std::pin::pin!(tick_schedules(&f.0));
     assert!(futures_util::poll!(tick.as_mut()).is_pending());
-    let mut gate1 = Box::pin(f.0.inner.lock());
+    let mut gate1 = std::pin::pin!(f.0.inner.lock());
     assert!(futures_util::poll!(gate1.as_mut()).is_pending());
     drop(held);
     assert!(futures_util::poll!(tick.as_mut()).is_pending());
@@ -154,7 +154,7 @@ async fn consistency_fix_deleted_schedule_skips_dispatch() {
         _ => panic!("gate1"),
     };
     let path = format!("/schedules/{id}");
-    let mut deletion = Box::pin(f.request("DELETE", &path, json!({})));
+    let mut deletion = std::pin::pin!(f.request("DELETE", &path, json!({})));
     assert!(futures_util::poll!(deletion.as_mut()).is_pending());
     drop(guard1);
     assert!(futures_util::poll!(tick.as_mut()).is_pending());

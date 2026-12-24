@@ -116,7 +116,7 @@ pub(super) fn update(args: &Args, runtimes: &[Backend], from: &str) -> Result<()
                     let mut config: Value = serde_json::from_str(&source)?;
                     let server = &mut config["mcpServers"]["amesh"];
                     if json_amesh_mcp_owned(server)
-                        && server["command"].as_str().is_some_and(&owned)
+                        && server["command"].as_str().is_some_and(owned)
                         && server["command"] != executable
                     {
                         server["command"] = json!(executable);
