@@ -82,6 +82,7 @@ pub(super) fn day(name: &str) -> Snapshot {
         "many" => include_str!("tests/days/many.json"),
         "quiet" => include_str!("tests/days/quiet.json"),
         "odd" => include_str!("tests/days/odd.json"),
+        "waits" => include_str!("tests/days/waits.json"),
         "left" => include_str!("tests/days/left.json"),
         _ => unreachable!(),
     };

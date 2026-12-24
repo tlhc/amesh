@@ -16,7 +16,7 @@
  ┇     two checks need attention
  ┇
  ┗━━━○ Publish
-       waits for a job that failed
+       cc, blocked
 
 
 
@@ -50,8 +50,8 @@
  ┇     two checks need attention
  ┇
  ┗━━━○ 4 Publish
-       waits for a job that failed, after 1
-       and 3
+       cc, blocked, after 1 and 3
+
 
 
 
@@ -81,7 +81,7 @@
  ┃   builder, 48 min
  ┃
  ┣━○ Publish
- ┃   waits for a job that failed
+ ┃   cc, blocked
  ┃
  ┗━✓ Prepare
      cc took 10 min
@@ -117,7 +117,7 @@
  ┃   ╌╌╌╌╌╌╌━━━━━━━━━━━━×             23 min
  ┃
  ┗━○ Publish
-     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ blocked
 
 
 
@@ -148,7 +148,7 @@
  ┃   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━● 48 min
  ┃
  ┣━○ Publish
- ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+ ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ blocked
  ┃
  ┗━✓ Prepare
      ━━━━━━✓                          10 min
@@ -287,8 +287,8 @@
  ┇     after 1
  ┇
  ┗━━━○ 4 Publish
-       waits for a job that
-       failed, after 1 and 3
+       cc, blocked, after 1
+       and 3
 
  esc  c jobs  a  e  i
 --- time 30x20
@@ -308,7 +308,7 @@
  ┃   ╌╌╌━━━━━━×       23 min
  ┃
  ┗━○ Publish
-     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ blocked
 
 
  esc  c jobs  a  e  i
@@ -351,7 +351,7 @@
  ┇     two checks need attention
  ┇
  ┗━━━○ 4 Publish
-       waits for a job that failed, after 1 and 3
+       cc, blocked, after 1 and 3
 
 
 
@@ -375,7 +375,7 @@
  ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━×                          23 min
  ┃
  ┗━○ Publish
-     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ blocked
 
 
 
@@ -426,7 +426,7 @@
  ┇     two checks need attention
  ┇
  ┗━━━○ 4 Publish
-       waits for a job that failed, after 1 and 3
+       cc, blocked, after 1 and 3
 
 
 
@@ -466,7 +466,7 @@
  ┃   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━×                               23 min
  ┃
  ┗━○ Publish
-     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ next
+     ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ blocked
 
 
 

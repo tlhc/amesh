@@ -238,7 +238,11 @@ impl App {
                     details.push(delivery(&a.to_peer_id));
                 }
                 for dep in &j.depends_on {
-                    details.push(format!("after {}", s.job(dep).map_or(dep, |j| &j.title)));
+                    details.push(match s.job(dep) {
+                        Some(j) if j.state != "done" => format!("after {}, {}", j.title, j.state),
+                        Some(j) => format!("after {}", j.title),
+                        None => format!("after {dep}"),
+                    });
                 }
                 for j in s.jobs.iter().filter(|j| j.depends_on.contains(id)) {
                     details.push(format!("before {}", j.title));

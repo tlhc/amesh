@@ -123,6 +123,8 @@ impl Item<'_> {
             meta: meta.into(),
             note: text.to_owned(),
             at: e.at.unwrap_or_default(),
+            word: "",
+            behind: Vec::new(),
             flash: None,
             route: Default::default(),
         }

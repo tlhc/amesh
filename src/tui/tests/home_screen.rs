@@ -344,7 +344,18 @@ fn home_fits_every_pane() {
     let mut odd = home_app(day("odd"));
     odd.screen(90, 40);
     odd.key(KeyCode::Enter);
-    for a in [&mut a, &mut many, &mut odd] {
+    let mut waits = home_app(day("waits"));
+    waits.key(KeyCode::Down);
+    assert!(screen_text(&mut waits, 100, 60)
+        .iter()
+        .any(|l| l.contains("└─▶ Test the settings page")));
+    waits.key(KeyCode::Enter);
+    let opened = screen_text(&mut waits, 34, 33);
+    assert!(
+        opened.iter().any(|l| l.ends_with("Do this: Test the")),
+        "{opened:?}"
+    );
+    for a in [&mut a, &mut many, &mut odd, &mut waits] {
         for plain in [true, false] {
             a.opts.ascii = plain;
             for cols in 30..=260 {
@@ -814,4 +825,61 @@ fn home_cells_match_the_text_renderer() {
             );
         }
     }
+}
+
+#[test]
+fn a_cycle_keeps_each_job_once() {
+    let mut s = Snapshot::default();
+    for (id, dep) in [("One", "Two"), ("Two", "One"), ("Self", "Self")] {
+        let mut j = job(id, "queued", &[dep], 0);
+        j.dispatch_state = Some(DispatchState::Waiting {
+            dependencies: j.depends_on.clone(),
+        });
+        s.jobs.push(j);
+    }
+    let mut a = home_app(s);
+    let items = &a.home_view.items;
+    let mut titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["One", "Self", "Two"]);
+    assert!(screen_text(&mut a, 46, 20)
+        .iter()
+        .any(|l| l.contains("   └─○")));
+}
+
+#[test]
+fn a_seen_failure_takes_its_blocked_job_with_it() {
+    let mut s = Snapshot::default();
+    let blocked = |name, deps: &[&str]| {
+        let mut j = job(name, "queued", deps, 1);
+        j.dispatch_state = Some(DispatchState::Blocked {
+            dependencies: j.depends_on.clone(),
+            dependency: "Build".into(),
+            reason: BlockReason::Failed,
+        });
+        j
+    };
+    s.jobs = vec![job("Build", "failed", &[], 0), blocked("Check", &["Build"])];
+    let mut a = home_app(s.clone());
+    a.key(KeyCode::Char('x'));
+    assert!(screen_text(&mut a, 46, 12)[0].contains("1 blocked"));
+
+    let mut announce = job("Announce", "queued", &["Ship"], 2);
+    announce.dispatch_state = Some(DispatchState::Waiting {
+        dependencies: announce.depends_on.clone(),
+    });
+    s.jobs
+        .extend([blocked("Ship", &["Build", "Check"]), announce]);
+    a.apply(Ok(s.clone()));
+    let lines = screen_text(&mut a, 46, 12);
+    assert!(lines[0].contains("3 blocked"), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("     └─○ Ship")),
+        "{lines:?}"
+    );
+
+    s.jobs.push(job("Other", "queued", &[], 3));
+    a.apply(Ok(s));
+    let lines = screen_text(&mut a, 46, 12);
+    assert!(lines[0].contains("4 queued"), "{lines:?}");
 }

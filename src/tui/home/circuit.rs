@@ -127,7 +127,7 @@ impl Day {
                 Pick::Peer(id) => (id.clone(), String::new(), None, None, false),
                 _ => continue,
             };
-            if i.kind == Wait {
+            if i.mark == '!' {
                 needs.insert(who.clone());
             }
             let end = if matches!(i.kind, Run | Wait) {
@@ -943,7 +943,12 @@ impl Home {
         } else if run > 0 {
             format!("{run} RUNNING")
         } else if next > 0 {
-            format!("{next} QUEUED")
+            let blocked = self
+                .items
+                .iter()
+                .filter(|i| i.kind == Next)
+                .all(|i| !i.behind.is_empty());
+            format!("{next} {}", if blocked { "BLOCKED" } else { "QUEUED" })
         } else if self.items.is_empty() || self.items.iter().any(|i| i.mark == '?') {
             "ALL QUIET".into()
         } else {
@@ -1021,8 +1026,8 @@ impl Home {
             .map(|i| {
                 let r = &i.route;
                 let who = label(&self.day.named(&r.name), w);
-                if i.kind == Next {
-                    return (who, String::new(), "queued".into());
+                if !i.word.is_empty() {
+                    return (who, String::new(), i.word.into());
                 }
                 if let Some(start) = r.start {
                     (
@@ -1042,7 +1047,7 @@ impl Home {
             let tw = (w * 3 / 10).min(
                 self.items
                     .iter()
-                    .map(|i| width(&i.title))
+                    .map(|i| width(&i.title) + 4 * i.behind.len())
                     .max()
                     .unwrap_or_default(),
             );
@@ -1058,16 +1063,25 @@ impl Home {
             let who = duration - longs - 2 - whos;
             (who - 8, who, duration, when, w - 6)
         };
-        let block = |k: usize, full: bool| {
+        let shift = |i: &Item| 4 * i.behind.len().min((tw.saturating_sub(16) / 4).max(1));
+        let block = |k: usize, less: usize| {
             let i = &self.items[k];
             let hot = matches!(i.kind, Fail | Wait);
             let here = self.opened && k == sel;
-            let full = full || here;
+            let by = shift(i);
+            let tw = tw - by;
+            let room = if table { room } else { room - by };
+            let inside = self
+                .items
+                .get(k + 1)
+                .is_some_and(|next| !next.behind.is_empty());
+            let full = here || less == 0 || less == 1 && by == 0;
             let mut b = Body {
                 title: vec![fit(&i.title, tw)],
                 ..Body::default()
             };
             if !full && !table {
+                b.gap = usize::from(less == 1 && !inside);
                 return b;
             }
             let r = &i.route;
@@ -1083,7 +1097,7 @@ impl Home {
                 _ => i.note.as_str(),
             };
             let peek = if here {
-                i.preview(s, (w - 6).min(110))
+                i.preview(s, (w - 6).min(110).saturating_sub(by).max(1))
             } else {
                 vec![]
             };
@@ -1112,14 +1126,14 @@ impl Home {
                     b.extra.extend(capped(note, room, if hot { 2 } else { 1 }))
                 }
                 b.extra.extend(peek);
-                b.gap = 1;
+                b.gap = usize::from(!inside);
             } else {
                 let why = match i.kind {
                     Wait if !note.is_empty() && (!here || !matches!(i.id, Pick::Peer(_))) => {
                         format!("{meta}. {note}")
                     }
                     Wait => meta,
-                    Next => meta
+                    Next if !meta.ends_with(&format!(", {}", i.word)) => meta
                         .strip_prefix(&format!("{who}, "))
                         .unwrap_or(&meta)
                         .into(),
@@ -1140,31 +1154,40 @@ impl Home {
                 );
                 if table {
                     b.side = rows;
-                    b.gap = usize::from(hot && full || !peek.is_empty());
+                    b.gap =
+                        usize::from(!inside && ((hot || by > 0) && less < 2 || !peek.is_empty()));
                     b.extra = peek
                 } else {
                     if peek.is_empty() || i.kind == Wait {
                         b.extra = rows
                     }
                     b.extra.extend(peek);
-                    b.gap = usize::from(!b.extra.is_empty())
+                    b.gap = usize::from(!inside && (!b.extra.is_empty() || by > 0))
                 }
             }
             b
         };
-        let busy = self.items.iter().take_while(|i| !i.quiet()).count();
-        let mut plan: Vec<_> = (0..busy).map(|k| block(k, true)).collect();
+        let busy = self
+            .items
+            .iter()
+            .take_while(|i| !i.quiet() || !i.behind.is_empty())
+            .count();
+        // Shorten the waiting branches before taking reasons away from their parents.
+        let mut plan: Vec<_> = (0..busy).map(|k| block(k, 0)).collect();
         let size = |b: &Body| b.height() + b.gap;
-        if plan.iter().map(size).sum::<usize>() > space {
-            plan = (0..busy).map(|k| block(k, false)).collect()
+        for less in 1..=2 {
+            if plan.iter().map(size).sum::<usize>() <= space {
+                break;
+            }
+            plan = (0..busy).map(|k| block(k, less)).collect()
         }
         /* Reserve a row for every later result before expanding earlier ones. */
         let mut spare = space.saturating_sub(plan.iter().map(size).sum::<usize>() + n - busy);
         let mut last = None;
         for k in busy..n {
-            let mut b = block(k, spare > 0 || table);
+            let mut b = block(k, if spare > 0 || table { 0 } else { 2 });
             if size(&b) > spare + 1 && !(self.opened && sel == k) {
-                b = block(k, false)
+                b = block(k, 2)
             }
             let i = &self.items[k];
             let stretch = if i.kind == Done {
@@ -1206,7 +1229,7 @@ impl Home {
         let back = c.back;
         let beat = 0.5 + 0.5 * (c.t * 2.4).sin();
         let mut y = top;
-        let mut head = top;
+        let mut head = None;
         if visible.start > 0 {
             c.put(
                 y,
@@ -1253,12 +1276,31 @@ impl Home {
                     }
                 }
             }
-            head = y;
-            c.put(y, 1, "├─", |_| mix(hue, back, 0.25 + old / 2.), true);
+            let by = shift(i);
+            let mut arm = "├─";
+            if by == 0 {
+                head = Some((y, hue));
+            }
+            for depth in 0..by / 4 {
+                let last = depth + 1 == by / 4;
+                let more = if last {
+                    i.behind[depth..].contains(&true)
+                } else {
+                    i.behind[depth]
+                };
+                if more {
+                    for r in y..y + b.height() {
+                        c.put(r, 5 + 4 * depth, "│", |_| mix(theme.dim, back, 0.45), true);
+                    }
+                } else if last {
+                    arm = "└─";
+                }
+            }
+            c.put(y, 1 + by, arm, |_| mix(hue, back, 0.25 + old / 2.), true);
             let mark = if chosen { '▶' } else { i.mark };
             c.put(
                 y,
-                3,
+                3 + by,
                 mark.encode_utf8(&mut [0; 4]),
                 |_| {
                     if chosen {
@@ -1281,7 +1323,7 @@ impl Home {
                 )
             };
             for (r, line) in b.title.iter().enumerate() {
-                c.put(y + r, 5, line, |_| ink, chosen || hot)
+                c.put(y + r, 5 + by, line, |_| ink, chosen || hot)
             }
             if !narrow {
                 let (who_text, len, end) = &fields[k];
@@ -1321,17 +1363,18 @@ impl Home {
                 mix(theme.dim, back, 0.1 + old)
             };
             for (r, line) in b.meta.iter().chain(&b.extra).enumerate() {
-                c.put(below + r, 5, line, |_| detail, false)
+                c.put(below + r, 5 + by, line, |_| detail, false)
             }
             y += size(b);
         }
-        for r in c.sub..head {
+        for r in c.sub..head.map_or(y, |(row, _)| row) {
             if c.empty_at(r, 1) {
                 c.put(r, 1, "│", |_| mix(theme.dim, back, 0.45), true)
             }
         }
-        let hue = self.day.tone(&self.items[visible.end - 1], theme);
-        c.put(head, 1, "└", |_| mix(hue, back, 0.3), true);
+        if let Some((row, hue)) = head {
+            c.put(row, 1, "└", |_| mix(hue, back, 0.3), true);
+        }
     }
 }
 impl App {

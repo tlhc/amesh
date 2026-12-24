@@ -45,16 +45,16 @@
  │
  ├─▶ Add a preview to the import screen                 codex   38 min     now
  ├─● Review the help text                               pi      21 min     now
+ │   └─○ Translate the help text                        pi                next
+ │       └─○ Publish the manual                         pi              queued
+ │
  ├─● Should the preview show the first ten rows?        claude   5 min     now
- ├─○ Translate the help text                            pi              queued
- ├─○ Publish the manual                                 pi              queued
  ├─✓ Test the import on a slow disk                     codex   33 min   16:06
  ├─✓ Write the help text for imports                    pi      13 min   15:44
  ├─✓ Try the parser we already have                     codex   41 min   13:05
  ├─– Rename the settings page                           pi       4 min   12:34
- ├─✓ Look for a faster parser                           pi      39 min   12:20
- └─✓ Measure the import of a large file                 codex   22 min   12:02
-     4 more below
+ └─✓ Look for a faster parser                           pi      39 min   12:20
+     5 more below
 --- many-256x51-40
 
  ╺┓     ┏┓╻ ┏━╸ ┏━╸ ╺┳┓ ┏━┓    ╻ ╻ ┏━┓ ╻ ╻
@@ -325,3 +325,189 @@
  ├─! Review the help text
  └─! 2 messages have not rea…
      11 more below
+--- waits-160x45
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛     2 running, 6 queued, 11 done, 6 h 02 min of work since 07:12
+ │
+ │
+ │                             07:12              08:00                         11:40   12:00                   13:00  15:31      16:00                   now
+ │   ┏━╸ ╻   ┏━┓ ╻ ╻ ╺┳┓ ┏━╸
+ │   ┃   ┃   ┣━┫ ┃ ┃  ┃┃ ┣╸    ┰─────────────────┰┰───────┰┰──────────┰┰───┰ ┄ ┄┰────────┰──────┰┰────────────────┰┄ ┄ ┰┰───┰────────┰┰─────┰┰───────────────
+ │   ┗━╸ ┗━╸ ╹ ╹ ┗━┛ ╺┻┛ ┗━╸   ┃                 ┃┃       ┃┃          ┃┃   ┃    ┃        ┃      ┃┃                ┃    ┃┃   ┃        ┃┃     ┃┃
+ │   free for 53 min           ┃                 ┃┃       ┃┃          ┃┃   ┃    ┃        ┃      ┃┃                ┃    ┃┃   ┃        ┃┃     ┃┃
+ │                             ┃                 ┃┃       ┃┃          ┃┃   ┃    ┃        ┃      ┃┃                ┃    ┃┃   ┃        ┃┃     ┃┃
+ │   ┏━╸ ┏━┓ ╺┳┓ ┏━╸ ╻ ╻       ┃                 ┃┃       ┃┃          ┃┃   ┃    ┃        ┃      ┃┃                ┃    ┃┃   ┃        ┃┃     ┃┃
+ │   ┃   ┃ ┃  ┃┃ ┣╸  ┗┳┛       ┗━━━━━━━━━━━━━━━━━┛┃───────┃┗━━━━━━━━━━┛┃───┃ ┄ ┄┣━━━━━━━━┛──────┃┗━━━━━━━━━━━━━━━━┛┄ ┄ ┃┗━━━━━━━━━━━━┛┗━━━━━┻━━━━━×──────────
+ │   ┗━╸ ┗━┛ ╺┻┛ ┗━╸ ┏┻┓         Draft the impo…  ┃       ┃            ┃   ┃    ┃               ┃  Try the parse…      ┃    ┃       Move the old settings over
+ │   free for 24 min                              ┃       ┃            ┃   ┃    ┃               ┃                      ┃    ┃                ┃
+ │                                                ┃       ┃            ┃   ┃    ┃               ┃                      ┃    ┃                ┃
+ │   ┏━┓ ╻                                        ┃       ┃            ┃   ┃    ┃               ┃                      ┃    ┃                ┃
+ │   ┣━┛ ┃                     ───────────────────┗━━━━━━━┛────────────┗━━━┛ ┄ ┄┗━━━━━━━━━━━━━━━┛───╌╌–─•──────────┄ ┄ ┗━━━━┛────────────────┣━━━━━━━━━━━━━━●
+ │   ╹   ╹                                                                        Look for a f…                                              ┃ Review the …
+ │   working for 39 min                                                                                                                      ┃
+ │                                                                                                                                           ┃
+ │   ┏━┓ ╻    ┏━┓                                                                                                                            ┃
+ │   ┣━┛ ┃ ╺╸ ┏━┛              ───────────────────────────────────────────── ┄ ┄───────────────────────────────────┄ ┄ ──────────────────────┗━━━━━━━━━━━━━━●
+ │   ╹   ╹    ┗━╸                                                                                                                              Review the …
+ │   working for 38 min
+ │
+ ├─▶ Move the old settings over                    codex   16 min     16:41    two settings have the same name
+ │   └─○ Test the settings page                    pi               blocked
+ │       └─○ Announce the settings page            codex             queued
+ │
+ ├─○ Remove the old import screen                  codex            blocked    waits for a job that was deleted
+ │
+ ├─● Review the export for errors                  pi      39 min       now
+ │   └─○ Fix the findings of both reviews          codex               next    also after Review the export for speed
+ │       ├─○ Publish the export                    pi                queued
+ │       │   └─○ Tell the users about the export   codex             queued
+ │       └─○ Write the help text for exports       pi-2              queued
+ │
+ ├─● Review the export for speed                   pi-2    38 min       now
+ ├─✓ Build the export                              codex   14 min     16:24    Built. 41 tests pass.
+ ├─✓ Test the import on a slow disk                codex   33 min     16:06    19 s, and the bar moves all the time.
+ └─✓ Write the help text for imports               pi      13 min     15:44    Added to the manual, with a table of the formats.
+     8 more below
+--- waits-100x60-seen
+
+ ╺┓     ┏┓╻ ┏━╸ ┏━╸ ╺┳┓ ┏━┓    ╻ ╻ ┏━┓ ╻ ╻
+  ┃     ┃┃┃ ┣╸  ┣╸   ┃┃ ┗━┓    ┗┳┛ ┃ ┃ ┃ ┃
+ ┏┻╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛ ┗━┛     ╹  ┗━┛ ┗━┛
+ │   2 running, 6 queued, 11 done, 1 failed, 6 h 02 min of work since 07:12
+ │   4 agents, 2 working
+ │            07:12        08:00              11:40                    15:31   16:00          now
+ │ ○ claude   ┰───────────┰┰────┰───────┰──┰ ┄┰─────┰────┰┰─────────┰┄ ┰┰──┰─────┰┰──┰┰──────────
+ │            ┃           ┃┃    ┃       ┃  ┃  ┃     ┃    ┃┃         ┃  ┃┃  ┃     ┃┃  ┃┃
+ │            ┃           ┃┃    ┃       ┃  ┃  ┃     ┃    ┃┃         ┃  ┃┃  ┃     ┃┃  ┃┃
+ │ ○ codex    ┗━━━━━━━━━━━┛┃────┣━━━━━━━┫──┃ ┄┣━━━━━┛────┃┗━━━━━━━━━┛┄ ┃┗━━━━━━━━┛┗━━┛┣━━━×──────
+ │                         ┃    ┃       ┃  ┃  ┃          ┃             ┃   ┃          ┃
+ │                         ┃    ┃       ┃  ┃  ┃          ┃             ┃   ┃          ┃
+ │ ● pi       ─────────────┗━━━━┛───────┗━━┛ ┄┗━━━━━━━━━━┛─╌╌–•──────┄ ┗━━━┛──────────┣━━━━━━━━━●
+ │                                                                                    ┃
+ │                                                                                    ┃
+ │ ● pi-2     ────────────────────────────── ┄───────────────────────┄ ───────────────┗━━━━━━━━━●
+ │
+ │
+ ├─▶ Remove the old import screen                                           codex          blocked
+ │   waits for a job that was deleted
+ │
+ ├─● Review the export for errors                                           pi     39 min      now
+ │   └─○ Fix the findings of both reviews                                   codex             next
+ │       also after Review the export for speed
+ │       ├─○ Publish the export                                             pi              queued
+ │       │   └─○ Tell the users about the export                            codex           queued
+ │       └─○ Write the help text for exports                                pi-2            queued
+ │
+ ├─● Review the export for speed                                            pi-2   38 min      now
+ ├─× Move the old settings over                                             codex  16 min    16:41
+ │   two settings have the same name
+ │   └─○ Test the settings page                                             pi             blocked
+ │       └─○ Announce the settings page                                     codex           queued
+ │
+ ├─✓ Build the export                                                       codex  14 min    16:24
+ │   Built. 41 tests pass.
+ │
+ ├─✓ Test the import on a slow disk                                         codex  33 min    16:06
+ │   19 s, and the bar moves all the time.
+ │
+ ├─✓ Write the help text for imports                                        pi     13 min    15:44
+ │   Added to the manual, with a table of the formats.
+ │
+ ├─✓ Try the parser we already have                                         codex  41 min    13:05
+ │   4 s for the same file. All tests pass.
+ │
+ ├─– Rename the settings page                                               pi      4 min    12:34
+ │   cancelled
+ │
+ ├─✓ Look for a faster parser                                               pi     39 min    12:20
+ │   Two candidates, one of them is already a dependency.
+ │
+ ├─✓ Measure the import of a large file                                     codex  22 min    12:02
+ ├─✓ Check the import screen once more                                      pi     11 min    09:03
+ ├─✓ Fix the findings of the import review                                  codex  29 min    08:51
+ ├─✓ Review the import screen draft                                         pi     21 min    08:21
+ └─✓ Draft the import screen                                                codex  46 min    07:58
+
+--- waits-46x33
+
+ ┏━┓    ┏┓╻ ┏━╸ ┏━╸ ╺┳┓    ╻ ╻ ┏━┓ ╻ ╻
+ ┏━┛    ┃┃┃ ┣╸  ┣╸   ┃┃    ┗┳┛ ┃ ┃ ┃ ┃
+ ┣━╸    ╹┗┛ ┗━╸ ┗━╸ ╺┻┛     ╹  ┗━┛ ┗━┛
+ │   2 running, 6 queued, 11 done
+ │   4 agents, 2 working
+ │            07:12      11:40     15:31
+ │ ○ claude   ┰──┰┰┰┰─┰┄┰┰─┰┰┰──┰┄ ┰─┰┰┰┰──
+ │ ○ codex    ┗━━┛┃┗━━┫┄┃┣━┛┃┗━━┛┄ ┣━━┻┻┻×─
+ │ ● pi       ────┗━┛─┗━┛┗━━┛╌•–─┄ ┗━┛─┣━━●
+ │ ● pi-2     ─────────┄ ────────┄ ────┗━━●
+ │
+ ├─▶ Move the old settings over
+ │   codex failed 24 min ago
+ │   two settings have the same name
+ │   └─○ Test the settings page
+ │       └─○ Announce the settings page
+ │
+ ├─○ Remove the old import screen
+ │   waits for a job that was deleted
+ │
+ ├─● Review the export for errors
+ │   pi, 39 min
+ │   └─○ Fix the findings of both reviews
+ │       ├─○ Publish the export
+ │       │   └─○ Tell the users about the ex…
+ │       └─○ Write the help text for exports
+ │
+ └─● Review the export for speed
+     pi-2, 38 min
+
+     11 more below
+--- waits-30x48-ascii
+
+
+
+ + 2 need you
+ |   2 running, 6 queued, 11~
+ |
+ +-> Move the old settings
+ |   over
+ |   codex failed 24 min ago
+ |   two settings have the
+ |   same name
+ |   +-o Test the settings
+ |       page
+ |       pi, blocked
+ |       +-o Announce the
+ |           settings page
+ |           codex, queued
+ |
+ +-o Remove the old import
+ |   screen
+ |   waits for a job that wa~
+ |
+ +-* Review the export for
+ |   errors
+ |   pi, 39 min
+ |   +-o Fix the findings of
+ |       both reviews
+ |       codex, next
+ |       also after Review~
+ |       +-o Publish the
+ |       |   export
+ |       |   pi, queued
+ |       +-o Tell the users
+ |       |   about the export
+ |       |   codex, queued
+ |       +-o Write the help
+ |           text for exports
+ |           pi-2, queued
+ |
+ +-* Review the export for
+ |   speed
+ |   pi-2, 38 min
+ |
+ +-+ Build the export
+ +-+ Test the import on a sl~
+ +-+ Write the help text for~
+     8 more below

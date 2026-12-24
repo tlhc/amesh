@@ -75,6 +75,8 @@ impl App {
                         mark: if left > 0 { ' ' } else { '·' },
                         meta: n.ended(page.captured_at).into(),
                         note: String::new(),
+                        word: "",
+                        behind: Vec::new(),
                         flash: None,
                         route: Default::default(),
                     }

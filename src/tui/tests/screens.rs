@@ -146,10 +146,6 @@ fn groups_keep_chain_order_and_search_across_groups() {
 #[test]
 fn dispatch_explains_each_wait() {
     use DispatchState::*;
-    let j = |state| Job {
-        dispatch_state: Some(state),
-        ..Default::default()
-    };
     let blocked = |reason| Blocked {
         reason,
         dependencies: vec![],
@@ -160,7 +156,7 @@ fn dispatch_explains_each_wait() {
             Waiting {
                 dependencies: vec![],
             },
-            "pi, next",
+            "pi, queued",
         ),
         (
             Ready {
@@ -168,7 +164,7 @@ fn dispatch_explains_each_wait() {
             },
             "pi, starts now",
         ),
-        (blocked(BlockReason::Failed), "waits for a job that failed"),
+        (blocked(BlockReason::Failed), "pi, blocked"),
         (
             blocked(BlockReason::Deleted),
             "waits for a job that was deleted",
@@ -191,13 +187,20 @@ fn dispatch_explains_each_wait() {
             },
             "pi is in another circle",
         ),
-        (Unknown, "pi, not started"),
+        (Unknown, "pi, queued"),
     ] {
-        assert_eq!(jobs::queued(&j(state), "pi", true), expected);
+        let mut j = job("Task", "queued", &[], 0);
+        j.assigned_peer = Some("pi".into());
+        j.dispatch_state = Some(state);
+        let a = app_with(Snapshot {
+            jobs: vec![j],
+            ..Default::default()
+        });
+        assert_eq!(a.home_view.items[0].meta, expected);
     }
     let mut a = page("regular");
     a.home = true;
-    assert!(body(&mut a).contains("waits for a job that failed"));
+    assert!(body(&mut a).contains("cc, blocked"));
 }
 
 #[test]
@@ -274,7 +277,7 @@ fn time_bars_start_at_their_actual_offset() {
         let row = lines.iter().position(|l| l.contains("Compile")).unwrap() + 1;
         assert_eq!(lines[row].contains("╌"), offset, "{lines:?}");
         assert!(lines[row].contains("48 min"));
-        assert!(lines.iter().any(|l| l.ends_with("next")));
+        assert!(lines.iter().any(|l| l.ends_with("blocked")));
     }
     assert_eq!(jobs::stamp(0, 86400), "Jan 1 00:00");
 }
@@ -686,4 +689,50 @@ fn empty_jobs_keep_the_hub_error() {
     let mut a = page("empty");
     a.apply(Err("hub unreachable".into()));
     assert!(body(&mut a).contains("! hub unreachable"));
+}
+
+#[test]
+fn uneven_branches_use_the_unfinished_prerequisites() {
+    let mut s = fixture("regular");
+    s.jobs[1].depends_on.clear();
+    let mut b = job("Build", "queued", &["Compile"], 4000);
+    b.dispatch_state = Some(DispatchState::Waiting {
+        dependencies: b.depends_on.clone(),
+    });
+    let y = job("Check", "done", &["Prepare"], 4700);
+    let z = job("Review", "running", &["Check"], 5100);
+    let mut c = job("Ship", "queued", &["Build", "Review"], 5300);
+    c.dispatch_state = Some(DispatchState::Waiting {
+        dependencies: c.depends_on.clone(),
+    });
+    s.jobs.extend([b, y, z, c]);
+    let mut a = app_with(s);
+    let mut wrong = vec![];
+    for (home, time) in [(true, false), (false, false), (false, true)] {
+        a.home = home;
+        a.timeline = time;
+        let lines = screen_text(&mut a, 46, 60);
+        for (title, word) in [
+            ("Build", "next"),
+            ("Ship", "queued"),
+            ("Publish", "blocked"),
+        ] {
+            let row = lines.iter().position(|l| l.ends_with(title)).unwrap();
+            if !lines[row + 1].contains(word) {
+                wrong.push((home, time, title, word, lines[row + 1].clone()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn reading_a_job_names_its_unfinished_prerequisites() {
+    let mut a = page("regular");
+    a.reading = Some(Pick::Job("Publish".into()));
+    let text = screen_text(&mut a, 80, 40).join("\n");
+    assert!(
+        text.contains("after Compile, running") && text.contains("after Verify, failed"),
+        "{text}"
+    );
 }

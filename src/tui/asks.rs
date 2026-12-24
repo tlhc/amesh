@@ -150,6 +150,8 @@ pub(super) fn rows(app: &App, s: &Snapshot) -> Vec<Item> {
                 meta,
                 note,
                 mark,
+                word: "",
+                behind: Vec::new(),
                 flash: None,
                 route: Default::default(),
             }

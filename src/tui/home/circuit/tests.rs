@@ -392,3 +392,28 @@ fn a_missing_peers_name_is_literal() {
         "{rows}"
     );
 }
+
+#[test]
+fn lost_prerequisites_need_the_user_but_not_the_worker() {
+    use crate::wire::{BlockReason, DispatchState};
+    for reason in [BlockReason::Cancelled, BlockReason::Deleted] {
+        let mut s = day("waits");
+        s.asks.clear();
+        s.jobs.retain(|j| j.title == "Remove the old import screen");
+        if let Some(DispatchState::Blocked { reason: r, .. }) = &mut s.jobs[0].dispatch_state {
+            *r = reason;
+        }
+        let a = home(s);
+        let h = &a.home_view;
+        assert_eq!(h.summary(0, 80).0, "1 NEEDS YOU");
+        assert!(!h.items[0].route.draw);
+        assert!(
+            !h.day
+                .agents
+                .iter()
+                .find(|a| a.id == h.items[0].route.who)
+                .unwrap()
+                .needs
+        );
+    }
+}

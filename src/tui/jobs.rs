@@ -5,8 +5,7 @@ use super::{
     tube::{capped, mix, Body, Canvas},
     Act, App, Chain, Color, KeyCode, Line, Pick, Snapshot,
 };
-use crate::wire::{BlockReason, DispatchState};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn reached(c: &Chain, s: &Snapshot) -> usize {
     c.stages
@@ -18,33 +17,6 @@ fn reached(c: &Chain, s: &Snapshot) -> usize {
         .unwrap_or(0)
 }
 
-pub(super) fn next_steps<'a>(s: &Snapshot, groups: &'a [Chain]) -> HashSet<&'a str> {
-    groups
-        .iter()
-        .filter_map(|c| c.stages.get(reached(c, s) + 1))
-        .flatten()
-        .map(String::as_str)
-        .collect()
-}
-
-pub(super) fn queued(j: &Job, who: &str, next: bool) -> String {
-    use DispatchState::*;
-    match &j.dispatch_state {
-        Some(Waiting { .. }) if next => format!("{who}, next"),
-        Some(Ready { .. }) => format!("{who}, starts now"),
-        Some(Blocked { reason, .. }) => match reason {
-            BlockReason::Failed => "waits for a job that failed".into(),
-            BlockReason::Cancelled => "waits for a job that was cancelled".into(),
-            BlockReason::Deleted => "waits for a job that was deleted".into(),
-            BlockReason::Unknown => format!("{who}, not started"),
-        },
-        Some(Held) => "on hold, give it to an agent again".into(),
-        Some(Unassigned) => "no agent has it yet".into(),
-        Some(NoPeer { name }) => format!("there is no agent named {name}"),
-        Some(OtherCircle { .. }) => format!("{who} is in another circle"),
-        _ => format!("{who}, not started"),
-    }
-}
 pub(super) fn sort_groups(groups: &mut [Chain], s: &Snapshot, h: &Home) {
     let positions: HashMap<_, _> = h
         .items
@@ -418,7 +390,7 @@ impl Bar {
         let right = c.w - 9;
         let dim = mix(t.dim, c.back, 0.6);
         c.put(y, 5, &"╌".repeat(self.start - 5), |_| dim, false);
-        if i.kind != Next {
+        if i.word.is_empty() {
             for x in self.start..=self.end {
                 let back = (self.end - x) as f64;
                 let shine = if i.kind == Run {
@@ -467,7 +439,7 @@ fn clock(
         .map(|(j, i)| {
             let start = begun(j, s);
             let end = j.finished_at.unwrap_or(now).max(start);
-            if i.kind == Next {
+            if !i.word.is_empty() {
                 (0, 0)
             } else if alone {
                 (0, end - start)
@@ -479,7 +451,7 @@ fn clock(
     let zero = ranges
         .iter()
         .zip(jobs)
-        .filter_map(|((a, _), (_, i))| (i.kind != Next).then_some(*a))
+        .filter_map(|((a, _), (_, i))| (i.word.is_empty()).then_some(*a))
         .min()
         .unwrap_or(now);
     let stop = ranges
@@ -523,11 +495,11 @@ fn clock(
         .map(|((_, i), (a, b))| Body {
             title: vec![fit(&i.title, c.w - 6)],
             gap: 1,
-            bar: Some(if i.kind == Next {
+            bar: Some(if !i.word.is_empty() {
                 Bar {
                     start: c.w - 9,
                     end: c.w - 9,
-                    label: "next".into(),
+                    label: i.word.into(),
                 }
             } else {
                 Bar {

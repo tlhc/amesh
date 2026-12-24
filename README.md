@@ -171,10 +171,12 @@ Each job is a loop: down from the agent that gave it, along the lane of
 the agent that works on it, and back up when it is done. An open loop is still running, red or amber needs you, and
 long pauses are folded. Below it, each job or open question has one row: who has it, how long it took, when it ended
 and, in a wide window, the first line of the answer.
+A job that waits for another stands below it: `next` starts as soon as that one is done, `queued` waits longer, and
+`blocked` cannot start because it failed or was cancelled.
 
 Failed jobs and work that needs attention come first, then running jobs and questions, queued jobs and finished
-work. Prompts and disconnected workers need attention immediately. An idle worker or stuck queue needs attention
-after one minute.
+work. Prompts, disconnected workers and jobs whose prerequisite was cancelled or deleted need attention immediately.
+An idle worker or stuck queue needs attention after one minute.
 
 ```bash
 amesh tui                    # this directory's circle

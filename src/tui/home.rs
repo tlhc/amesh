@@ -1,7 +1,7 @@
 mod circuit;
 use super::tube::{capped, Body};
 use super::{layout, model, Act, App, Color, KeyCode, Mode};
-use crate::wire::{AskState, Liveness, Progress};
+use crate::wire::{AskState, BlockReason, DispatchState, Liveness, Progress};
 use circuit::{Day, Route};
 use layout::{brief, fit, wrap};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ pub(super) struct Item {
     pub meta: String,
     pub note: String,
     pub mark: char,
+    pub word: &'static str,
+    pub behind: Vec<bool>, // at each level, does a sibling follow?
     pub flash: Option<f64>,
     pub route: Route,
 }
@@ -67,7 +69,8 @@ fn items(
     groups: &[model::Chain],
     seen: &HashSet<(String, Option<u64>)>,
 ) -> Vec<Item> {
-    let soon = super::jobs::next_steps(s, groups);
+    use DispatchState::*;
+    let jobs: HashMap<_, _> = s.jobs.iter().map(|j| (&j.job_id, j)).collect();
     let mut out = Vec::new();
     /* A worker at work may still have an unrelated stuck queue. */
     let mut held = HashSet::new();
@@ -84,6 +87,8 @@ fn items(
             meta: String::new(),
             note: String::new(),
             mark: '!',
+            word: "",
+            behind: Vec::new(),
             flash: None,
             route: Default::default(),
         };
@@ -123,6 +128,7 @@ fn items(
             .clone();
         let at = j.finished_at.unwrap_or(now);
         let result = first(j.result.as_deref().unwrap_or(""));
+        let mut word = "";
         let (kind, mark, meta, note) = match j.state.as_str() {
             "failed" => (
                 if seen.contains(&(j.job_id.clone(), j.finished_at)) {
@@ -138,12 +144,35 @@ fn items(
                     .trim_start()
                     .to_string(),
             ),
-            "queued" => (
-                Next,
-                '○',
-                super::jobs::queued(j, who, soon.contains(j.job_id.as_str())),
-                String::new(),
-            ),
+            "queued" => {
+                let running = |d: &String| jobs.get(d).is_some_and(|p| p.state == "running");
+                word = match &j.dispatch_state {
+                    Some(Blocked { .. }) => "blocked",
+                    Some(Waiting { dependencies })
+                        if !dependencies.is_empty() && dependencies.iter().all(running) =>
+                    {
+                        "next"
+                    }
+                    _ => "queued",
+                };
+                let (kind, meta) = match &j.dispatch_state {
+                    Some(Blocked {
+                        reason: BlockReason::Cancelled,
+                        ..
+                    }) => (Wait, "waits for a job that was cancelled".into()),
+                    Some(Blocked {
+                        reason: BlockReason::Deleted,
+                        ..
+                    }) => (Wait, "waits for a job that was deleted".into()),
+                    Some(Ready { .. }) => (Next, format!("{who}, starts now")),
+                    Some(Held) => (Next, "on hold, give it to an agent again".into()),
+                    Some(Unassigned) => (Next, "no agent has it yet".into()),
+                    Some(NoPeer { name }) => (Next, format!("there is no agent named {name}")),
+                    Some(OtherCircle { .. }) => (Next, format!("{who} is in another circle")),
+                    _ => (Next, format!("{who}, {word}")),
+                };
+                (kind, '○', meta, String::new())
+            }
             "done" => (Done, '✓', format!("{who}, {} ago", ago(at)), result),
             "cancelled" => (
                 Done,
@@ -189,6 +218,8 @@ fn items(
             meta,
             note,
             mark,
+            word,
+            behind: Vec::new(),
             flash: None,
             route: Default::default(),
         });
@@ -275,6 +306,8 @@ fn items(
             title,
             meta,
             note,
+            word: "",
+            behind: Vec::new(),
             flash: None,
             route: Default::default(),
         });
@@ -289,7 +322,76 @@ fn items(
             },
         )
     });
+    nest(&mut out, groups, &jobs);
     out
+}
+
+fn nest(out: &mut Vec<Item>, groups: &[model::Chain], jobs: &HashMap<&String, &model::Job>) {
+    use std::cmp::Reverse;
+    use DispatchState::{Blocked, Waiting};
+    let mut rank: HashMap<_, _> = groups
+        .iter()
+        .flat_map(|g| &g.stage)
+        .map(|(id, stage)| (id, (*stage, Reverse(0))))
+        .collect();
+    for (n, i) in out.iter().enumerate() {
+        if let Pick::Job(id) = &i.id {
+            if let Some(r) = rank.get_mut(id) {
+                r.1 = Reverse(n);
+            }
+        }
+    }
+    // Push in reverse so popping keeps the order of roots and siblings.
+    let mut children: HashMap<&String, Vec<Item>> = HashMap::new();
+    let mut roots = Vec::new();
+    for mut i in out.drain(..).rev() {
+        if let (Next, Pick::Job(id)) = (i.kind, &i.id) {
+            let (choices, dependencies): (&[String], &[String]) =
+                match jobs.get(id).and_then(|j| j.dispatch_state.as_ref()) {
+                    Some(Blocked {
+                        dependency,
+                        dependencies,
+                        ..
+                    }) => (std::slice::from_ref(dependency), dependencies),
+                    Some(Waiting { dependencies }) => (dependencies.as_slice(), dependencies),
+                    _ => (&[][..], &[][..]),
+                };
+            // Strictly increasing stages keep a cycle in a snapshot from swallowing its rows.
+            let parent = choices
+                .iter()
+                .filter(|p| {
+                    rank.get(*p)
+                        .zip(rank.get(id))
+                        .is_some_and(|(a, b)| a.0 < b.0)
+                })
+                .max_by_key(|p| rank.get(*p));
+            let rest: Vec<_> = dependencies
+                .iter()
+                .filter(|d| Some(*d) != parent)
+                .filter_map(|d| jobs.get(d).map(|j| j.title.as_str()))
+                .collect();
+            if !rest.is_empty() {
+                i.note = format!("also after {}", rest.join(" and "));
+            }
+            if let Some(p) = parent {
+                children.entry(p).or_default().push(i);
+                continue;
+            }
+        }
+        roots.push(i);
+    }
+    while let Some(i) = roots.pop() {
+        if let Pick::Job(id) = &i.id {
+            if let Some(kids) = children.remove(id) {
+                for (n, mut child) in kids.into_iter().enumerate() {
+                    child.behind.clone_from(&i.behind);
+                    child.behind.push(n != 0);
+                    roots.push(child);
+                }
+            }
+        }
+        out.push(i);
+    }
 }
 
 #[derive(Default)]
