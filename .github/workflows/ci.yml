@@ -19,7 +19,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # New releases of Clippy bring new lints; raise this version when the code passes them.
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
       - uses: actions/setup-node@v7
@@ -44,7 +45,7 @@ jobs:
       - name: Install pinned shellcheck, actionlint and cargo-deny
         working-directory: ${{ runner.temp }}
         run: |
-          fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
           # No upstream checksum exists for shellcheck; this digest pins the bytes downloaded when the version was chosen
           fetch https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz shellcheck.tar.xz 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
           fetch https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz actionlint.tar.gz 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8

@@ -127,7 +127,7 @@ jobs:
           os="$TARGET_OS"
           if [ "$os" = macos ]; then os=darwin; fi
           archive="opencode-$os-$TARGET_ARCH.$EXTENSION"
-          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.4.4/$archive" -o "$RUNNER_TEMP/$archive"
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/anomalyco/opencode/releases/download/v2.4.4/$archive" -o "$RUNNER_TEMP/$archive"
           mkdir -p "$RUNNER_TEMP/opencode"
           if [ "$EXTENSION" = zip ]; then
             unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/opencode"
