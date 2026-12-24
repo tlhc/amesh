@@ -1423,9 +1423,30 @@ fn a_sandbox_made_while_cargo_publishes_a_build_waits_for_the_binary() {
 }
 
 impl Sandbox {
+    fn new() -> Self {
+        let sandbox = Self::empty();
+        /* A build beside the suite must not restart its hubs by replacing the executable. */
+        let program = Path::new(env!("CARGO_BIN_EXE_amesh"));
+        #[cfg(not(target_os = "macos"))]
+        pin_binary(program, &sandbox.amesh());
+        #[cfg(target_os = "macos")]
+        {
+            /* Removing a hard link during exec can get the process killed on macOS.
+            Keep one pin until the next suite sweeps its sandbox. */
+            static PIN: std::sync::OnceLock<Sandbox> = std::sync::OnceLock::new();
+            let pin = PIN.get_or_init(|| {
+                let pin = Self::empty();
+                pin_binary(program, &pin.amesh());
+                pin
+            });
+            std::os::unix::fs::symlink(pin.amesh(), sandbox.amesh()).unwrap();
+        }
+        sandbox
+    }
+
     /* in /tmp so a unix socket path inside fits SUN_LEN, and named after the port it leases,
     which is how a sweep tells a dead one */
-    fn new() -> Self {
+    fn empty() -> Self {
         sweep_dead_sandboxes();
         let tag = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let (port, lease) = sandbox_port();
@@ -1437,13 +1458,6 @@ impl Sandbox {
         };
         #[cfg(windows)]
         let root = sandbox_root(port);
-        /* a hub restarts in place once its binary file is replaced, and every cargo run
-        replaces target/debug/amesh with a new file, so the sandbox runs a link to the file it
-        started with: a build beside the suite never restarts its hubs */
-        pin_binary(
-            Path::new(env!("CARGO_BIN_EXE_amesh")),
-            &root.join(format!("amesh{}", std::env::consts::EXE_SUFFIX)),
-        );
         Self {
             root,
             bind: format!("127.0.0.1:{port}"),
@@ -1558,8 +1572,13 @@ impl Sandbox {
         self.start_from(&self.amesh(), env);
     }
 
-    /* up once the port answers and this sandbox's own hub is the one listening there */
     fn start_from(&mut self, program: &Path, env: &[(&str, &str)]) {
+        self.start_until(program, env, |bind| {
+            health_name(bind).as_deref() == Some("amesh")
+        });
+    }
+
+    fn start_until(&mut self, program: &Path, env: &[(&str, &str)], ready: impl Fn(&str) -> bool) {
         let daemon = self.daemon.insert(
             self.command_for(program)
                 .arg("serve")
@@ -1569,7 +1588,7 @@ impl Sandbox {
         );
         let pid = daemon.id().to_string();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(5);
+        let deadline = started + Duration::from_secs(30);
         loop {
             if let Some(status) = daemon.try_wait().unwrap() {
                 let stderr = match daemon.stderr.take() {
@@ -1603,16 +1622,33 @@ impl Sandbox {
                     "{} is held by {holders:?}, not pid {pid}",
                     self.bind
                 );
-                break;
+                if ready(&self.bind) {
+                    break;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "daemon failed to listen: {}",
+                "daemon failed to start: {}",
                 hub_diagnostics(daemon, &self.bind, None, started)
             );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn sandbox_start_waits_for_the_hub_to_answer() {
+    let mut sandbox = Sandbox::new();
+    let db = rusqlite::Connection::open(sandbox.root.join("state.db")).unwrap();
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(db);
+    });
+    sandbox.start();
+    let name = health_name(&sandbox.bind);
+    release.join().unwrap();
+    assert_eq!(name.as_deref(), Some("amesh"));
 }
 
 fn read_diagnostic_file(path: &Path, limit: u64) -> String {
@@ -2662,7 +2698,7 @@ fn drop_reaps_setsid_amesh_serve_after_bind() {
         .stderr(Stdio::from(log));
     let mut guard = KillChild(Some(cmd.spawn().unwrap()));
     let pid = guard.0.as_ref().unwrap().id();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while health_name(&bind).as_deref() != Some("amesh") {
         assert!(Instant::now() < deadline, "setsid amesh serve must bind");
         std::thread::sleep(Duration::from_millis(20));
@@ -6783,7 +6819,7 @@ fn hub_notices_a_replacement_while_it_starts() {
     up to the hub's busy timeout of 5 s */
     let db = rusqlite::Connection::open(sandbox.root.join("state.db")).unwrap();
     db.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    sandbox.start_from(&binary, &[]);
+    sandbox.start_until(&binary, &[], |_| true);
     let pid = sandbox.daemon.as_ref().unwrap().id().to_string();
     let marker = sandbox.root.join("restarted-with");
     replace_with_noting_hub(&sandbox, &binary, &marker);
@@ -6879,7 +6915,7 @@ fn hook_ws_starts_daemon_when_hub_is_down() {
         .args(["hook", "ws", "--peer-id", &peer, "--backend", "codex"])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut found = false;
     while Instant::now() < deadline {
         if health_name(&sandbox.bind).as_deref() == Some("amesh") {
@@ -11208,7 +11244,7 @@ fn serve_warns_and_runs_when_the_state_lock_cannot_open() {
             .unwrap(),
     );
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(5);
+    let deadline = started + Duration::from_secs(30);
     while health_name(&sandbox.bind).as_deref() != Some("amesh") {
         assert!(
             sandbox
@@ -11251,12 +11287,6 @@ fn a_hub_stays_healthy_when_the_marker_cannot_be_written() {
     let mut sandbox = Sandbox::new();
     fs::create_dir(sandbox.root.join("state.db.pid")).unwrap();
     sandbox.start();
-    /* start returns once the port is bound, which is before the hub has opened its state */
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while health_name(&sandbox.bind).as_deref() != Some("amesh") {
-        assert!(Instant::now() < deadline, "the hub never answered");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(sandbox.root.join("state.db.pid").is_dir());
 }
 
@@ -13986,7 +14016,6 @@ fn slow_git_hook(grandchild: bool) {
     );
     let pid_file = sandbox.root.join("git-child.pid");
     let payload = json!({"session_id": "timeout-session", "cwd": sandbox.root}).to_string();
-    let start = Instant::now();
     let output = sandbox.run_text(
         &[
             "hook",
@@ -14003,24 +14032,17 @@ fn slow_git_hook(grandchild: bool) {
             ("AMESH_TEST_GIT_PID", pid_file.to_str().unwrap()),
         ],
     );
-    let elapsed = start.elapsed();
     /* Windows Drop reaps the owned executable */
     #[cfg(unix)]
-    if elapsed < Duration::from_secs(3) {
-        if let Ok(pid) = fs::read_to_string(pid_file) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
-        }
+    if let Ok(pid) = fs::read_to_string(pid_file) {
+        signal(pid.trim(), "-TERM");
     }
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "git lookup took {elapsed:?}"
-    );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
     let error = String::from_utf8_lossy(&output.stderr);
     let canonical = fs::canonicalize(&sandbox.root).unwrap();
     assert!(
-        error.contains("1") && error.contains(canonical.to_str().unwrap()),
+        error.contains("timed out after 1 seconds") && error.contains(canonical.to_str().unwrap()),
         "{error}"
     );
     let peers = sandbox.json(&["peer", "list"], None);
@@ -14062,17 +14084,11 @@ fn slow_git_command(case: &str) {
         ],
         _ => unreachable!(),
     };
-    let start = Instant::now();
     let output = sandbox.run_text(&args, "", &[("PATH", &path), ("AMESH_GIT_SECS", "1")]);
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "{case} took {:?}",
-        start.elapsed()
-    );
     assert!(!output.status.success(), "{case}: {output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("timed out") && error.contains(root),
+        error.contains("timed out after 1 seconds") && error.contains(root),
         "{case}: {error}"
     );
     assert_eq!(

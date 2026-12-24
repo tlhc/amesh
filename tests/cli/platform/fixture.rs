@@ -101,7 +101,7 @@ fn main() {
 fn main() {
     use std::{env, fs, io::Write, process::Command, thread, time::Duration};
     if env::args().nth(1).as_deref() == Some("--fixture-child") || cfg!(git_slow) {
-        thread::sleep(Duration::from_secs(4));
+        thread::sleep(Duration::from_secs(120));
     } else if cfg!(git_grandchild) {
         let child = Command::new(env::current_exe().unwrap())
             .arg("--fixture-child")

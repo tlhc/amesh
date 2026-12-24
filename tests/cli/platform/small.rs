@@ -99,8 +99,8 @@ pub(crate) fn install_stream_probe(path: &Path) {
 pub(crate) fn install_fake_git(bin: &Path, fixture: FakeGit) -> String {
     #[cfg(unix)]
     write_script(&bin.join("git"), match fixture {
-        FakeGit::Slow => "#!/bin/sh\nexec /bin/sleep 4\n",
-        FakeGit::Grandchild => "#!/bin/sh\n/bin/sleep 4 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n",
+        FakeGit::Slow => "#!/bin/sh\nexec /bin/sleep 120\n",
+        FakeGit::Grandchild => "#!/bin/sh\n/bin/sleep 120 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n",
         FakeGit::Mark => "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
         FakeGit::DelayedMark => "#!/bin/sh\necho started > \"$AMESH_TEST_GIT_MARK\"\n/bin/sleep 1.8\nprintf '.git\\n'\n",
     });
