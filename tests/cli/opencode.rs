@@ -581,6 +581,29 @@ fn opencode_doctor_bounds_version_probe() {
     assert_eq!(report["runtimes"]["opencode"]["version"], Value::Null);
 }
 
+/* A shell can exit successfully while its child still holds stdout. */
+#[cfg(unix)]
+#[test]
+fn opencode_doctor_does_not_wait_for_a_child_holding_stdout() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    write_script(
+        &sandbox.root.join("opencode"),
+        "#!/bin/sh\n/bin/sleep 120 &\necho $! > version.pid\necho 1.2.3\n",
+    );
+    let root = sandbox.root.to_str().unwrap();
+    let output = sandbox.run_text(&["doctor", "--home", root], "", &[("PATH", root)]);
+    /* Fails unless the child is still running, so the doctor did not wait for it. */
+    let pid = fs::read_to_string(sandbox.root.join("version.pid")).unwrap();
+    signal(pid.trim(), "-TERM");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["runtimes"]["opencode"].get("version"),
+        Some(&Value::Null)
+    );
+}
+
 #[test]
 fn opencode_subprocess_faults() {
     let sandbox = Sandbox::new();

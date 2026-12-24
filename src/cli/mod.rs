@@ -1147,21 +1147,14 @@ fn derived_peer_id(path: &Path, backend: &str) -> String {
     format!("{}-{backend}", folder_name(path))
 }
 
-fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
-    let seconds = env_secs("AMESH_GIT_SECS", 3);
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let timeout = || {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "git identity lookup for {} timed out after {seconds} seconds",
-                cwd.display()
-            ),
-        )
-    };
-    let Ok(mut child) = crate::sys::program("git")
-        .current_dir(cwd)
-        .args(["rev-parse", "--git-common-dir"])
+/* A child can exit while a descendant still holds stdout open. Bound both waits
+by the same deadline. Only a timeout is an error for these optional probes. */
+fn command_stdout(
+    command: &mut Command,
+    deadline: Instant,
+    timeout: impl FnOnce() -> io::Error,
+) -> io::Result<Option<Vec<u8>>> {
+    let Ok(mut child) = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -1197,10 +1190,34 @@ fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
     if !status.success() {
         return Ok(None);
     }
-    let bytes = match rx.recv_timeout(remaining(deadline)) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout()),
+    match rx.recv_timeout(remaining(deadline)) {
+        Ok(Ok(bytes)) => Ok(Some(bytes)),
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+    }
+}
+
+fn git_common_dir(cwd: &Path) -> io::Result<Option<PathBuf>> {
+    let seconds = env_secs("AMESH_GIT_SECS", 3);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let timeout = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "git identity lookup for {} timed out after {seconds} seconds",
+                cwd.display()
+            ),
+        )
+    };
+    let Some(bytes) = command_stdout(
+        crate::sys::program("git")
+            .current_dir(cwd)
+            .args(["rev-parse", "--git-common-dir"]),
+        deadline,
+        timeout,
+    )?
+    else {
+        return Ok(None);
     };
     let raw = String::from_utf8(bytes).map_err(|error| {
         let bytes = error.as_bytes();
@@ -2291,31 +2308,14 @@ fn doctor(args: &Args) -> Result<Value> {
         }
         if backend == Backend::OpenCode {
             runtime["path"] = json!(crate::sys::path_text(&path, "OpenCode plugin path")?);
-            runtime["version"] = (move || -> io::Result<std::process::Output> {
-                let mut child = crate::sys::program("opencode")
-                    .arg("--version")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    if child.try_wait()?.is_some() {
-                        return child.wait_with_output();
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "opencode version timed out",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            })()
+            runtime["version"] = command_stdout(
+                crate::sys::program("opencode").arg("--version"),
+                Instant::now() + Duration::from_secs(2),
+                || io::Error::new(io::ErrorKind::TimedOut, "opencode version timed out"),
+            )
             .ok()
-            .filter(|output| output.status.success())
-            .map(|output| json!(String::from_utf8_lossy(&output.stdout).trim()))
+            .flatten()
+            .map(|bytes| json!(String::from_utf8_lossy(&bytes).trim()))
             .unwrap_or(Value::Null);
             let peers: Vec<Value> = output["peers"]
                 .as_array()
