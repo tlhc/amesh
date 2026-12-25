@@ -11,6 +11,10 @@ fn app() -> (App, TempState) {
     (app, path)
 }
 
+/* a read that waits for the lock its own test holds never ends, so the limit only has to
+outlast a slow machine */
+const STUCK: Duration = Duration::from_secs(30);
+
 /* what a reader gets right now; a snapshot that waits for the hub lock fails here */
 async fn view(app: &App, circle: Option<&str>) -> wire::SnapshotView {
     let query = SnapshotQuery {
@@ -19,7 +23,7 @@ async fn view(app: &App, circle: Option<&str>) -> wire::SnapshotView {
         ask: None,
     };
     let read = snapshot(State(app.clone()), HeaderMap::new(), Query(query));
-    let response = tokio::time::timeout(Duration::from_secs(2), read)
+    let response = tokio::time::timeout(STUCK, read)
         .await
         .expect("the snapshot waited for the hub lock")
         .unwrap();
@@ -84,8 +88,7 @@ async fn a_snapshot_does_not_wait_for_the_hub_lock() {
         .uri("/snapshot")
         .body(Body::empty())
         .unwrap();
-    let response =
-        tokio::time::timeout(Duration::from_secs(2), router(app.clone()).oneshot(request)).await;
+    let response = tokio::time::timeout(STUCK, router(app.clone()).oneshot(request)).await;
     assert!(
         response.is_ok_and(|response| response.unwrap().status() == StatusCode::OK),
         "the snapshot waited for the hub lock"
@@ -459,7 +462,7 @@ async fn a_snapshot_being_derived_leaves_the_runtime_to_other_tasks() {
 
 async fn read_http(app: &App, uri: &str) -> (StatusCode, Value) {
     tokio::time::timeout(
-        Duration::from_secs(2),
+        STUCK,
         json_req(router(app.clone()), "GET", uri, Value::Null),
     )
     .await
