@@ -352,6 +352,23 @@ async fn a_job_ack_wakeup_gives_no_pages_back() {
     );
 }
 
+/* every commit waits for the disk, and the hooks wait only seconds for a first start */
+#[test]
+fn a_new_state_file_is_set_up_in_one_commit() {
+    let path = temp_state("setup");
+    let _db = open_db(&path, now_unix()).unwrap();
+    let wal = fs::read(path.with_extension("db-wal")).unwrap();
+    let word = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
+    /* a header of 32 bytes, then frames of 24 bytes and a page; only the last frame of a
+    commit gives the size of the file */
+    let frame = 24 + word(8) as usize;
+    let commits = (32..wal.len())
+        .step_by(frame)
+        .filter(|at| word(at + 4) != 0)
+        .count();
+    assert_eq!(commits, 1);
+}
+
 #[test]
 fn a_new_state_file_gives_pages_back_in_steps() {
     let path = temp_state("new");

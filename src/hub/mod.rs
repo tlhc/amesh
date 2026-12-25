@@ -476,6 +476,7 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let new = !path.exists();
     let db = Connection::open(path).map_err(|error| match error {
         rusqlite::Error::InvalidPath(path) => {
             format!("AMESH_STATE / state path {path:?} is not valid Unicode")
@@ -495,6 +496,13 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     /* the log is cut back to WAL_LIMIT whenever it resets */
     db.pragma_update(None, "journal_size_limit", WAL_LIMIT)
+        .map_err(|e| e.to_string())?;
+    /* A new file gets its tables and columns in one commit: every commit waits for the disk,
+    and the hooks wait only seconds for a first start. In an existing file a transaction that
+    has read cannot write once another connection has. */
+    let tx = new
+        .then(|| db.unchecked_transaction())
+        .transpose()
         .map_err(|e| e.to_string())?;
     db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
     db.execute_batch(knowledge::SCHEMA)
@@ -548,6 +556,9 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
     ] {
         let _ = db.execute(column, []);
     }
+    tx.map(|tx| tx.commit())
+        .transpose()
+        .map_err(|e| e.to_string())?;
     migrate_inbox_queued_at(&db, now)?;
     /* a file without the page map is rebuilt once to get it; nothing is written otherwise,
     so another writer never stops a start. Best effort: a file busy with another connection
