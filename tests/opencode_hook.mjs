@@ -1393,7 +1393,6 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
   });
   await t.test(
     "cleanup is bounded when an in-process session read stalls",
-    { timeout: STUCK },
     async () => {
       let release,
         entered = false;
@@ -1419,8 +1418,11 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       });
       await Until(() => entered, "event read started");
       try {
-        /* the read ends only after this, so a cleanup that waits for it never returns */
-        await stopCleanup();
+        /* the read ends only after this, so a cleanup that waits for it never returns. The timers
+           that bound it do not keep the process alive, so awaiting it alone would end the run */
+        let ended = false;
+        stopCleanup().then(() => (ended = true));
+        await Until(() => ended, "the cleanup ends");
       } finally {
         release();
       }

@@ -65,6 +65,7 @@ mod native {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, AsSocket, BorrowedSocket, FromRawHandle};
     use std::path::{Path, PathBuf};
+    use std::ptr::null_mut;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -207,6 +208,13 @@ mod native {
         pub(crate) fn set_nonblocking(&self, value: bool) -> io::Result<()> {
             set_pipe_mode(self.0.get_ref(), value)
         }
+
+        /* in PIPE_NOWAIT, a read before the client has written fails with ERROR_NO_DATA, which
+        std returns as an end of file; only a pipe that has really ended refuses a peek */
+        fn ended(&self) -> bool {
+            let pipe = self.0.get_ref().as_raw_handle();
+            unsafe { PeekNamedPipe(pipe, null_mut(), 0, null_mut(), null_mut(), null_mut()) == 0 }
+        }
     }
 
     impl Read for ClaudeStream {
@@ -292,6 +300,7 @@ mod native {
         while Instant::now() < deadline && line.len() < 4096 {
             let mut byte = [0];
             match connection.read(&mut byte) {
+                Ok(0) if !connection.ended() => std::thread::sleep(Duration::from_millis(5)),
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -306,9 +315,6 @@ mod native {
                         connection.set_nonblocking(false)?;
                         return Ok(connection);
                     }
-                }
-                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(error) => return Err(error),
             }
@@ -375,6 +381,16 @@ mod native {
             refused.map(|error| error.kind()),
             Some(io::ErrorKind::TimedOut),
             "connected client without auth must fail"
+        );
+        let client = OpenOptions::new().write(true).open(&path).unwrap();
+        let connection = listener.accept_raw().unwrap();
+        drop(client);
+        assert_eq!(
+            authenticate(connection, STUCK)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::UnexpectedEof),
+            "a client that has left is not waited for"
         );
     }
 
