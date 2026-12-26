@@ -9269,8 +9269,7 @@ fn hook_dedupe_probe(
             receipts.extend(ids);
             if let Some(tx) = sink_tx.take() {
                 sandbox.wait_for_inbox_failure();
-                let _ = dead.take();
-                let listener = revive_async_inbox(&path);
+                let listener = revive_async_inbox(dead.take().unwrap(), &path);
                 tx.send(listener).unwrap();
             }
             let _ = ready.send(());

@@ -47,7 +47,7 @@ mod native {
         seen
     }
 
-    pub(crate) fn revive_async_inbox(path: &Path) -> AsyncClaudeListener {
+    pub(crate) fn revive_async_inbox(_dead: DeadInbox, path: &Path) -> AsyncClaudeListener {
         let replacement = path.with_extension("ready");
         let listener = AsyncClaudeListener::bind(&replacement).unwrap();
         fs::rename(&replacement, path).unwrap();
@@ -437,10 +437,9 @@ mod native {
         next: tokio::sync::Mutex<NamedPipeServer>,
     }
 
+    /* duplex like every other instance here: Windows refuses one with another access beside it */
     fn async_pipe(path: &Path) -> io::Result<NamedPipeServer> {
         ServerOptions::new()
-            .access_inbound(true)
-            .access_outbound(false)
             .reject_remote_clients(true)
             .create(path)
     }
@@ -472,8 +471,12 @@ mod native {
         }
     }
 
-    pub(crate) fn revive_async_inbox(path: &Path) -> AsyncClaudeListener {
-        AsyncClaudeListener::bind(path).unwrap()
+    /* the new instance comes before the dead one goes, as in swap_inbox: a drainer that finds no
+    pipe at the name takes the host for gone */
+    pub(crate) fn revive_async_inbox(dead: DeadInbox, path: &Path) -> AsyncClaudeListener {
+        let listener = AsyncClaudeListener::bind(path).unwrap();
+        drop(dead);
+        listener
     }
 }
 
