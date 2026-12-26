@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio_tungstenite::tungstenite::Message as AppMessage;
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), rx.recv())
+    tokio::time::timeout(STUCK, rx.recv())
         .await
         .expect("routing progress timed out")
         .unwrap()
@@ -32,7 +32,7 @@ fn hook_ws_waits_for_identity_then_flushes_fifo_and_restarts_with_new_binding() 
     fs::create_dir_all(home.join("app-server-control")).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::time::timeout(STUCK * 2, async {
         let binding = Arc::new(Mutex::new(String::new()));
         let generation = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));

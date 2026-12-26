@@ -1,7 +1,51 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { StringDecoder } from "node:string_decoder";
 import { chmodSync, copyFileSync, writeFileSync } from "node:fs";
+
+/* how long a test waits for something that must happen: only a hang lasts this long, so the
+   limit never measures the machine. The mutation sweep, whose plugins do hang, sets a shorter one */
+const HANG = 120000;
+export const STUCK = Number(process.env.AMESH_TEST_STUCK_MS) || HANG;
+
+export async function Until(predicate, message) {
+  const deadline = performance.now() + STUCK;
+  while (!(await predicate())) {
+    assert(performance.now() < deadline, message);
+    await new Promise((done) => setTimeout(done, 20));
+  }
+}
+
+/* A plugin does without a child process after 12 or 15 seconds and without the hub's answer after
+   one or five. A slow machine uses that up, and what a test waits for then never comes, so a
+   harness calls this before it loads the plugin: only a hang lasts that long */
+export function Patience() {
+  const { execFile } = childProcess;
+  childProcess.execFile = (file, args, options, done) => {
+    Known(options.timeout, args[0] === "hook" ? [12000] : [15000, 65000]);
+    return execFile(file, args, { ...options, timeout: HANG }, done);
+  };
+  syncBuiltinESMExports();
+  const { timeout } = AbortSignal;
+  AbortSignal.timeout = (ms) => {
+    Known(ms, [1000, 5000, 55000, 60000]);
+    return timeout.call(AbortSignal, HANG);
+  };
+}
+/* a longer limit would hide one that is too short for the work. The run ends here, because the
+   plugin takes what is thrown at it for a failed call */
+function Known(ms, limits) {
+  if (limits.includes(ms)) return;
+  process.stderr.write(`${new Error(`the plugin asks for ${ms}ms, not for one of ${limits}`).stack}\n`);
+  process.exit(1);
+}
+
+/* the same for a limit that the plugin keeps with a timer of its own */
+export function Lengthen(source, limit) {
+  assert.equal(source.split(limit).length, 2, limit + " must appear exactly once in the plugin");
+  return source.replace(limit, limit.replace(/\d+\)$/, HANG + ")"));
+}
 
 /* execFile needs a native executable on Windows; the launcher runs the sibling script
    with the original argv, standard streams and exit status. */
@@ -21,7 +65,7 @@ export function WriteExecutable(path, unixSource, windowsSource = unixSource) {
 
 /* the harness prints one line per subtest as soon as it finishes, so the sweep stops at
 the target's own verdict instead of waiting for the subtests behind it */
-export function RunHarness(args, { timeout, ...options }, target) {
+export function RunHarness(args, { timeout, spawned, ...options }, target) {
   return new Promise((done, reject) => {
     const windows = process.platform === "win32";
     const launcher = windows ? process.env.AMESH_TEST_NODE_FIXTURE : process.execPath;
@@ -32,6 +76,7 @@ export function RunHarness(args, { timeout, ...options }, target) {
       stdio: ["ignore", "pipe", "pipe"],
       detached: !windows,
     });
+    spawned?.(child);
     const out = new StringDecoder("utf8");
     const err = new StringDecoder("utf8");
     let stdout = "";

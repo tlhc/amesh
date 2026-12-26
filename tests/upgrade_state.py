@@ -15,6 +15,10 @@ _spec = importlib.util.spec_from_file_location(
 _publish = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_publish)
 
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
+
 
 def version_key(tag):
     return _publish.version(tag)
@@ -22,7 +26,7 @@ def version_key(tag):
 
 def release_pages(repo):
     return json.loads(subprocess.check_output(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], timeout=90))
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"], timeout=STUCK))
 
 
 def verify_historical_archive(archive, checksums):
@@ -119,7 +123,7 @@ class UpgradeState:
 
     def cli(self, *args):
         result = subprocess.run([self.executable, *map(str, args)], cwd=self.home, env=self.env,
-                                capture_output=True, timeout=15)
+                                capture_output=True, timeout=STUCK)
         self.test.assertEqual(result.returncode, 0, f"{args}: {result.stderr}")
         return json.loads(result.stdout)
 
@@ -132,7 +136,7 @@ class UpgradeState:
         request = urllib.request.Request("http://" + self.env["AMESH_BIND"] + path,
                                          data=json.dumps(body).encode() if body is not None else None,
                                          headers=headers)
-        with self.http.open(request, timeout=5) as result:
+        with self.http.open(request, timeout=STUCK) as result:
             return json.load(result)
 
     def seed(self):
@@ -171,7 +175,7 @@ class UpgradeState:
         self.expected["schedule"] = self.cli("schedule", "create", "timer", "future schedule", "--in-seconds", "3600",
                                              "--from-peer", "sender")
         fired = self.cli("schedule", "create", "timer", "fired schedule", "--in-seconds", "1", "--from-peer", "sender")
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + STUCK
         while any(row["schedule_id"] == fired["schedule_id"] for row in self.cli("schedule", "list")):
             t.assertLess(time.monotonic(), deadline, "old schedule did not fire")
             time.sleep(0.1)

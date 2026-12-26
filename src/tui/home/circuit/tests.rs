@@ -200,6 +200,7 @@ fn resting_light_and_waits_set_the_redraw_rate() {
         (15., true),
     ] {
         a.home_view.seconds = time;
+        a.last_ok = Some(time);
         a.screen(150, 40);
         assert_eq!(a.moving_now, fast, "{time}");
     }
@@ -306,6 +307,7 @@ fn lanes_are_still_when_stale_or_too_small() {
     assert!(!a.screen(80, 24)[5].to_string().contains(count));
     let before = a.screen(256, 51);
     a.home_view.seconds = 3.;
+    a.last_ok = Some(3.);
     assert_eq!(before, a.screen(256, 51));
     assert!(!a.moving_now);
     assert!(before.iter().any(|l| l.to_string().contains("read failed")));

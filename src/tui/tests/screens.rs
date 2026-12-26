@@ -600,7 +600,6 @@ fn new_screens_fit_all_sizes() {
         for plain in [true, false] {
             a.opts.ascii = plain;
             for w in 30..=200 {
-                a.last_ok = Some(std::time::Instant::now());
                 for h in 8..=60 {
                     if !(w <= 110 && matches!(h, 8 | 13 | 14 | 20 | 33 | 60)
                         || matches!(w, 30 | 46 | 80 | 120 | 200))
@@ -625,6 +624,32 @@ fn new_screens_fit_all_sizes() {
             }
         }
     }
+}
+
+#[test]
+fn a_snapshot_more_than_two_seconds_old_shows_its_age() {
+    let mut a = app_with(fixture("regular"));
+    let mut screen_at = |seconds, read: Option<Result<Snapshot, String>>| {
+        a.home_view.seconds = seconds;
+        if let Some(read) = read {
+            a.apply(read);
+        }
+        screen_text(&mut a, 100, 30).join("\n")
+    };
+    let text = screen_at(2., None);
+    assert!(!text.contains("○ 2s"), "{text}");
+    let text = screen_at(2.1, None);
+    assert!(text.contains("○ 3s"), "{text}");
+    let text = screen_at(7., Some(Err("bad read".into())));
+    assert!(
+        text.contains("! bad read · showing the snapshot from 7s ago"),
+        "{text}"
+    );
+    let text = screen_at(8., Some(Ok(fixture("regular"))));
+    assert!(
+        !text.contains("○ 8s") && !text.contains("bad read"),
+        "{text}"
+    );
 }
 
 #[test]

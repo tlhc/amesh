@@ -1674,6 +1674,7 @@ async fn job_nudges_orchestrator() {
             hub.jobs.get_mut(id).unwrap().nudge_at = Some(now_unix() - 1);
         }
     }
+    let before = now_unix();
     f.advance().await;
     let notes: Vec<String> = f
         .inbox("boss")
@@ -1695,10 +1696,7 @@ async fn job_nudges_orchestrator() {
         "{notes:?}"
     );
     let next = f.row(&a).await.nudge_at.unwrap();
-    assert!(
-        next >= now_unix() + JOB_NUDGE_SECS - 5,
-        "the reminder repeats"
-    );
+    assert!(next >= before + JOB_NUDGE_SECS, "the reminder repeats");
 }
 
 #[tokio::test]
@@ -2421,7 +2419,7 @@ async fn job_ack_wakeups_leave_the_periodic_tick_armed() {
     tokio::select! {
         _ = scheduler => panic!("scheduler stopped"),
         _ = burst => unreachable!(),
-        tick = tokio::time::timeout(Duration::from_secs(5), ticks.notified()) => tick.expect("ACKs starved the periodic tick"),
+        tick = tokio::time::timeout(STUCK, ticks.notified()) => tick.expect("ACKs starved the periodic tick"),
     }
 }
 
@@ -2456,7 +2454,7 @@ async fn periodic_pass_recovers_a_committed_job_ack_after_restart() {
     tokio::pin!(scheduler);
     tokio::select! {
         _ = &mut scheduler => panic!("scheduler stopped"),
-        tick = tokio::time::timeout(Duration::from_secs(5), ticks.notified()) => tick.expect("periodic recovery"),
+        tick = tokio::time::timeout(STUCK, ticks.notified()) => tick.expect("periodic recovery"),
     }
     let cid = f.ask_id(&b).await;
     assert!(f.ask(&cid).await.text.contains("saved"));
@@ -3624,6 +3622,10 @@ async fn a_check_never_rewrites_what_the_hub_just_heard() {
         json!({"session_id": "s1", "state": "wait", "reason": "new permission"}),
     )
     .await;
+    /* heard later than it was: a slow machine must not use up the grace before the check */
+    let mut hub = f.0.inner.lock().await;
+    hub.activity.get_mut("w").unwrap().observed_at += STUCK.as_secs();
+    drop(hub);
     let check =
         json!({"session_id": "s1", "state": "wait", "reason": "old permission", "check": true});
     report(&f, check).await;
@@ -3640,6 +3642,10 @@ async fn a_check_yields_to_work_reported_within_the_grace() {
     let f = Fixture::new();
     f.peer_in_session("w", "c1", "s1").await;
     report(&f, json!({"session_id": "s1", "state": "work"})).await;
+    /* heard later than it was: a slow machine must not use up the grace before the check */
+    let mut hub = f.0.inner.lock().await;
+    hub.activity.get_mut("w").unwrap().observed_at += STUCK.as_secs();
+    drop(hub);
     let (status, body) = report(
         &f,
         json!({"session_id": "s1", "state": "idle", "check": true}),
@@ -3650,13 +3656,9 @@ async fn a_check_yields_to_work_reported_within_the_grace() {
         body["state"], "work",
         "a turn that just reported work may not have started yet"
     );
-    f.0.inner
-        .lock()
-        .await
-        .activity
-        .get_mut("w")
-        .unwrap()
-        .observed_at -= CHECK_GRACE_SECS;
+    let mut hub = f.0.inner.lock().await;
+    hub.activity.get_mut("w").unwrap().observed_at -= STUCK.as_secs() + CHECK_GRACE_SECS;
+    drop(hub);
     let (_, body) = report(
         &f,
         json!({"session_id": "s1", "state": "idle", "check": true}),
@@ -5262,13 +5264,14 @@ async fn a_job_watch_counts_from_its_delayed_dispatch() {
         f.set_state(&dependency, json!({"state": "done"})).await.0,
         StatusCode::OK
     );
+    let before = now_unix();
     f.advance().await;
     let ask = f.ask(&f.ask_id(&id).await).await;
     let watch = ask
         .watch
         .expect("the dependency tick arms the dispatched ask");
     assert_eq!(watch.until, ask.opened_at.unwrap() + 23);
-    assert!(watch.until > now_unix());
+    assert!(watch.until >= before + 23);
 }
 
 #[tokio::test]

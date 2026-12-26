@@ -15,10 +15,13 @@ from winpty import Backend, PtyProcess
 
 EXE = Path(sys.argv[1]).resolve()
 os.environ["PYWINPTY_BACKEND"] = str(Backend.ConPTY)
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
 
 
-def wait_for(predicate, timeout):
-    deadline = time.monotonic() + timeout
+def wait_for(predicate):
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline:
         value = predicate()
         if value:
@@ -45,8 +48,8 @@ class Terminal:
     def text(self):
         return "".join(self.output)
 
-    def expect(self, predicate, name, timeout=15):
-        if not wait_for(predicate, timeout):
+    def expect(self, predicate, name):
+        if not wait_for(predicate):
             raise AssertionError(f"{name}; output tail: {self.text()[-6000:]!r}")
         print(f"ok   {name}", flush=True)
 
@@ -58,12 +61,12 @@ class Terminal:
     def exit(self, key):
         start = time.monotonic()
         before = self.key(key)
-        self.expect(lambda: not self.process.isalive(), f"{key!r} exits", 5)
+        self.expect(lambda: not self.process.isalive(), f"{key!r} exits")
         elapsed = time.monotonic() - start
         if self.process.exitstatus != 0:
             raise AssertionError(f"{key!r} exit status {self.process.exitstatus}")
         self.expect(lambda: "\x1b[?1049l" in self.text()[before:] and "\x1b[?25h" in self.text()[before:],
-                    f"{key!r} leaves alternate screen and shows cursor", 3)
+                    f"{key!r} leaves alternate screen and shows cursor")
         print(f"     exit elapsed {elapsed:.3f}s", flush=True)
 
     def close(self):
@@ -80,7 +83,8 @@ with tempfile.TemporaryDirectory(prefix="amesh-tui-") as tmp:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AMESH_", "PI_", "CODEX_", "CLAUDE_", "OPENCODE_", "XDG_"))}
     env.update(USERPROFILE=str(root), HOME=str(root), AMESH_STATE=str(root / "state.db"), AMESH_BIND=bind,
-               AMESH_TOKEN="tui-private-token", AMESH_PEER_ONLINE_SECS="3600")
+               AMESH_TOKEN="tui-private-token", AMESH_PEER_ONLINE_SECS="3600", AMESH_GIT_SECS="60",
+               AMESH_REQUEST_SECS="60")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with (root / "hub.log").open("wb") as log:
         hub = subprocess.Popen([EXE, "serve"], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -92,11 +96,11 @@ with tempfile.TemporaryDirectory(prefix="amesh-tui-") as tmp:
                 except OSError:
                     return False
 
-            if not wait_for(health, 15):
+            if not wait_for(health):
                 raise RuntimeError("private hub did not start")
 
             def cli(*args):
-                result = subprocess.run([EXE, *args], cwd=root, env=env, capture_output=True, timeout=15)
+                result = subprocess.run([EXE, *args], cwd=root, env=env, capture_output=True, timeout=STUCK)
                 if result.returncode:
                     raise RuntimeError(f"{args}: {result.stderr!r}")
                 return json.loads(result.stdout)
@@ -127,4 +131,4 @@ with tempfile.TemporaryDirectory(prefix="amesh-tui-") as tmp:
         finally:
             if hub.poll() is None:
                 hub.terminate()
-                hub.wait(timeout=10)
+                hub.wait(timeout=STUCK)

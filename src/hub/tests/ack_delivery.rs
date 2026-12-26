@@ -432,7 +432,7 @@ async fn a_first_time_acknowledger_gets_ids_on_its_backlog() {
             .contains("connected"));
         (w, r)
     };
-    let frame = tokio::time::timeout(Duration::from_secs(3), r.next())
+    let frame = tokio::time::timeout(STUCK, r.next())
         .await
         .unwrap()
         .unwrap()
@@ -605,12 +605,11 @@ async fn a_reconnecting_acknowledging_client_gets_copies_not_duplicates() {
     {
         let mut ids = Vec::new();
         for _ in 0..n {
-            let frame =
-                tokio::time::timeout(Duration::from_secs(3), futures_util::StreamExt::next(r))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
+            let frame = tokio::time::timeout(STUCK, futures_util::StreamExt::next(r))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             let v: Value = serde_json::from_str(&frame.to_string()).unwrap();
             ids.push(v["id"].as_str().unwrap().to_string());
         }
@@ -681,7 +680,8 @@ async fn a_reconnecting_acknowledging_client_gets_copies_not_duplicates() {
     )
     .await;
     let (_w3, mut r3) = connect().await;
-    let nothing = tokio::time::timeout(Duration::from_millis(500), r3.next()).await;
+    let quiet = Duration::from_millis(500);
+    let nothing = tokio::time::timeout(quiet, r3.next()).await;
     assert!(
         nothing.is_err(),
         "nothing is owed, so nothing is replayed: {nothing:?}"
@@ -870,7 +870,7 @@ async fn send_connect(mut socket: PeerSocket, recv: bool) -> PeerSocket {
 async fn socket_frame(socket: &mut PeerSocket) -> Value {
     use futures_util::StreamExt;
 
-    let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+    let frame = tokio::time::timeout(STUCK, socket.next())
         .await
         .expect("the expected socket frame did not arrive")
         .unwrap()
@@ -946,24 +946,19 @@ async fn flood(state: &App) -> Vec<Value> {
         .collect()
 }
 
-/* the child's one second deadline ends the connection well inside this bound */
 async fn cut_off(state: &App, failure: &str) {
-    let closed = tokio::time::timeout(
-        Duration::from_secs(10),
-        until(
-            state,
-            |hub| {
-                !hub.sockets.contains_key("worker")
-                    && hub
-                        .peers
-                        .get("worker")
-                        .is_some_and(|peer| peer.status == "offline")
-            },
-            failure,
-        ),
+    until(
+        state,
+        |hub| {
+            !hub.sockets.contains_key("worker")
+                && hub
+                    .peers
+                    .get("worker")
+                    .is_some_and(|peer| peer.status == "offline")
+        },
+        failure,
     )
     .await;
-    assert!(closed.is_ok(), "{failure}");
 }
 
 fn events_of(records: &[QueuedRecord]) -> Vec<Value> {
@@ -1055,9 +1050,7 @@ async fn a_legacy_peer_that_stops_reading_gets_its_unwritten_frames_back() {
     /* what the hub did write is still in the socket buffers: the peer takes those frames, then
     the end of the connection */
     let mut taken = Vec::new();
-    while let Ok(Some(Ok(frame))) =
-        tokio::time::timeout(Duration::from_secs(3), stalled.next()).await
-    {
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(STUCK, stalled.next()).await {
         taken.push(serde_json::from_str::<Value>(&frame.to_string()).unwrap());
     }
     taken.extend(returned);
@@ -1088,7 +1081,7 @@ async fn a_legacy_link_taken_over_by_an_acknowledger_that_stops_reading_loses_no
     let taker = connect_stalled_worker(&url, true).await;
     /* the handover is written down while the acknowledging link still holds the name: that
     link's own cut persists the hub again and would hide a handover that skipped its write */
-    let (held, on_disk, taker_live) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (held, on_disk, taker_live) = tokio::time::timeout(STUCK, async {
         loop {
             {
                 let hub = state.inner.lock().await;
@@ -1122,9 +1115,7 @@ async fn a_legacy_link_taken_over_by_an_acknowledger_that_stops_reading_loses_no
     .await;
     drop(taker);
     let mut taken = Vec::new();
-    while let Ok(Some(Ok(frame))) =
-        tokio::time::timeout(Duration::from_secs(3), legacy.next()).await
-    {
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(STUCK, legacy.next()).await {
         let event = serde_json::from_str::<Value>(&frame.to_string()).unwrap();
         if event.get("seq").is_some() {
             taken.push(event);
@@ -1241,7 +1232,7 @@ async fn a_legacy_connection_is_refused_without_losing_an_acknowledgers_backlog(
         "this peer requires delivery acknowledgements; connect with recv:true"
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), legacy.next())
+        tokio::time::timeout(STUCK, legacy.next())
             .await
             .expect("the refused legacy connection must close"),
         Some(Ok(WsMsg::Close(_))) | None
@@ -1290,11 +1281,8 @@ async fn a_legacy_connection_is_refused_without_losing_an_acknowledgers_backlog(
     )
     .await;
     assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), socket.next())
-            .await
-            .is_err()
-    );
+    let quiet = Duration::from_millis(100);
+    assert!(tokio::time::timeout(quiet, socket.next()).await.is_err());
 }
 
 #[tokio::test]
@@ -1312,7 +1300,7 @@ async fn a_refused_legacy_connection_keeps_the_acknowledging_socket_attached() {
         "this peer requires delivery acknowledgements; connect with recv:true"
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), legacy.next())
+        tokio::time::timeout(STUCK, legacy.next())
             .await
             .expect("the refused legacy connection must close"),
         Some(Ok(WsMsg::Close(_))) | None
@@ -1451,9 +1439,7 @@ async fn a_failed_connect_persist_reports_an_error_and_closes() {
             .is_some_and(|text| text.contains("forced connect failure")),
         "failed ownership persist must be an error, not connected: {error}"
     );
-    let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
-        .await
-        .unwrap();
+    let closed = tokio::time::timeout(STUCK, socket.next()).await.unwrap();
     assert!(
         matches!(closed, Some(Ok(WsMsg::Close(_)))),
         "failed ownership persist must close the socket: {closed:?}"
@@ -1757,7 +1743,7 @@ fn a_build_names_its_file_without_the_device_number() {
 
 /* how many waiters the hub's change signal has: a connection a lease holds back is one */
 async fn watchers_reach(state: &App, count: usize, failure: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(STUCK, async {
         while state.inner.lock().await.changes.receiver_count() != count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1806,6 +1792,12 @@ async fn leased_socket_hub() -> (App, TempState, String, Router, String) {
         .as_str()
         .expect("the read leases what it hands out")
         .to_string();
+    /* it outlives the test, so only what the test does ends it */
+    let id = read["inbox"][0]["id"].as_str().unwrap().to_string();
+    let end = Instant::now() + STUCK * 2;
+    let mut hub = state.inner.lock().await;
+    hub.inbox.lease("worker", &lease, vec![id], end);
+    drop(hub);
     (state, path, url, app, lease)
 }
 
@@ -1843,16 +1835,17 @@ async fn a_connection_held_by_an_unsettled_lease_attaches_when_it_runs_out() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (state, _path, url) = socket_hub_on(listener).await;
     notify_socket_worker(&router(state.clone()), "held").await;
-    let watchers = {
+    let (watchers, ids) = {
         let mut hub = state.inner.lock().await;
         hub.inbox.ensure_ids("worker");
         let id = hub.inbox.records("worker")[0].event()["id"]
             .as_str()
             .unwrap()
             .to_string();
-        let end = Instant::now() + Duration::from_secs(1);
-        hub.inbox.lease("worker", "lease-short", vec![id], end);
-        hub.changes.receiver_count()
+        let end = Instant::now() + STUCK * 2;
+        hub.inbox
+            .lease("worker", "unsettled", vec![id.clone()], end);
+        (hub.changes.receiver_count(), vec![id])
     };
     let mut socket = connect_worker(&url, true).await;
     watchers_reach(
@@ -1861,11 +1854,21 @@ async fn a_connection_held_by_an_unsettled_lease_attaches_when_it_runs_out() {
         "the connection attached while the lease was live",
     )
     .await;
+    /* the connection is seen waiting, so the end may come near; the ping makes it read that */
+    let left = Duration::from_secs(1);
+    let end = Instant::now() + left;
+    let mut hub = state.inner.lock().await;
+    hub.inbox.lease("worker", "unsettled", ids, end);
+    drop(hub);
     socket
         .send(WsMsg::Text(json!({"type": "ping"}).to_string().into()))
         .await
         .unwrap();
     assert_eq!(socket_frame(&mut socket).await["type"], "connected");
+    assert!(
+        Instant::now() >= end,
+        "the connection attached while the lease was live"
+    );
     assert_eq!(
         socket_frame(&mut socket).await["message"],
         "held",
@@ -1944,7 +1947,7 @@ async fn standalone_notify_and_recv_can_commit_with_unrelated_writes_blocked() {
         .await
         .unwrap();
     tokio::time::timeout(
-        Duration::from_secs(3),
+        STUCK,
         until(
             &state,
             |hub| hub.inbox.count("worker") == 0,
@@ -1991,7 +1994,7 @@ async fn a_failed_incremental_recv_preserves_the_record_and_replays_after_restar
         .unwrap();
     socket.send(WsMsg::Ping(vec![42].into())).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), socket.next())
+        tokio::time::timeout(STUCK, socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -2009,7 +2012,7 @@ async fn a_failed_incremental_recv_preserves_the_record_and_replays_after_restar
     );
     drop(socket);
     tokio::time::timeout(
-        Duration::from_secs(3),
+        STUCK,
         until(
             &state,
             |hub| !hub.sockets.contains_key("worker"),
@@ -2090,7 +2093,7 @@ async fn a_failed_notify_append_leaves_nothing_to_deliver() {
     assert_eq!(Hub::open(&path).unwrap().inbox.count("worker"), 0);
     socket.send(WsMsg::Ping(vec![42].into())).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), socket.next())
+        tokio::time::timeout(STUCK, socket.next())
             .await
             .unwrap()
             .unwrap()

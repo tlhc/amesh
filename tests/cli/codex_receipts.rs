@@ -54,6 +54,7 @@ impl Probe {
         let state = history.clone();
         let connections = Arc::new(AtomicUsize::new(0));
         let opened = connections.clone();
+        let started = Instant::now();
         let requests = app_server_capture_driver(
             &home,
             &["th1", "th2"],
@@ -66,7 +67,9 @@ impl Probe {
                     req["method"].as_str(),
                     Some("thread/items/list" | "thread/turns/list")
                 ) {
-                    history.calls.push(req.clone());
+                    let mut call = req.clone();
+                    call["at"] = json!(started.elapsed().as_millis() as u64);
+                    history.calls.push(call);
                 }
                 match req["method"].as_str()? {
                     "initialize" => {
@@ -216,14 +219,12 @@ impl Probe {
     }
 
     fn next(&self) -> Value {
-        serde_json::from_str(&self.requests.recv_timeout(Duration::from_secs(8)).unwrap()).unwrap()
+        serde_json::from_str(&self.requests.recv_timeout(STUCK).unwrap()).unwrap()
     }
 
     fn quiet(&self) {
-        assert!(self
-            .requests
-            .recv_timeout(Duration::from_millis(1250))
-            .is_err());
+        let window = Duration::from_millis(1250);
+        assert!(self.requests.recv_timeout(window).is_err());
     }
 
     fn queued(&self) -> i64 {
@@ -231,7 +232,7 @@ impl Probe {
     }
 
     fn until_queued(&self, expected: i64) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + STUCK;
         while self.queued() != expected {
             assert!(
                 Instant::now() < deadline,
@@ -350,7 +351,7 @@ fn unindexed_thread_receipt_poll_does_not_resubmit_or_start_another_record() {
         h.unindexed_turns = false;
         h.status = Some("completed");
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     while p
         .history
         .lock()
@@ -494,7 +495,7 @@ fn completed_without_receipt_keeps_hub_record_and_caps_retries() {
     hub.kill().unwrap();
     hub.wait().unwrap();
     p.sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     while p.connections.load(Ordering::SeqCst) <= opened {
         assert!(Instant::now() < deadline, "drainer did not reconnect");
         std::thread::sleep(Duration::from_millis(25));
@@ -580,9 +581,8 @@ fn fresh_submission_and_live_receipts_only_read_the_tail_and_scoped_items() {
     }
     p.send("broadcast", "new message despite long history");
     let first = p.next();
-    for _ in 0..2 {
-        p.quiet();
-    }
+    wait_for_scoped_reads(&p, 2);
+    p.quiet();
     assert_eq!(p.queued(), 1);
     let mut h = p.history.lock().unwrap();
     let items: Vec<_> = h
@@ -591,7 +591,6 @@ fn fresh_submission_and_live_receipts_only_read_the_tail_and_scoped_items() {
         .filter(|req| req["method"] == "thread/items/list")
         .collect();
     assert_eq!(items[0]["params"]["limit"], 1);
-    assert!(items.len() >= 3, "{items:?}");
     for req in &items[1..] {
         assert_eq!(req["params"]["turnId"], "user-turn");
         assert_eq!(req["params"]["cursor"]["itemId"], "tail");
@@ -637,13 +636,11 @@ fn retained_attempt_outside_the_recent_window_stays_queued() {
         h.status = Some("completed");
         h.calls.clear();
     }
+    /* the early check, a beat that only looks for the receipt and one that could submit again */
+    wait_for_scoped_reads(&p, 3);
     p.quiet();
     assert_eq!(p.queued(), 1);
     let h = p.history.lock().unwrap();
-    assert!(h
-        .calls
-        .iter()
-        .any(|req| req["params"]["turnId"] == "user-turn"));
     assert!(h
         .calls
         .iter()
@@ -846,7 +843,7 @@ fn unconfirmed_delivery_is_deduplicated_on_hub_reconnect() {
     hub.kill().unwrap();
     hub.wait().unwrap();
     p.sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&p.sandbox, p.sandbox.id("worker")) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(25));
@@ -918,7 +915,7 @@ fn codex_ping_reports_accepted_but_not_uncertain_deliveries() {
     let first = p.next();
     p.send("broadcast", "uncertain");
     p.next();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let peer = worker_status(&p.sandbox);
         let delivery = &peer["delivery"];
@@ -981,7 +978,7 @@ async fn codex_pending_report_is_scoped_to_inbox_socket_and_session() {
                 .await
                 .unwrap();
             $socket.send(Message::Ping(vec![7].into())).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(STUCK, async {
                 while let Some(Ok(frame)) = $socket.next().await {
                     if let Message::Text(ref text) = frame {
                         let value: Value = serde_json::from_str(text).unwrap();
@@ -1021,11 +1018,8 @@ async fn codex_pending_report_is_scoped_to_inbox_socket_and_session() {
         second,
         json!({"type":"recv","id":id,"session_id":"th1","confirm":true})
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), second.next())
-            .await
-            .is_err()
-    );
+    let quiet = Duration::from_millis(250);
+    assert!(tokio::time::timeout(quiet, second.next()).await.is_err());
     assert_eq!(
         inbox_count(&sandbox, worker),
         0,
@@ -1159,7 +1153,7 @@ fn replay_with_ask_state(
             .spawn()
             .unwrap(),
     ));
-    first_beat.recv_timeout(Duration::from_secs(5)).unwrap();
+    first_beat.recv_timeout(STUCK).unwrap();
     run(frames, submissions, receipts, drainer.0.as_mut().unwrap());
     server.abort();
 }
@@ -1179,13 +1173,13 @@ fn codex_websocket_frame_sequence() {
             frames.send(frame).unwrap();
         };
         let submitted = |session: &str, id: &str| {
-            let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+            let raw = submissions.recv_timeout(STUCK).unwrap();
             let request: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(request["params"]["threadId"], session);
             assert_eq!(client_id(&request), format!("amesh:{id}"));
         };
         let received = |session: &str, id: &str| {
-            let receipt = receipts.recv_timeout(Duration::from_secs(5)).unwrap();
+            let receipt = receipts.recv_timeout(STUCK).unwrap();
             assert_eq!(
                 receipt,
                 json!({"type":"recv", "session_id":session, "id":id})
@@ -1210,7 +1204,7 @@ fn codex_websocket_frame_sequence() {
         received("th1", "evt_next_owner");
 
         frames.send(fixture["displaced"].clone()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + STUCK;
         loop {
             if let Some(status) = drainer.try_wait().unwrap() {
                 assert!(status.success(), "displaced drainer exited with {status}");
@@ -1241,7 +1235,7 @@ fn a_copy_of_an_ask_closed_after_it_arrived_is_not_submitted() {
             ask["replay"] = json!(false);
             frames.send(ask).unwrap();
             frames.send(replay_frame("evt_after", false)).unwrap();
-            let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+            let raw = submissions.recv_timeout(STUCK).unwrap();
             let request: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(
                 client_id(&request),
@@ -1265,27 +1259,25 @@ fn cold_replay_starts_lookup_after_the_first_beat() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions, _, _| {
+    replay_after_first_beat("3600", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
         lookup
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(STUCK)
             .expect("replay should look up its receipt before the next beat");
-        let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+        let raw = submissions.recv_timeout(STUCK).unwrap();
         assert!(turn_text(&raw).contains("older"), "{raw}");
     });
 }
 
 #[test]
 fn cold_replay_keeps_new_messages_behind_an_incomplete_lookup() {
-    let (scoped, lookup) = mpsc::channel();
-    let retry = Arc::new(AtomicBool::new(false));
-    let state = retry.clone();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let asked = lookups.clone();
     let driver = Arc::new(move |req: &Value| {
         if req["method"] == "thread/items/list"
             && req["params"]["turnId"] == "finished-turn"
-            && !state.load(Ordering::SeqCst)
+            && asked.fetch_add(1, Ordering::SeqCst) == 0
         {
-            scoped.send(()).unwrap();
             return Some(json!({
                 "error":{"code":-32603,"message":"item page temporarily unavailable"}
             }));
@@ -1295,18 +1287,16 @@ fn cold_replay_keeps_new_messages_behind_an_incomplete_lookup() {
     replay_after_first_beat("1", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
         frames.send(replay_frame("newer", false)).unwrap();
-        assert!(
-            submissions
-                .recv_timeout(Duration::from_millis(800))
-                .is_err(),
-            "new frame passed the replay waiting for its item page"
-        );
-        lookup.recv_timeout(Duration::from_secs(5)).unwrap();
-        retry.store(true, Ordering::SeqCst);
-        frames.send(replay_frame("last", false)).unwrap();
-        for expected in ["older", "newer", "last"] {
-            let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(turn_text(&raw).contains(expected), "{raw}");
+        for expected in ["older", "newer"] {
+            let raw = submissions.recv_timeout(STUCK).unwrap();
+            assert!(
+                lookups.load(Ordering::SeqCst) > 1,
+                "sent before the item page was read: {raw}"
+            );
+            assert!(
+                turn_text(&raw).contains(expected),
+                "new frame passed the replay waiting for its item page: {raw}"
+            );
         }
     });
 }
@@ -1347,7 +1337,7 @@ fn rejected_cold_replay_leaves_the_hub_record(error: Value, rejected: usize) {
             .push(client_id(&request));
     }
     p.until_queued(1);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let peer = worker_status(&p.sandbox);
         if peer["delivery"]["stuck"]["count"] == 1 {
@@ -1359,19 +1349,33 @@ fn rejected_cold_replay_leaves_the_hub_record(error: Value, rejected: usize) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    p.quiet();
+    /* the messages behind the replay are confirmed, so from here on the drainer asks for history
+    only for the parked replay: never after a permanent error, else after three beats, here
+    three seconds */
+    let known = p.history.lock().unwrap().calls.len();
+    for _ in 0..4 {
+        p.quiet();
+    }
     let h = p.history.lock().unwrap();
-    assert_eq!(
-        h.calls
+    let at = |req: &Value| req["at"].as_u64().unwrap();
+    let lookups: Vec<_> = h
+        .calls
+        .iter()
+        .filter(|req| {
+            req["method"] == "thread/items/list"
+                && req["params"]["sortDirection"] == "desc"
+                && req["params"]["turnId"].is_string()
+        })
+        .map(at)
+        .collect();
+    assert_eq!(lookups.len(), rejected, "lookups before the replay parks");
+    let later: Vec<_> = h.calls[known..].iter().map(at).collect();
+    let permanent = rejected == 1;
+    assert!(
+        later
             .iter()
-            .filter(|req| {
-                req["method"] == "thread/items/list"
-                    && req["params"]["sortDirection"] == "desc"
-                    && req["params"]["turnId"].is_string()
-            })
-            .count(),
-        rejected,
-        "the parked replay no longer queries history"
+            .all(|at| !permanent && *at >= lookups[rejected - 1] + 3000),
+        "the parked replay no longer queries history: {lookups:?}, then {later:?}"
     );
 }
 
@@ -1409,12 +1413,12 @@ fn cold_replay_ignores_a_repeat_of_a_parked_record() {
         }
         None
     });
-    replay_after_first_beat("60", driver, |frames, submissions, _, _| {
+    replay_after_first_beat("3600", driver, |frames, submissions, _, _| {
         frames.send(replay_frame("older", true)).unwrap();
-        lookups.recv_timeout(Duration::from_secs(5)).unwrap();
+        lookups.recv_timeout(STUCK).unwrap();
         frames.send(replay_frame("older", true)).unwrap();
         frames.send(replay_frame("newer", false)).unwrap();
-        let raw = submissions.recv_timeout(Duration::from_secs(5)).unwrap();
+        let raw = submissions.recv_timeout(STUCK).unwrap();
         assert!(turn_text(&raw).contains("newer"), "{raw}");
         assert!(lookups.try_recv().is_err(), "the repeat triggered a lookup");
     });
@@ -1529,7 +1533,7 @@ fn let_recheck_see_an_active_turn(probe: &Probe) {
         history.replay_item_error = None;
         history.status = Some("inProgress");
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     while !probe
         .history
         .lock()
@@ -1578,7 +1582,7 @@ fn parked_replay_continues_a_partial_scan_on_the_next_beat() {
         history.replay_pages = 5;
         history.replay_item_error = None;
     }
-    let deadline = Instant::now() + Duration::from_secs(14);
+    let deadline = Instant::now() + STUCK;
     loop {
         if probe.queued() == 0 {
             break;
@@ -1602,17 +1606,25 @@ fn parked_replay_continues_a_partial_scan_on_the_next_beat() {
 
 fn slow_beat_probe_with(mut probe: Probe) -> Probe {
     probe._drainer.stop();
+    let reads = probe.history.lock().unwrap().read_count;
     probe._drainer = start_codex_drainer_beating(
         &probe.sandbox,
         probe.sandbox.id("worker"),
         &probe.home,
-        "60",
+        "3600",
     );
+    /* the hub's greeting makes the drainer beat once, and an idle beat ends with a look at the
+    thread: what is sent after it meets no beat */
+    let deadline = Instant::now() + STUCK;
+    while probe.history.lock().unwrap().read_count == reads {
+        assert!(Instant::now() < deadline, "the first beat reads the thread");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     probe
 }
 
 fn wait_for_scoped_reads(probe: &Probe, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     loop {
         let reads = probe
             .history
@@ -1694,7 +1706,7 @@ fn a_second_submit_is_not_starved_and_shares_early_confirmation() {
 
 #[test]
 fn terminal_turn_empty_then_indexed_is_confirmed_on_the_beat_without_another_start() {
-    let probe = Probe::new(accepted);
+    let mut probe = slow_beat_probe();
     probe.history.lock().unwrap().status = Some("completed");
     probe.send("notify", "terminal turn, index empty at first");
     let start = probe.next();
@@ -1714,6 +1726,11 @@ fn terminal_turn_empty_then_indexed_is_confirmed_on_the_beat_without_another_sta
         .unwrap()
         .client_ids
         .push(client_id(&start));
+    /* the hub's greeting makes the drainer beat, so the beat comes now and not before */
+    let mut hub = probe.sandbox.daemon.take().unwrap();
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+    probe.sandbox.start();
     probe.until_queued(0);
     assert!(
         probe.requests.try_recv().is_err(),

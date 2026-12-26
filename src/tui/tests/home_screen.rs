@@ -359,7 +359,6 @@ fn home_fits_every_pane() {
         for plain in [true, false] {
             a.opts.ascii = plain;
             for cols in 30..=260 {
-                a.last_ok = Some(std::time::Instant::now());
                 for rows in 8..=60 {
                     if !(matches!(rows, 8 | 13 | 14 | 20 | 33 | 51 | 60)
                         || matches!(cols, 30 | 40 | 46 | 70 | 90 | 120 | 150 | 256 | 260))

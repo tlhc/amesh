@@ -34,9 +34,10 @@ impl fmt::Display for HubError {
 impl Error for HubError {}
 
 pub(super) fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
+    let limit = |secs| Duration::from_secs(super::env_secs("AMESH_REQUEST_SECS", secs));
     /* activity is only shown: each report gets a one-second HTTP request budget */
     if path == "/activity" {
-        return Duration::from_secs(1);
+        return limit(1);
     }
     let wait = if path.starts_with("/asks/") && path.ends_with("/wait") {
         body.map(|b| &b["timeout_seconds"])
@@ -45,7 +46,7 @@ pub(super) fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
     {
         body.map(|b| &b["params"]["arguments"]["timeout_seconds"])
     } else {
-        return Duration::from_secs(5);
+        return limit(5);
     };
     /* a wait gets ten seconds over the hub budget it asked for */
     Duration::from_secs(

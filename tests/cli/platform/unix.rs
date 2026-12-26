@@ -1,4 +1,4 @@
-use super::super::{read_diagnostic_file, Sandbox};
+use super::super::{read_diagnostic_file, Sandbox, STUCK};
 use std::fs;
 use std::io::Read;
 use std::net::TcpStream;
@@ -145,7 +145,7 @@ pub(crate) fn hub_diagnostics(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + STUCK;
         loop {
             match query.try_wait() {
                 Ok(Some(status)) => {
@@ -264,7 +264,7 @@ fn stop_sandbox_hooks(folder: &str, tag: &str) {
         let _ = Command::new("pkill").args(["-f", pattern]).status();
     }
     let alive = || patterns.iter().any(|pattern| pattern_alive(pattern));
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + STUCK;
     while alive() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -344,7 +344,7 @@ fn holder_snapshot(root: &PathBuf) -> Vec<u32> {
 }
 
 fn stop_log_holders(root: &PathBuf) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + STUCK;
     loop {
         let mut pids = Vec::new();
         let mut failed = false;
@@ -425,36 +425,53 @@ impl Drop for Sandbox {
 
 /* node:test keeps the Pi harness alive after a top-level assertion fails while the extension
 still holds its socket and timers, so a failure would hang the run. The harness runs in its
-own process group; past the limit the whole group goes, the hub and helpers it started
-included, and the run fails with what it printed */
+own process group; once it has printed no step for the limit, or goes on printing for six times
+as long, the whole group goes, the hub and helpers it started included, and the run fails with
+what it printed */
 pub(crate) fn harness_output(command: &mut Command) -> Output {
     use std::os::unix::process::CommandExt;
+    let state = command
+        .get_envs()
+        .find(|(key, _)| *key == "AMESH_STATE")
+        .and_then(|(_, value)| value)
+        .unwrap();
+    let steps = Path::new(state).with_file_name("harness.stdout");
     let child = command
         .process_group(0)
-        .stdout(Stdio::piped())
+        .stdout(fs::File::create(&steps).unwrap())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let group = format!("-{}", child.id());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output().unwrap());
+        let _ = tx.send(child.wait_with_output());
     });
-    let limit = Duration::from_secs(600);
-    rx.recv_timeout(limit).unwrap_or_else(|_| {
-        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
-        let printed = rx.recv_timeout(Duration::from_secs(10)).map_or_else(
-            |_| "nothing: a process outside the group still holds its pipes".to_string(),
-            |output| {
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            },
-        );
-        panic!("harness still running after {limit:?}; it printed:\n{printed}");
-    })
+    let (limit, step) = (Duration::from_secs(600), Duration::from_millis(20));
+    let started = Instant::now();
+    let (mut printed, mut since) = (0, started);
+    while since.elapsed() < limit && started.elapsed() < limit * 6 {
+        if let Ok(output) = rx.recv_timeout(step) {
+            let stdout = fs::read(&steps).unwrap();
+            let output = output.unwrap();
+            return Output { stdout, ..output };
+        }
+        let now = fs::metadata(&steps).unwrap().len();
+        if now != printed {
+            (printed, since) = (now, Instant::now());
+        }
+    }
+    let (ran, silent) = (started.elapsed(), since.elapsed());
+    let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+    let stderr = rx.recv_timeout(STUCK).map_or_else(
+        |_| "a process outside the group still holds its stderr".to_string(),
+        |output| String::from_utf8_lossy(&output.unwrap().stderr).into_owned(),
+    );
+    let stdout = fs::read(&steps).unwrap();
+    panic!(
+        "harness still running after {ran:?}, silent for {silent:?}; it printed:\n{}\n{stderr}",
+        String::from_utf8_lossy(&stdout)
+    );
 }
 
 fn tui_on_pty(pipe: bool) {
@@ -509,7 +526,7 @@ fn tui_on_pty(pipe: bool) {
     drop(cmd);
     let child = guard.0.as_mut().unwrap();
     drop(child.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     let mut output = Vec::new();
     let mut buf = [0; 4096];
     let mut poll = libc::pollfd {

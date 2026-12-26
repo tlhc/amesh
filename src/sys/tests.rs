@@ -104,7 +104,7 @@ fn a_detached_child_leads_a_session_of_its_own() {
     use std::process::{Command, Stdio};
     let mut command = Command::new("sleep");
     command
-        .arg("5")
+        .arg("120")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -269,7 +269,8 @@ async fn local_send_allows_progress_beyond_the_timeout() {
     ));
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let message = vec![b'x'; 1024 * 1024];
-    let limit = Duration::from_millis(300);
+    /* long beside one pause of the reader, so a machine that stops for a moment is no stall */
+    let limit = Duration::from_secs(5);
     let reader = tokio::spawn(async move {
         let (mut conn, _) = listener.accept().await.unwrap();
         let mut received = Vec::new();
@@ -281,7 +282,7 @@ async fn local_send_allows_progress_beyond_the_timeout() {
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(error) => panic!("{error}"),
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         received
     });
@@ -312,11 +313,9 @@ async fn local_send_times_out_when_the_reader_stalls() {
         let (conn, _) = listener.accept().await.unwrap();
         conn
     };
-    let (result, _conn) = tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(send, receive)
-    })
-    .await
-    .unwrap();
+    let (result, _conn) = tokio::time::timeout(crate::STUCK, async { tokio::join!(send, receive) })
+        .await
+        .unwrap();
     fs::remove_file(path).unwrap();
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
 }

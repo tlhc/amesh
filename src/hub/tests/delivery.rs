@@ -63,17 +63,14 @@ async fn ws_unicast_not_broadcast() {
         json!({"from_peer": "boss", "to_peer": "worker", "text": "hi"}),
     )
     .await;
-    let got = tokio::time::timeout(std::time::Duration::from_millis(800), w_read.next())
+    let got = tokio::time::timeout(STUCK, w_read.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(got.to_string().contains("hi"));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), o_read.next())
-            .await
-            .is_err()
-    );
+    let quiet = Duration::from_millis(200);
+    assert!(tokio::time::timeout(quiet, o_read.next()).await.is_err());
 }
 
 #[tokio::test]
@@ -966,7 +963,7 @@ async fn thread_readiness_reaches_all_peer_views_and_follows_the_session_and_soc
                 .unwrap();
             /* The WebSocket pong follows processing the preceding application ping. */
             $socket.send(WsMsg::Ping(vec![1].into())).await.unwrap();
-            let pong = tokio::time::timeout(Duration::from_secs(3), $socket.next())
+            let pong = tokio::time::timeout(STUCK, $socket.next())
                 .await.unwrap().unwrap().unwrap();
             assert_eq!(pong, WsMsg::Pong(vec![1].into()));
         }};
@@ -1022,7 +1019,7 @@ async fn thread_readiness_reaches_all_peer_views_and_follows_the_session_and_soc
     );
     report!(current, "session-2");
     current.close(None).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + STUCK;
     loop {
         let state = hub.lock().await;
         if !state.sockets.contains_key("worker") {

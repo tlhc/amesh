@@ -1,5 +1,6 @@
 use super::http::{request_timeout, send, HEALTH_ANSWER_CAP};
 use super::*;
+use crate::STUCK;
 #[cfg(unix)]
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
@@ -67,13 +68,29 @@ async fn inject_claude_inbox_writes_user_frame() {
     assert_eq!(frame["message"]["content"], "hello-inbox");
 }
 
+/* a lookup that git did not answer in time is tried again, for the machine may be slow, but it
+must have had amesh's three seconds */
+fn circle_of(path: &Path) -> io::Result<String> {
+    let patience = Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let asked = Instant::now();
+        match project_circle(path) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                assert!(asked.elapsed() >= patience, "{error}");
+            }
+            circle => return circle,
+        }
+    }
+}
+
 #[test]
 fn project_circle_truncates_sha256() {
-    let circle = project_circle(Path::new("/tmp")).unwrap();
+    let circle = circle_of(Path::new("/tmp")).unwrap();
     assert!(circle.starts_with("project-"));
     assert_eq!(circle.len(), "project-".len() + 12);
     assert!(circle.chars().skip(8).all(|ch| ch.is_ascii_hexdigit()));
-    assert_eq!(circle, project_circle(Path::new("/tmp")).unwrap());
+    assert_eq!(circle, circle_of(Path::new("/tmp")).unwrap());
 }
 
 /* Linux paths can contain bytes that are not UTF-8. */
@@ -84,7 +101,7 @@ fn assert_project_circle_rejects_root(name: &[u8]) {
     fs::create_dir_all(&base).unwrap();
     let path = base.join(std::ffi::OsString::from_vec(name.to_vec()));
     fs::create_dir(&path).unwrap();
-    let result = project_circle(&path);
+    let result = circle_of(&path);
     fs::remove_dir_all(base).unwrap();
     let error = result.unwrap_err().to_string();
     assert!(
@@ -121,8 +138,8 @@ fn project_circle_uses_unicode_git_root_from_non_utf8_child() {
     assert!(status.success());
     let child = base.join(std::ffi::OsString::from_vec(b"child-\xff".to_vec()));
     fs::create_dir(&child).unwrap();
-    let root_circle = project_circle(&base);
-    let child_circle = project_circle(&child);
+    let root_circle = circle_of(&base);
+    let child_circle = circle_of(&child);
     fs::remove_dir_all(base).unwrap();
     assert_eq!(root_circle.unwrap(), child_circle.unwrap());
 }
@@ -149,9 +166,7 @@ fn filter_peers_keeps_only_named_circle() {
 /* On Windows a new HTTP connection is preceded by a probe which sends no bytes. */
 fn received_http_request(stream: &mut std::net::TcpStream) -> bool {
     stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
     stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0)
 }
 
@@ -171,6 +186,8 @@ fn codex_bind_step_answers_bind_probes_with_its_nonce_while_unbound() {
             .env_remove("AMESH_BIND")
             /* a thread inherited from a Codex shell would register before the probe does */
             .env_remove("CODEX_THREAD_ID")
+            /* a request goes out only after git has named the circle, on a slow machine too */
+            .env("AMESH_GIT_SECS", STUCK.as_secs().to_string())
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -925,11 +942,8 @@ mod thread_routing {
             }
             requests
         });
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            select_app_thread(&mut client, &mut 1, trusted),
-        )
-        .await;
+        let result =
+            tokio::time::timeout(STUCK, select_app_thread(&mut client, &mut 1, trusted)).await;
         drop(client);
         let requests = task.await.unwrap();
         (result.expect("routing must terminate"), requests)
@@ -1072,9 +1086,7 @@ mod thread_routing {
             };
             Some(std::thread::spawn(move || {
                 let (mut socket, _) = http.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                socket.set_read_timeout(Some(STUCK)).unwrap();
                 let mut buffer = [0; 4096];
                 let _ = socket.read(&mut buffer).unwrap();
                 let body = body.to_string();
@@ -1122,12 +1134,10 @@ mod thread_routing {
             });
             let stream = (case == "stream").then_some("target");
             let mut unloaded_thread = None;
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(3),
-                app_connect("own", stream, &mut unloaded_thread),
-            )
-            .await
-            .unwrap();
+            let outcome =
+                tokio::time::timeout(STUCK, app_connect("own", stream, &mut unloaded_thread))
+                    .await
+                    .unwrap();
             server.abort();
             outcome.map(|sink| sink.thread_id)
         });
@@ -1162,7 +1172,7 @@ mod thread_routing {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + STUCK;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
@@ -1325,8 +1335,8 @@ fn only_a_health_answer_is_cut_off_at_its_cap() {
         "/peers",
         None,
         None,
-        Duration::from_secs(5),
-        Duration::from_secs(2),
+        STUCK,
+        STUCK,
     );
     assert_eq!(
         other.map_err(|error| error.to_string()),
@@ -1488,11 +1498,9 @@ fn pi_inbox_sweep_removes_a_settled_name_lock_file_last() {
     );
     /* a child another test forks holds a copy of the lock file's descriptor until it execs,
     so the lock the dry run just released can still look held for a moment */
+    let deadline = Instant::now() + STUCK;
     let mut sweep = sweep_pi_inbox(&dir, true);
-    for _ in 0..50 {
-        if sweep.kept.is_empty() {
-            break;
-        }
+    while !sweep.kept.is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
         sweep = sweep_pi_inbox(&dir, true);
     }
@@ -2969,7 +2977,7 @@ fn hub_marker_startup_case(test_name: &str, live: bool) {
     listener.set_nonblocking(true).unwrap();
     std::env::set_var("AMESH_STATE", &state);
     std::env::set_var("AMESH_BIND", bind.to_string());
-    std::env::set_var("AMESH_HUB_START_SECS", "3");
+    std::env::set_var("AMESH_HUB_START_SECS", STUCK.as_secs().to_string());
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let server =
@@ -2983,9 +2991,7 @@ fn hub_marker_startup_case(test_name: &str, live: bool) {
                     continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(150)))
-                    .unwrap();
+                stream.set_read_timeout(Some(STUCK)).unwrap();
                 let mut reader = std::io::BufReader::new(stream);
                 let mut first = String::new();
                 if !reader.read_line(&mut first).is_ok_and(|n| n > 0) {

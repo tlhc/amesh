@@ -1,4 +1,5 @@
 use super::*;
+use crate::STUCK;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -69,7 +70,7 @@ fn temp_state(name: &str) -> TempState {
 /* wakes on each commit until the check holds; the bound only fails a test whose commit
 never comes */
 async fn until(state: &App, check: impl Fn(&Hub) -> bool, failure: &str) {
-    let bound = tokio::time::Instant::now() + Duration::from_secs(120);
+    let bound = tokio::time::Instant::now() + STUCK;
     loop {
         let mut changes = {
             let hub = state.inner.lock().await;

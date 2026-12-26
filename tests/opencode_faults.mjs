@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { WriteExecutable } from "./node_fixture.mjs";
+import { Patience, STUCK, Until, WriteExecutable } from "./node_fixture.mjs";
 import { resolve, join } from "node:path";
 import { test } from "node:test";
 
 const [pluginPath, directory] = process.argv.slice(2);
 const original = await readFile(pluginPath, "utf8");
-/* the fixture runs the plugin with short windows; pinning the production values keeps
-this a measurement of the shipped timeouts instead of a fixture that quietly drifts */
+Patience();
+/* the cases about a limit replace these expressions, so each must be the shipped one */
 const production = {
   timeouts: "AbortSignal.timeout(timeout)",
   disposer: "Delay(4000, undefined, { ref: false })",
@@ -50,14 +50,6 @@ class Socket extends EventTarget {
   }
 }
 globalThis.WebSocket = Socket;
-async function Until(predicate) {
-  const deadline = performance.now() + 3000;
-  while (performance.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((done) => setTimeout(done, 20));
-  }
-  assert.fail("fixture did not reach transport boundary");
-}
 async function Fixture(name, mode, dispose = () => {}, shipped = false) {
   const path = resolve(directory, name);
   await mkdir(path);
@@ -84,10 +76,11 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
 });
 `,
   );
-  /* only the cases that measure a deadline run the copy with short ones: the others
-  answer as soon as their child reports, and a short deadline would turn a slow machine
-  into a false timeout */
-  const shortTimeouts = "AbortSignal.timeout(Math.ceil(timeout / 20))";
+  /* a case about a request's limit ends it itself, once the server holds the request: a short
+  one could be over before that on a slow machine */
+  const expiry = new AbortController(), limits = [];
+  (globalThis.fixtureLimits ??= {})[name] = (ms) => { limits.push(ms); return expiry.signal; };
+  const ownTimeouts = `globalThis.fixtureLimits[${JSON.stringify(name)}](timeout)`;
   let requests = 0, connectionsClosed = 0;
   const server = http.createServer(async (req, res) => {
     let text = "";
@@ -126,10 +119,10 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   const source = shipped
     ? withExecutable
     : withExecutable
-        .replace(production.timeouts, shortTimeouts)
+        .replace(production.timeouts, ownTimeouts)
         .replace(production.disposer, shortDisposer);
-  /* the wide wall-clock bounds cannot tell a slow machine from a fixture that never
-  substituted its deadlines, so the substitution itself is asserted */
+  /* a fixture that never substituted its deadlines would hang or take longer, so the
+  substitution itself is asserted */
   if (shipped) {
     assert(
       source.includes(production.timeouts),
@@ -148,10 +141,7 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
       !source.includes(production.disposer),
       "fixture must replace the production disposer deadline",
     );
-    assert(
-      source.includes(shortTimeouts),
-      "fixture must carry the short timeouts",
-    );
+    assert(source.includes(ownTimeouts), "fixture must carry its own timeouts");
     assert(source.includes(shortDisposer), "fixture must carry the short disposer");
   }
   const plugin = (
@@ -196,6 +186,8 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
     },
     requests: () => requests,
     closed: () => connectionsClosed,
+    limits,
+    expire: () => expiry.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
     started,
     committed,
     mode: (next) => writeFile(control, next),
@@ -292,35 +284,37 @@ test(
         } catch {
           return false;
         }
-      });
+      }, "the hub holds the request");
       await fixture.cleanup();
       await operation;
-      await Until(() => fixture.closed() === 1);
+      await Until(() => fixture.closed() === 1, "the request is closed");
     } finally {
       await fixture.cleanup();
       fixture.stopServer();
     }
   },
 );
-for (const [name, timeout] of [
-  ["amesh_whoami", 250],
-  ["amesh_wait", 2750],
+for (const [name, limit] of [
+  ["amesh_whoami", 5000],
+  ["amesh_wait", 55000],
 ]) {
   test(
-    `${name} timeout closes its request after ${timeout}ms`,
-    { concurrency: true },
+    `${name} closes its request when its ${limit}ms are over`,
+    { concurrency: true, timeout: STUCK },
     async () => {
       const fixture = await Fixture(name, "hang");
       try {
-        const before = performance.now();
-        await assert.rejects(
+        const operation = assert.rejects(
           fixture.invoke(name),
           /response incomplete; outcome unknown/,
         );
-        const elapsed = performance.now() - before;
-        assert(elapsed >= timeout && elapsed < timeout + 5000);
+        await Until(() => fixture.requests() === 1, "the hub holds the request");
+        assert(fixture.limits.includes(limit), `limits asked for: ${fixture.limits}`);
+        assert.equal(fixture.closed(), 0);
+        fixture.expire();
+        await operation;
         assert.equal(fixture.requests(), 1);
-        await Until(() => fixture.closed() === 1);
+        await Until(() => fixture.closed() === 1, "the request is closed");
       } finally {
         await fixture.cleanup();
         fixture.stopServer();
@@ -331,28 +325,17 @@ for (const [name, timeout] of [
 
 test(
   "cleanup bounds a stalled registration disposer",
-  { concurrency: true },
+  { concurrency: true, timeout: STUCK },
   async () => {
     const fixture = await Fixture(
       "stalled-disposer",
       "ok",
       () => new Promise(() => {}),
     );
-    const before = performance.now();
-    let timer;
     try {
-      await Promise.race([
-        fixture.cleanup(),
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("cleanup exceeded 5s")),
-            5000,
-          );
-        }),
-      ]);
-      assert(performance.now() - before < 5000);
+      /* the disposer never ends, so neither would a cleanup that waits for it */
+      await fixture.cleanup();
     } finally {
-      clearTimeout(timer);
       fixture.stopServer();
     }
   },

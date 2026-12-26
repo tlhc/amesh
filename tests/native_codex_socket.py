@@ -37,6 +37,9 @@ import urllib.request
 
 windows = os.name == "nt"
 failures = []
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
 
 
 def check(name, ok, detail=""):
@@ -81,7 +84,9 @@ env = {k: v for k, v in os.environ.items() if not k.startswith("AMESH_")}
 env.pop("HOME" if windows else "USERPROFILE", None)
 env["USERPROFILE" if windows else "HOME"] = home
 env["AMESH_BIND"] = bind
-env["AMESH_HUB_START_SECS"] = "20"
+env["AMESH_HUB_START_SECS"] = "60"
+env["AMESH_GIT_SECS"] = "60"
+env["AMESH_REQUEST_SECS"] = "60"
 env["CODEX_HOME"] = codex_home
 env["CODEX_THREAD_ID"] = thread_id
 probe_text = "transport probe: deliver me to an App Server thread"
@@ -90,19 +95,19 @@ sender_id = "codex-sender"
 log_paths = {}
 
 
-def wait_for(name, probe, timeout, detail=""):
-    deadline = time.monotonic() + timeout
+def wait_for(probe):
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline:
         value = probe()
         if value:
             return value
         time.sleep(0.2)
-    return probe() if detail == "last" else None
+    return None
 
 
 def health():
     try:
-        with urllib.request.urlopen(f"http://{bind}/health", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{bind}/health", timeout=STUCK) as answer:
             return json.loads(answer.read())
     except OSError:
         return None
@@ -110,7 +115,7 @@ def health():
 
 def get(path):
     try:
-        with urllib.request.urlopen(f"http://{bind}{path}", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{bind}{path}", timeout=STUCK) as answer:
             return json.loads(answer.read())
     except OSError:
         return None
@@ -123,7 +128,7 @@ def post(path, body):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=5) as answer:
+        with urllib.request.urlopen(request, timeout=STUCK) as answer:
             return json.loads(answer.read())
     except OSError as error:
         return {"error": str(error)}
@@ -144,12 +149,12 @@ def peer_view(peer_id):
     return None
 
 
-def amesh(*args, timeout=60):
+def amesh(*args):
     out_path, err_path = os.path.join(root, "out.txt"), os.path.join(root, "err.txt")
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         process = subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, cwd=work)
         try:
-            code = process.wait(timeout=timeout)
+            code = process.wait(timeout=STUCK)
         except subprocess.TimeoutExpired:
             process.kill()
             code = None
@@ -312,19 +317,19 @@ try:
                         "app-server", "--listen", "unix://"],
                        new_session=True, extra_env=native_env)
         check("the App Server binds its control socket",
-              wait_for("sock", lambda: os.path.exists(sock), 30) is not None,
+              wait_for(lambda: os.path.exists(sock)) is not None,
               f"{sock} never appeared; stderr: {read_log('app-server')[-300:]}")
 
     if not failures:
         drainer = start("drainer", [exe, "hook", "ws", "--peer-id", drainer_id, "--backend", "codex"])
-        check("a hub comes up for the drainer", wait_for("health", hub_ok, 40) is not None)
+        check("a hub comes up for the drainer", wait_for(hub_ok) is not None)
         check("the drainer joins the hub",
-              wait_for("peers", lambda: any(
+              wait_for(lambda: any(
                   p.get("peer_id") == drainer_id and p.get("status") == "online"
                   for p in (get("/peers") or [])
-              ), 30) is not None)
+              )) is not None)
         check("the drainer claims recv",
-              wait_for("acks", lambda: (peer_view(drainer_id) or {}).get("acks") is True, 30) is not None,
+              wait_for(lambda: (peer_view(drainer_id) or {}).get("acks") is True) is not None,
               "the drainer is online but the hub never marked its connection as taking records")
 
     code, out, err = amesh("peer", "register", "--name", "codex-sender", "--backend", "pi", "--peer-id", sender_id, "--path", work)
@@ -340,7 +345,7 @@ try:
 
         if expect == "transport":
             check("the drainer reaches the App Server and names its unloaded thread",
-                  wait_for("line", not_loaded, 40) is not None,
+                  wait_for(not_loaded) is not None,
                   f"the line never appeared; drainer stderr: {read_log('drainer')[-500:]}")
             # the thread is not loaded, so nothing was delivered. Keeping the recv claim is what
             # makes the queue below readable: acks true says the drainer is still there, queued
@@ -349,7 +354,7 @@ try:
                   (peer_view(drainer_id) or {}).get("acks") is True,
                   "acks went false, so a queue below could not tell 'not delivered' from 'nobody is claiming'")
             check("the undelivered record is still owed",
-                  wait_for("queued", lambda: (peer_view(drainer_id) or {}).get("queued") == 1, 15) is not None,
+                  wait_for(lambda: (peer_view(drainer_id) or {}).get("queued") == 1) is not None,
                   f"queued reads {(peer_view(drainer_id) or {}).get('queued')}: an ack here loses the record")
         else:
             deadline = time.monotonic() + 40
@@ -375,7 +380,7 @@ finally:
         stop(drainer, "drainer", notes)
     if notified and expect == "transport":
         check("the drainer's recv claim is gone with it",
-              wait_for("acks", lambda: not (peer_view(drainer_id) or {}).get("acks", False), 15) is not None,
+              wait_for(lambda: not (peer_view(drainer_id) or {}).get("acks", False)) is not None,
               "acks stayed true after the drainer stopped")
         code, out, err = amesh("peer", "asks", "--peer-id", drainer_id)
         try:
@@ -396,19 +401,15 @@ finally:
             subprocess.run(["kill", pid], capture_output=True)
     elif pid:
         check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
-    for _ in range(50):
-        if health() is None:
-            break
-        time.sleep(0.1)
-    check("this run's hub is gone", health() is None,
+    check("this run's hub is gone", wait_for(lambda: health() is None) is not None,
           f"pid {pid} still answers; " + "; ".join(notes))
     errors = []
-    for _ in range(20):
-        if not os.path.exists(root):
-            break
-        errors = remove_tree(root)
-        if os.path.exists(root):
-            time.sleep(0.6)
+
+    def removed():
+        errors[:] = remove_tree(root)
+        return not os.path.exists(root)
+
+    wait_for(removed)
     held = remaining_files(root)
     sock_note = ("the control socket is still bound" if os.path.exists(sock)
                  else "the control socket is gone")

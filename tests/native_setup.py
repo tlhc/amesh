@@ -47,6 +47,9 @@ import urllib.request
 
 windows = os.name == "nt"
 failures = []
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
 
 # a failing detail names a path, and this run's path carries CJK: a runner whose stdout is
 # cp1252 must lose neither the line nor the checks that follow it
@@ -89,10 +92,12 @@ env = {k: v for k, v in os.environ.items() if not k.startswith(("AMESH_", "CLAUD
 env.pop("HOME" if windows else "USERPROFILE", None)
 env["USERPROFILE" if windows else "HOME"] = home
 env["AMESH_BIND"] = bind
-env["AMESH_HUB_START_SECS"] = "20"
+env["AMESH_HUB_START_SECS"] = "60"
+env["AMESH_GIT_SECS"] = "60"
+env["AMESH_REQUEST_SECS"] = "60"
 
 
-def run(argv, stdin=b"", timeout=60, environment=None):
+def run(argv, stdin=b"", timeout=STUCK, environment=None):
     """exit code, stdout and stderr of a command: a list, or on Windows a string CreateProcess
     takes as the command line just as it is; in the run's environment unless given another"""
     out_path, err_path = os.path.join(root, "out.txt"), os.path.join(root, "err.txt")
@@ -311,7 +316,7 @@ def foreign_kept(when):
 
 def snapshot_peers():
     try:
-        with urllib.request.urlopen(f"http://{bind}/snapshot", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{bind}/snapshot", timeout=STUCK) as answer:
             return {row.get("peer_id"): row.get("backend") for row in json.loads(answer.read()).get("roster", [])}
     except OSError:
         return {}
@@ -319,7 +324,7 @@ def snapshot_peers():
 
 def peer_rows(address=None):
     try:
-        with urllib.request.urlopen(f"http://{address or bind}/peers", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{address or bind}/peers", timeout=STUCK) as answer:
             return json.loads(answer.read())
     except OSError:
         return []
@@ -381,7 +386,7 @@ if sys.platform.startswith("linux"):
 
 def answers(address):
     try:
-        with urllib.request.urlopen(f"http://{address}/health", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{address}/health", timeout=STUCK) as answer:
             return json.loads(answer.read()).get("ok") is True
     except (OSError, ValueError):
         return False
@@ -396,7 +401,7 @@ def stop_hub(address=None):
         os.kill(int(pid), signal.SIGTERM)  # TerminateProcess on Windows
     elif pid:
         print(f"     left pid {pid} running {program}: it is not this run's")
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline and listening_pid(address):
         time.sleep(0.2)
     return listening_pid(address) is None
@@ -464,7 +469,7 @@ def within(place, folder):
 def pi_sessions(address):
     """the peers the hub on a port holds for the stand-in Pi's session"""
     try:
-        with urllib.request.urlopen(f"http://{address}/peers", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{address}/peers", timeout=STUCK) as answer:
             return sorted(row.get("peer_id") for row in json.loads(answer.read())
                           if row.get("session_id") == "native-pi-session")
     except (OSError, ValueError):
@@ -478,13 +483,13 @@ def end_tree(process):
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
         else:
             os.killpg(process.pid, signal.SIGKILL)
-    process.wait(timeout=10)
+    process.wait(timeout=STUCK)
 
 
-def wait_line(lines, marker, seconds):
+def wait_line(lines, marker):
     """the lines a child printed until one holds the marker, and whether one did in time"""
     seen = []
-    deadline = time.monotonic() + seconds
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline:
         try:
             line = lines.get(timeout=0.5)
@@ -528,7 +533,7 @@ def codex_hooks(codex_home):
         server.stdin.flush()
 
     def answer(number):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + STUCK
         while time.monotonic() < deadline:
             try:
                 message = json.loads(lines.get(timeout=1))
@@ -556,7 +561,7 @@ def codex_hooks(codex_home):
                 subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"], capture_output=True)
             else:
                 server.kill()
-            server.wait(timeout=10)
+            server.wait(timeout=STUCK)
 
 
 pi_binds = []
@@ -600,7 +605,7 @@ try:
         code, out, err = run(command, payload("win-cmd-path"))
         check("cmd.exe runs a hook from the real executable path with a space and Chinese characters",
               codex_hook_ran(code, out), f"exit {code}, {err[-300:]}")
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline and not {"win-claude", "win-codex"} <= snapshot_peers().keys():
         time.sleep(0.2)
     peers = snapshot_peers()
@@ -879,7 +884,7 @@ try:
         pi_starters.append(starter)
         lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(line) for line in starter.stdout], daemon=True).start()
-        printed, returned = wait_line(lines, b"session start returned", 60)
+        printed, returned = wait_line(lines, b"session start returned")
         hub = listening_pid(address)
         sessions = pi_sessions(address)
         check(f"Pi's extension starts a hub of this copy of amesh and registers the session ({label})",
@@ -914,7 +919,7 @@ finally:
             check(f"the hub left on {address} stops", stop_hub(address))
     check("the hub this run started is stopped", stop_hub())
     # a process Windows is still tearing down holds its files open for a moment
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + STUCK
     while os.path.exists(root) and time.monotonic() < deadline:
         shutil.rmtree(root, ignore_errors=True)
         time.sleep(0.5 if os.path.exists(root) else 0)

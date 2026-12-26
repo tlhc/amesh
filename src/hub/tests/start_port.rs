@@ -19,7 +19,7 @@ async fn a_port_nobody_answers_on_is_waited_for() {
         drop(held);
         drop(asked);
     });
-    let taken = take_port(address, Duration::from_secs(20)).await;
+    let taken = take_port(address, STUCK).await;
     /* ends the accept above when the hub never asked, so the test fails instead of hanging */
     let _ = std::net::TcpStream::connect(address);
     release.join().unwrap();
@@ -33,19 +33,16 @@ async fn a_port_another_hub_answers_on_is_left_to_it() {
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = other.local_addr().unwrap();
     let serving = tokio::spawn(async move { axum::serve(other, router).await });
-    let started = Instant::now();
-    let refused = take_port(address, Duration::from_secs(20)).await;
-    let waited = started.elapsed();
+    let asking = take_port(address, STUCK * 2);
+    let refused = tokio::time::timeout(STUCK, asking)
+        .await
+        .expect("a second hub waited for a port a running hub answers on");
     serving.abort();
     assert_eq!(
         refused.err(),
         Some(format!(
             "{address} already in use. Daemon already running? Try: amesh status"
         ))
-    );
-    assert!(
-        waited < Duration::from_secs(10),
-        "a second hub waited {waited:?} for a port a running hub answers on"
     );
 }
 
@@ -54,7 +51,7 @@ async fn a_port_still_held_after_the_wait_is_reported_in_use() {
     let (_held, address) = held_port();
     let started = Instant::now();
     let asking = take_port(address, Duration::from_millis(400));
-    let refused = tokio::time::timeout(Duration::from_secs(20), asking)
+    let refused = tokio::time::timeout(STUCK, asking)
         .await
         .expect("the hub never gave up on a port that stayed taken");
     assert!(
@@ -130,7 +127,7 @@ fn serving_marker_case(test_name: &str, case: &str) {
         )
     };
     let mut child = start(address, "stderr");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     let mut healthy = false;
     while Instant::now() < deadline && child.0.try_wait().unwrap().is_none() {
         if crate::cli::health_is_amesh_at(address, Duration::from_millis(300)) {
@@ -153,7 +150,7 @@ fn serving_marker_case(test_name: &str, case: &str) {
         assert_ne!(address, other_address);
         drop(held);
         let mut other = start(other_address, "second.stderr");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         let status = loop {
             let status = other.0.try_wait().unwrap();
             if status.is_some() || Instant::now() >= deadline {

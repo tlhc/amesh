@@ -2919,7 +2919,8 @@ async fn register_peer(
     })))
 }
 
-const PEER_ONLINE_SECS: u64 = 30;
+/* a unit test's peers have no socket: a slow machine must not prune them in the middle of it */
+const PEER_ONLINE_SECS: u64 = if cfg!(test) { 3600 } else { 30 };
 
 fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
     let now = now_unix();

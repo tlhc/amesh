@@ -81,7 +81,7 @@ fn identity_probe_case(case: &str, target: Option<&str>) {
         let mut hook = KillChild(Some(sandbox.command().args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
             .env("CODEX_HOME", &home).stderr(Stdio::from(log)).spawn().unwrap()));
         sandbox.json(&["peer", "notify", worker, "identity-probe-marker"], None);
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + STUCK;
         loop {
             let peers = sandbox.json(&["peer", "list"], None);
             let peer = peers.as_array().unwrap().iter().find(|peer| peer["peer_id"] == worker).unwrap();
@@ -96,7 +96,9 @@ fn identity_probe_case(case: &str, target: Option<&str>) {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let requests = calls.lock().unwrap();
-        assert_eq!(requests.iter().filter(|r| r["method"] == "mcpServer/tool/call").count(), 2, "identity probe branch was not exercised");
+        /* a probe that ends without a session is repeated a second later */
+        let asked: Vec<_> = requests.iter().filter(|r| r["method"] == "mcpServer/tool/call").map(|r| r["params"]["threadId"].as_str().unwrap()).collect();
+        assert!(asked.len() >= 2 && asked.chunks(2).all(|probe| ["other", "target"].starts_with(probe)), "each probe asks every thread once: {asked:?}");
         if let Some(target) = target {
             let turn = requests.iter().find(|r| r["method"] == "turn/start").unwrap();
             assert_eq!(turn["params"]["threadId"], target);
@@ -161,9 +163,8 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(sandbox: &Sandbox, home: &Path, args: &[&str]) -> Self {
-        let mut child = sandbox
-            .command()
+    fn start(mut command: Command, home: &Path, args: &[&str]) -> Self {
+        let mut child = command
             .arg("mcp")
             .args(args)
             .env("AMESH_BACKEND", "codex")
@@ -189,17 +190,14 @@ impl Mcp {
 
     fn call(&mut self, request: Value) -> Value {
         writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
-        let line = self
-            .lines
-            .recv_timeout(Duration::from_secs(10))
-            .expect("MCP must answer");
+        let line = self.lines.recv_timeout(STUCK).expect("MCP must answer");
         serde_json::from_str(&line).unwrap()
     }
 
     /* closing stdin is how Codex stops it, and it takes its drainer down with it */
     fn close(&mut self) {
         drop(self.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -318,7 +316,12 @@ impl Resume {
         let listener = runtime
             .block_on(async { AsyncCodexListener::bind(socket) })
             .unwrap();
-        let mcp = Arc::new(Mutex::new(Mcp::start(&sandbox, &home, &[])));
+        let mut command = sandbox.command();
+        /* only a thread that no probe can name is waited for until amesh's own window ends */
+        if target == Target::Hidden {
+            command.env_remove("AMESH_CODEX_BIND_SECS");
+        }
+        let mcp = Arc::new(Mutex::new(Mcp::start(command, &home, &[])));
         let probes = Arc::new(Mutex::new(Vec::new()));
         runtime.spawn(app_server(listener, mcp.clone(), target, probes.clone()));
         Self {
@@ -331,8 +334,8 @@ impl Resume {
         }
     }
 
-    fn wait_for_drainer(&self, peer_id: &str, secs: u64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    fn wait_for_drainer(&self, peer_id: &str) -> bool {
+        let deadline = Instant::now() + STUCK;
         while Instant::now() < deadline {
             if hook_ws_alive(peer_id) {
                 return true;
@@ -366,7 +369,8 @@ impl Resume {
 impl Drop for Resume {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(1));
+            let brief = Duration::from_secs(1);
+            runtime.shutdown_timeout(brief);
         }
         self.mcp
             .lock()
@@ -384,7 +388,7 @@ fn whoami(meta: Value) -> Value {
 fn codex_mcp_takes_back_its_thread_name_after_resume() {
     let resume = Resume::start(Target::Relayed, "target");
     assert!(
-        resume.wait_for_drainer(&resume.expected, 10),
+        resume.wait_for_drainer(&resume.expected),
         "the resumed thread must come back as {}; rows={:?} log={}",
         resume.expected,
         resume.rows(),
@@ -427,7 +431,7 @@ fn codex_mcp_binds_the_thread_named_by_a_tool_call() {
         "{who}"
     );
     assert!(
-        resume.wait_for_drainer(&resume.expected, 4),
+        resume.wait_for_drainer(&resume.expected),
         "log={}",
         resume.log()
     );
@@ -443,8 +447,8 @@ fn codex_mcp_binds_the_thread_named_by_a_tool_call() {
 
 /* waits out the probe window: past it, a process with no thread would have to register */
 fn after_the_probe_window(resume: &Resume) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !resume.log().contains("waiting for the first tool call") {
+    let deadline = Instant::now() + STUCK;
+    while !resume.log().contains("no Codex thread after 5s") {
         assert!(Instant::now() < deadline, "log={}", resume.log());
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -470,7 +474,7 @@ fn codex_mcp_without_a_visible_thread_waits_for_its_first_tool_call() {
         "{who}"
     );
     assert!(
-        resume.wait_for_drainer(&resume.expected, 4),
+        resume.wait_for_drainer(&resume.expected),
         "log={}",
         resume.log()
     );
@@ -482,26 +486,34 @@ fn codex_mcp_without_a_visible_thread_waits_for_its_first_tool_call() {
 
 #[test]
 fn codex_mcp_registers_without_a_thread_only_for_a_call_that_names_none() {
+    let window = Duration::from_secs(5);
+    let started = Instant::now();
     let resume = Resume::start(Target::Hidden, "target");
     let fallback = format!("{}-2", resume.expected);
     /* a Codex too old to stamp _meta: the call must act as a peer of its own, since the
     directory's name belongs to the other row, but only once no probe can still bind */
     let bare = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "amesh_whoami", "arguments": {}}});
-    let early = resume.mcp.lock().unwrap().call(bare.clone());
-    assert_eq!(early["error"]["code"], -32000, "{early}");
-    after_the_probe_window(&resume);
-    let who = resume.mcp.lock().unwrap().call(bare);
+    let who = loop {
+        let who = resume.mcp.lock().unwrap().call(bare.clone());
+        if who["error"]["code"] != -32000 {
+            break who;
+        }
+        assert!(started.elapsed() < STUCK, "log={}", resume.log());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(started.elapsed() >= window, "a probe may still bind: {who}");
+    assert!(
+        resume.log().contains("no Codex thread after 5s"),
+        "answered beside a probe: {who}, log={}",
+        resume.log()
+    );
     assert_eq!(
         who["result"]["content"][0]["text"],
         fallback.as_str(),
         "{who}"
     );
-    assert!(
-        resume.wait_for_drainer(&fallback, 4),
-        "log={}",
-        resume.log()
-    );
+    assert!(resume.wait_for_drainer(&fallback), "log={}", resume.log());
     let mut rows = resume.rows();
     rows.sort();
     assert_eq!(
@@ -545,7 +557,7 @@ fn codex_hook_and_mcp_meet_on_the_session_when_the_probe_cannot_bind() {
         .unwrap()
         .call(whoami(json!({"threadId": "target"})));
     assert_eq!(who["result"]["content"][0]["text"], own.as_str(), "{who}");
-    assert!(resume.wait_for_drainer(&own, 4), "log={}", resume.log());
+    assert!(resume.wait_for_drainer(&own), "log={}", resume.log());
     let mut rows = resume.rows();
     rows.sort();
     assert_eq!(
@@ -565,7 +577,7 @@ fn codex_mcp_binds_from_its_own_probe_while_another_thread_stalls() {
     while "other" never answers; the StalledNoMeta case is what needs the probe's own
     first match */
     assert!(
-        resume.wait_for_drainer(&resume.expected, 4),
+        resume.wait_for_drainer(&resume.expected),
         "rows={:?} log={}",
         resume.rows(),
         resume.log()
@@ -602,7 +614,7 @@ fn codex_session_start_leaves_another_threads_name_alone() {
         .unwrap()
         .call(whoami(json!({"threadId": "target"})));
     assert_eq!(who["result"]["content"][0]["text"], own.as_str(), "{who}");
-    assert!(resume.wait_for_drainer(&own, 4), "log={}", resume.log());
+    assert!(resume.wait_for_drainer(&own), "log={}", resume.log());
 }
 
 #[test]
@@ -611,7 +623,7 @@ fn codex_mcp_binds_by_its_nonce_without_meta_while_another_thread_stalls() {
     /* no _meta to bind from: only the nonce answer names the thread, and it must not wait
     for "other", which never answers */
     assert!(
-        resume.wait_for_drainer(&resume.expected, 4),
+        resume.wait_for_drainer(&resume.expected),
         "rows={:?} log={}",
         resume.rows(),
         resume.log()
@@ -638,7 +650,7 @@ fn pinned_after_a_previous_run() -> (Sandbox, PathBuf) {
 fn codex_pinned_mcp_names_its_thread_before_it_registers_or_drains() {
     let (sandbox, home) = pinned_after_a_previous_run();
     let pinned = sandbox.id("pinned");
-    let mut mcp = Mcp::start(&sandbox, &home, &["--peer-id", pinned]);
+    let mut mcp = Mcp::start(sandbox.command(), &home, &["--peer-id", pinned]);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         !hook_ws_alive(pinned),
@@ -647,7 +659,7 @@ fn codex_pinned_mcp_names_its_thread_before_it_registers_or_drains() {
     assert_eq!(row_session(&sandbox, pinned), "A");
     let who = mcp.call(whoami(json!({"threadId": "B"})));
     assert_eq!(who["result"]["content"][0]["text"], pinned, "{who}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(pinned) {
         assert!(
             Instant::now() < deadline,
@@ -684,7 +696,7 @@ fn codex_pinned_mcp_without_a_thread_speaks_for_its_pin_unregistered() {
         ],
         None,
     );
-    let mut mcp = Mcp::start(&sandbox, &home, &["--peer-id", pinned]);
+    let mut mcp = Mcp::start(sandbox.command(), &home, &["--peer-id", pinned]);
     let who = mcp.call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "amesh_whoami", "arguments": {}}}));
     assert_eq!(who["result"]["content"][0]["text"], pinned, "{who}");

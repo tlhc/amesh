@@ -35,6 +35,9 @@ import uuid
 
 windows = os.name == "nt"
 failures = []
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
 
 
 def check(name, ok, detail=""):
@@ -66,14 +69,16 @@ for inherited in ("HOME", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING
     base_env.pop(inherited, None)
 base_env["USERPROFILE"] = home
 base_env["AMESH_BIND"] = bind
-base_env["AMESH_HUB_START_SECS"] = "20"
+base_env["AMESH_HUB_START_SECS"] = "60"
+base_env["AMESH_GIT_SECS"] = "60"
+base_env["AMESH_REQUEST_SECS"] = "60"
 base_env["AMESH_WS_BEAT_SECS"] = "1"
 state_dir = os.path.join(home, ".amesh")
 drainer_dir = os.path.join(state_dir, "state.db.drainers")
 serial = 0
 
 
-def amesh(*args, stdin_bytes=None, extra_env=None, timeout=60):
+def amesh(*args, stdin_bytes=None, extra_env=None):
     """one amesh command, its output in files of its own, waited for with a bound"""
     global serial
     serial += 1
@@ -91,7 +96,7 @@ def amesh(*args, stdin_bytes=None, extra_env=None, timeout=60):
             except OSError:
                 pass
         try:
-            code = process.wait(timeout=timeout)
+            code = process.wait(timeout=STUCK)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
@@ -105,7 +110,7 @@ def amesh(*args, stdin_bytes=None, extra_env=None, timeout=60):
 
 def http(path):
     try:
-        with urllib.request.urlopen(f"http://{bind}{path}", timeout=4) as answer:
+        with urllib.request.urlopen(f"http://{bind}{path}", timeout=STUCK) as answer:
             return json.loads(answer.read())
     except (OSError, ValueError):
         return None
@@ -116,7 +121,7 @@ def http_post(path, payload):
     request = urllib.request.Request(f"http://{bind}{path}", data=body, method="POST",
                                      headers={"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=15) as answer:
+        with urllib.request.urlopen(request, timeout=STUCK) as answer:
             return json.loads(answer.read())
     except (OSError, ValueError) as error:
         return {"_error": str(error)}
@@ -159,12 +164,12 @@ def pending(peer):
         return {"_error": (err or out.decode(errors="replace"))[-300:]}
 
 
-def wait_until(predicate, seconds, step=0.1):
+def wait_until(predicate, seconds=STUCK):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():
             return True
-        time.sleep(step)
+        time.sleep(0.1)
     return False
 
 
@@ -262,9 +267,9 @@ def peek_available(handle):
     return None
 
 
-def read_until_closed(handle, seconds=30):
+def read_until_closed(handle):
     chunks = []
-    end = time.monotonic() + seconds
+    end = time.monotonic() + STUCK
     while time.monotonic() < end:
         buffer = ctypes.create_string_buffer(4096)
         read = ctypes.c_uint32(0)
@@ -361,8 +366,8 @@ class StandIn:
     def frames(self):
         return [frames for frames, reason in self.received if not reason]
 
-    def wait(self, seconds, want=1):
-        return wait_until(lambda: len(self.frames()) >= want, seconds)
+    def wait(self):
+        return wait_until(self.frames)
 
     def stop(self):
         self.closed.set()
@@ -429,7 +434,7 @@ TOKEN = uuid.uuid4().hex
 drainers = []
 
 
-def start_drainer(peer, pipe, token=TOKEN, timeout=30):
+def start_drainer(peer, pipe, token=TOKEN):
     extra = {"CLAUDE_CODE_MESSAGING_SOCKET": pipe}
     if token is not None:
         extra["CLAUDE_CODE_MESSAGING_TOKEN"] = token
@@ -468,7 +473,7 @@ def scenario(tag, token=TOKEN, read_delay=0.0, drop=None):
     side = StandIn(name, read_delay=read_delay, drop=drop).start()
     register(peer)
     process, err_path = start_drainer(peer, name, token)
-    claimed = wait_until(lambda: acks(peer), 20)
+    claimed = wait_until(lambda: acks(peer))
     if not claimed:
         note(f"{tag}: the drainer never claimed recv; its stderr is {err_path}")
     return peer, name, side, process, claimed
@@ -490,7 +495,7 @@ try:
           "no acks in the snapshot (peers/roster)")
     body = "hello-from-the-stand-in-c1"
     notify(peer, body)
-    got = side.wait(20)
+    got = side.wait()
     frames = side.frames()[0] if got else []
     check("1 the stand-in receives two frames", got and len(frames) == 2,
           f"{len(frames)} frames, stand-in error {side.error}")
@@ -503,7 +508,7 @@ try:
           and second.get("message", {}).get("role") == "user"
           and body in second.get("message", {}).get("content", ""), str(second)[:300])
     check("1 an acknowledged record leaves the hub's queue",
-          wait_until(lambda: queued(peer) == 0, 15), f"queued reads {queued(peer)}")
+          wait_until(lambda: queued(peer) == 0), f"queued reads {queued(peer)}")
     side.stop()
     stop_drainer(process)
 
@@ -511,7 +516,7 @@ try:
     peer, name, side, process, claimed = scenario("late", read_delay=1.2)
     body = "hello-from-the-stand-in-c2"
     notify(peer, body)
-    got = side.wait(20)
+    got = side.wait()
     frames = side.frames()[0] if got else []
     check("2 frames written before the host reads arrive whole",
           got and len(frames) == 2, f"{len(frames)} frames, stand-in error {side.error}")
@@ -529,7 +534,7 @@ try:
     else:
         register(peer)
         process, err_path = start_drainer(peer, name)
-        wait_until(lambda: acks(peer), 20)
+        wait_until(lambda: acks(peer))
         body = "hello-from-the-stand-in-c3"
         notify(peer, body)
         time.sleep(1.5)  # several inject attempts inside the 2 s busy budget
@@ -542,7 +547,7 @@ try:
         k32.CloseHandle(busy_client)
         k32.DisconnectNamedPipe(busy_server)
         side = StandIn(name, handle=busy_server, instances=1).start()
-        got = side.wait(30)
+        got = side.wait()
         frames = side.frames()[0] if got else []
         tail = ""
         if not got:
@@ -571,10 +576,10 @@ try:
     side = StandIn(name, drop=drop_on_mismatch).start()
     register(peer)
     process, err_path = start_drainer(peer, name, token="wrong-token-" + uuid.uuid4().hex[:8])
-    wait_until(lambda: acks(peer), 20)
+    wait_until(lambda: acks(peer))
     body = "hello-from-the-stand-in-c4"
     notify(peer, body)
-    got = wait_until(lambda: "token" in seen, 20)
+    got = wait_until(lambda: "token" in seen)
     check("4 the drainer sends the token it was given", got and seen.get("token", "").startswith("wrong-token-"),
           str(seen.get("token"))[:120])
     time.sleep(3)
@@ -590,7 +595,7 @@ try:
     check("5a the drainer claims recv", claimed, "no acks in the snapshot")
     body = "gate-positive-body"
     notify(peer, body)
-    side.wait(20)
+    side.wait()
     held = pending(peer)
     check("5a a plain notify is not claimable while recv is held", held.get("inbox") == [],
           str(held)[:300])
@@ -602,10 +607,10 @@ try:
     peer = "cc-gate-no"
     register(peer)
     code, out, err = amesh("hook", "ws", "--peer-id", peer,
-                           extra_env={"CLAUDE_CODE_MESSAGING_SOCKET": pipe_name()}, timeout=10)
+                           extra_env={"CLAUDE_CODE_MESSAGING_SOCKET": pipe_name()})
     text = (out.decode(errors="replace") + err)
     check("5b without a token hook ws exits 0",
-          code == 0, "still draining after 10 s: recv would be claimed" if code is None else f"exit {code}: {text[-300:]}")
+          code == 0, "still draining: recv would be claimed" if code is None else f"exit {code}: {text[-300:]}")
     check("5b without a token it names CLAUDE_CODE_MESSAGING_TOKEN",
           "CLAUDE_CODE_MESSAGING_TOKEN" in text, text[-300:])
     listed = any(row.get("peer_id") == peer for row in peer_rows(snapshot()))
@@ -613,15 +618,10 @@ try:
     check("5b without a token no recv is claimed", not acks(peer), "acks turned true")
     body = "gate-negative-body"
     notify(peer, body)
-    claimable, inbox = {}, []
-    for _ in range(20):
-        claimable = pending(peer)
-        inbox = claimable.get("inbox") or []
-        if inbox:
-            break
-        time.sleep(0.5)
+    reads = []
     check("5b the notify is claimable through the hook inbox",
-          any(body in json.dumps(row) for row in inbox), str(claimable)[:300])
+          wait_until(lambda: reads.append(pending(peer)) or body in json.dumps(reads[-1].get("inbox"))),
+          str(reads[-1])[:300])
 
     # (6) an overlapped write that is only queued must not be acked: a record the host never
     #     reads has to survive, and arrive once, when a reading instance appears
@@ -634,7 +634,7 @@ try:
     else:
         register(peer)
         process, err_path = start_drainer(peer, name)
-        check("6 the drainer claims recv before the write", wait_until(lambda: acks(peer), 20),
+        check("6 the drainer claims recv before the write", wait_until(lambda: acks(peer)),
               "no acks in the snapshot")
         # over any pipe buffer, and too long for a Windows command line: the hub's own endpoint
         body = "pend-" + uuid.uuid4().hex + "-" + "x" * (64 * 1024)
@@ -648,10 +648,10 @@ try:
                 connected.set()
 
         threading.Thread(target=accept_small, daemon=True).start()
-        check("6 the drainer connects to the small instance", connected.wait(20), "no client arrived")
+        check("6 the drainer connects to the small instance", connected.wait(STUCK), "no client arrived")
         # the hub's own count of records it still owes: it does not fall when a record goes onto
         # the socket, only when the drainer acknowledges it
-        check("6 the record waits in the hub's queue", wait_until(lambda: queued(peer) == 1, 15),
+        check("6 the record waits in the hub's queue", wait_until(lambda: queued(peer) == 1),
               f"queued reads {queued(peer)}")
         time.sleep(3)  # well past the 2 s budget an overlapped write is given
         check("6 the queued record is still owed after the write budget", queued(peer) == 1,
@@ -673,7 +673,7 @@ try:
         check("6 the record is still owed after the pipe closed", queued(peer) == 1,
               f"queued reads {queued(peer)}")
         side = StandIn(name, handle=second, instances=2).start()
-        got = side.wait(40)
+        got = side.wait()
         frames = side.frames()[0] if got else []
         content = frames[-1].get("message", {}).get("content", "") if frames else ""
         check("6 the record arrives complete once the pipe is read",
@@ -685,7 +685,7 @@ try:
                     if seen_frames and body in seen_frames[-1].get("message", {}).get("content", ""))
         check("6 the record arrives exactly once", holds == 1, f"{holds} deliveries")
         check("6 the acknowledged record leaves the hub's queue",
-              wait_until(lambda: queued(peer) == 0, 15), f"queued reads {queued(peer)}")
+              wait_until(lambda: queued(peer) == 0), f"queued reads {queued(peer)}")
         side.stop()
         stop_drainer(process)
 
@@ -708,7 +708,7 @@ try:
           f"{len(after)} bytes now, {len(planted)} planted")
     stop_drainer(process)
     # stopping the drainer is what lets the hub show the record again: recv hides it while live
-    check("7 the drainer stops holding recv", wait_until(lambda: not acks(peer), 15),
+    check("7 the drainer stops holding recv", wait_until(lambda: not acks(peer)),
           "acks stayed true, so an owed record would be hidden")
     held = pending(peer)
     rows = held.get("inbox") or []
@@ -731,11 +731,11 @@ try:
         side = StandIn(name, handle=inbound, instances=1, access=PIPE_ACCESS_INBOUND).start()
         register(peer)
         process, err_path = start_drainer(peer, name)
-        check("8 the drainer claims recv", wait_until(lambda: acks(peer), 20),
+        check("8 the drainer claims recv", wait_until(lambda: acks(peer)),
               "no acks in the snapshot")
         body = "inbound-only-body"
         notify(peer, body)
-        got = side.wait(20)
+        got = side.wait()
         frames = side.frames()[0] if got else []
         content = frames[-1].get("message", {}).get("content", "") if frames else ""
         with open(err_path, "rb") as err_file:

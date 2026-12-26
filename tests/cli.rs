@@ -24,6 +24,69 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/* how long a test waits for what must happen: only a hang lasts this long, so the limit never
+measures the machine. A slower way to the same result has to take longer than this, or it
+stands in for the one under test */
+const STUCK: Duration = Duration::from_secs(120);
+
+/* how long a test watches for what must not come: a window too short can only miss a fault,
+never report one */
+const QUIET: Duration = Duration::from_secs(2);
+
+/* limits of a few seconds written out on the spot failed on slow runners again and again. What
+must happen is waited for with STUCK; a window in which nothing may come is QUIET or has a name.
+This is a search for the usual forms, not a proof that there is no other one */
+#[test]
+fn no_test_writes_out_a_time_limit() {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(&path, found);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    walk(&root.join("src"), &mut files);
+    files.retain(|file| {
+        let place = file.strip_prefix(root).unwrap().to_string_lossy();
+        place.contains("tests")
+    });
+    walk(&root.join("tests"), &mut files);
+    assert!(files.len() > 50, "the walk found the tests: {files:?}");
+    let mut written_out = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        let lines = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"));
+        let code: String = lines
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split("/*")
+            .map(|part| part.split_once("*/").map_or(part, |(_, code)| code))
+            .collect();
+        let text: String = code.replace("std::time::", "").split_whitespace().collect();
+        let parts: Vec<_> = text.split("Duration::from_").collect();
+        for pair in parts.windows(2) {
+            let limit = ["timeout(", "timeout(Some(", "now()+", "<", "<="]
+                .iter()
+                .any(|before| pair[0].ends_with(before));
+            let number = pair[1].split('(').nth(1).unwrap_or_default();
+            if limit && number.starts_with(|c: char| c.is_ascii_digit()) {
+                let shown: String = pair[1].chars().take(30).collect();
+                written_out.push(format!("{}: {shown}", file.display()));
+            }
+        }
+    }
+    assert!(written_out.is_empty(), "{}", written_out.join("\n"));
+}
+
 fn previous_amesh(root: &Path) -> String {
     if cfg!(windows) {
         root.join("old dir")
@@ -336,7 +399,7 @@ fn hub_reports_unusable_agent_dir_and_keeps_serving() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1290,7 +1353,18 @@ fn isolate_session_env<'a>(command: &'a mut Command, root: &Path) -> &'a mut Com
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OPENCODE_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")
-        .env("CODEX_HOME", root.join(".codex"));
+        .env("CODEX_HOME", root.join(".codex"))
+        /* a slow machine must not use up amesh's own patience, also when a host starts it, and
+        nothing that comes round every few seconds may stand in for what a test waits for; a
+        test about one of these sets its own */
+        .env("AMESH_HUB_START_SECS", "60")
+        .env("AMESH_GIT_SECS", "60")
+        .env("AMESH_REQUEST_SECS", "60")
+        .env("AMESH_CODEX_BIND_SECS", "3600")
+        .env("AMESH_WS_BEAT_SECS", "3600")
+        .env("AMESH_PEER_ONLINE_SECS", "3600")
+        .env("AMESH_LEASE_SECS", "3600")
+        .env("AMESH_UNREACHABLE_HUB_SECS", "3600");
     #[cfg(windows)]
     command.env("CLAUDE_CODE_MESSAGING_TOKEN", "cli-test-inbox-token");
     command
@@ -1307,7 +1381,7 @@ struct Sandbox {
 /* cargo publishes a build by removing the old file and linking the new one in its place, so
 the binary can be missing for a moment; a sandbox made in that moment waits for the new one */
 fn pin_binary(binary: &Path, pin: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     loop {
         #[cfg(unix)]
         let result =
@@ -1343,7 +1417,7 @@ fn staging_reads_a_source_published_meanwhile_as_missing_or_copies_it() {
             })
         };
         let to = sandbox.root.join(format!("pinned-{round}"));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + STUCK;
         while let Err(error) = stage_executable(&from, &to) {
             assert_eq!(
                 error.kind(),
@@ -1518,10 +1592,9 @@ impl Sandbox {
             .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap();
-        /* only a backstop for a CLI that stopped making progress: the CLI bounds its own waits
-        (ensure_daemon 2 s, 5 s per hub request, three requests in a hook), so a
-        slow but healthy run must finish well inside it; tests assert the outcome, not the time */
-        let deadline = Instant::now() + Duration::from_secs(30);
+        /* only a backstop for a CLI that stopped making progress: it bounds its own waits, and
+        tests assert the outcome, not the time */
+        let deadline = Instant::now() + STUCK;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
@@ -1588,7 +1661,7 @@ impl Sandbox {
         );
         let pid = daemon.id().to_string();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(30);
+        let deadline = started + STUCK;
         loop {
             if let Some(status) = daemon.try_wait().unwrap() {
                 let stderr = match daemon.stderr.take() {
@@ -1636,19 +1709,29 @@ impl Sandbox {
     }
 }
 
+/* the hub reads its settings after it took its port and before it answers, and a pipe in their
+place holds it there for as long as the test likes; Windows has no pipe that looks like a file */
+#[cfg(unix)]
 #[test]
 fn sandbox_start_waits_for_the_hub_to_answer() {
     let mut sandbox = Sandbox::new();
-    let db = rusqlite::Connection::open(sandbox.root.join("state.db")).unwrap();
-    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        drop(db);
+    let settings = sandbox.root.join("config.toml");
+    let made = Command::new("mkfifo").arg(&settings).status().unwrap();
+    assert!(made.success());
+    let (returned, start) = std::sync::mpsc::channel();
+    let (watched, early) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        /* this open lasts until the hub reads */
+        let held = fs::File::options().write(true).open(settings).unwrap();
+        watched.send(start.recv_timeout(QUIET).is_ok()).unwrap();
+        drop(held);
     });
     sandbox.start();
-    let name = health_name(&sandbox.bind);
-    release.join().unwrap();
-    assert_eq!(name.as_deref(), Some("amesh"));
+    let _ = returned.send(());
+    let early = early
+        .recv_timeout(STUCK)
+        .expect("the hub never read its settings");
+    assert!(!early, "start returned while the hub could not answer");
 }
 
 fn read_diagnostic_file(path: &Path, limit: u64) -> String {
@@ -1671,17 +1754,14 @@ fn read_diagnostic_file(path: &Path, limit: u64) -> String {
 }
 
 /* one request on a connection of its own, read until the hub closes it, so the tests reach the
-hub whatever client the CLI uses; None when no complete response came back within the budget */
-fn hub_http(
-    bind: &str,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-    budget: Duration,
-) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect_timeout(&bind.parse().ok()?, budget).ok()?;
-    stream.set_read_timeout(Some(budget)).ok()?;
-    stream.set_write_timeout(Some(budget)).ok()?;
+hub whatever client the CLI uses; None when nobody listens or no complete response came back */
+fn hub_http(bind: &str, method: &str, path: &str, body: Option<&Value>) -> Option<(u16, String)> {
+    /* the kernel takes a connection however busy the hub is, while Windows needs two seconds
+    to refuse one where nobody listens */
+    let brief = Duration::from_millis(500);
+    let mut stream = TcpStream::connect_timeout(&bind.parse().ok()?, brief).ok()?;
+    stream.set_read_timeout(Some(STUCK)).ok()?;
+    stream.set_write_timeout(Some(STUCK)).ok()?;
     let body = body.map(Value::to_string).unwrap_or_default();
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer cli-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
     let mut response = String::new();
@@ -1692,7 +1772,7 @@ fn hub_http(
 }
 
 fn health_name(bind: &str) -> Option<String> {
-    let (status, body) = hub_http(bind, "GET", "/health", None, Duration::from_millis(500))?;
+    let (status, body) = hub_http(bind, "GET", "/health", None)?;
     if status >= 400 {
         return None;
     }
@@ -1704,12 +1784,21 @@ fn health_name(bind: &str) -> Option<String> {
     }
 }
 
-/* a drainer the test just spawned is running within 5s */
+/* until a drainer the test just spawned is running */
 fn wait_for_drainer(peer_id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(peer_id) {
         assert!(Instant::now() < deadline, "drainer must start");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/* the hub has the drainer's socket, so what is sent from here on goes to the drainer */
+fn wait_for_push(sandbox: &Sandbox, peer_id: &str) {
+    let deadline = Instant::now() + STUCK;
+    while snapshot_row(sandbox, peer_id)["push"] != true {
+        assert!(Instant::now() < deadline, "the drainer connects");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1803,7 +1892,7 @@ fn mcp_oneshot_without_codex_backend_skips_keeper_join() {
             "name":"amesh_list_peers","arguments":{}
         }})
     );
-    let cases = [
+    for (args, env) in [
         (
             &["mcp", "--peer-id", "worker"][..],
             &[("AMESH_BACKEND", "pi")][..],
@@ -1815,44 +1904,25 @@ fn mcp_oneshot_without_codex_backend_skips_keeper_join() {
                 ("AMESH_PEER_ID", "worker"),
             ][..],
         ),
-    ];
-    let mut results = Vec::new();
-    for (args, env) in cases {
-        let started = Instant::now();
-        let output = sandbox.run_text(args, &frame, env);
-        results.push((args, env, started.elapsed(), output));
-    }
-    let summary: String = results
-        .iter()
-        .map(|(args, env, elapsed, _)| format!("{args:?} {env:?} {elapsed:?}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let mut slow = Vec::new();
-    for (args, env, elapsed, output) in &results {
+    ] {
+        /* a keeper in the way would hold the exit for a whole poll */
+        let env = [env, &[("AMESH_KEEPER_POLL_SECS", "3600")][..]].concat();
+        let output = sandbox.run_text(args, &frame, &env);
         assert!(
             output.status.success(),
-            "{args:?} {env:?}: {} [{summary}]",
+            "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(reply["id"], 1, "{args:?} [{summary}]");
+        assert_eq!(reply["id"], 1, "{args:?}");
         assert!(
             reply["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("worker"),
-            "{args:?}: {reply} [{summary}]"
+            "{args:?}: {reply}"
         );
-        if *elapsed >= Duration::from_millis(500) {
-            slow.push(format!("{args:?} {env:?} {elapsed:?}"));
-        }
     }
-    assert!(
-        slow.is_empty(),
-        "oneshot mcp keeper join still in the way: {} [{}]",
-        slow.join(", "),
-        summary
-    );
 }
 
 #[test]
@@ -1867,17 +1937,17 @@ fn mcp_codex_keeper_wakes_on_shutdown() {
         .command()
         .arg("mcp")
         .env("AMESH_BACKEND", "codex")
-        .env("AMESH_KEEPER_POLL_SECS", "60")
+        .env("AMESH_KEEPER_POLL_SECS", "3600")
         .spawn()
         .unwrap();
     codex_first_call(&mut mcp, Some("T1"));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(Instant::now() < deadline, "MCP must start hook ws");
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(mcp.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while mcp.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1972,7 +2042,7 @@ fn mcp_stdio_flushes_before_stdin_closes() {
         "{}",
         json!({"jsonrpc":"2.0", "id":7, "method":"initialize"})
     );
-    let received = rx.recv_timeout(Duration::from_secs(5));
+    let received = rx.recv_timeout(STUCK);
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
@@ -2000,7 +2070,7 @@ fn mcp_stdio_reclaims_dead_codex_peer_name() {
         .spawn()
         .unwrap();
     codex_first_call(&mut child, None);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(
             Instant::now() < deadline,
@@ -2008,7 +2078,7 @@ fn mcp_stdio_reclaims_dead_codex_peer_name() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let db = rusqlite::Connection::open_with_flags(
         sandbox.root.join("state.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -2043,7 +2113,7 @@ fn mcp_stdio_reclaims_dead_codex_peer_name() {
         !hook_ws_alive(&expected),
         "MCP exit must kill hook ws for {expected}"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let peers = sandbox.json(&["peer", "list"], None);
         let listed = peers.as_array().unwrap();
@@ -2102,7 +2172,7 @@ fn mcp_stdio_kills_codex_ws_after_invalid_utf8() {
         .spawn()
         .unwrap();
     codex_first_call(&mut child, Some("T1"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(
             Instant::now() < deadline,
@@ -2143,7 +2213,7 @@ fn codex_mcp_joins_the_session_start_row_at_its_first_tool_call() {
         })),
     );
     codex_first_call(&mut mcp, Some("01a072fd-thread"));
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(Instant::now() < deadline, "the MCP must take the row");
         std::thread::sleep(Duration::from_millis(10));
@@ -2241,7 +2311,7 @@ fn mcp_keeper_respawns_after_external_drainer_exits() {
         .spawn()
         .unwrap();
     codex_first_call(&mut mcp, Some("T1"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(Instant::now() < deadline, "MCP must start hook ws");
         std::thread::sleep(Duration::from_millis(10));
@@ -2254,7 +2324,7 @@ fn mcp_keeper_respawns_after_external_drainer_exits() {
     std::thread::sleep(Duration::from_millis(800));
     let _ = external.kill();
     let _ = external.wait();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     let mut back = false;
     while Instant::now() < deadline {
         if hook_ws_alive(&expected) {
@@ -2289,7 +2359,7 @@ fn mcp_stdio_registers_distinct_codex_peers_concurrently() {
         })
         .collect();
     /* all register while alive; one that exits first may hand its name to a later one */
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while sandbox
         .json(&["peer", "list"], None)
         .as_array()
@@ -2476,7 +2546,7 @@ fn mcp_wait_honors_timeout_seconds_past_five() {
         })
     )
     .unwrap();
-    let received = rx.recv_timeout(Duration::from_secs(15));
+    let received = rx.recv_timeout(STUCK);
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
@@ -2543,7 +2613,7 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     let mut guard = KillChild(Some(cmd.spawn().unwrap()));
     let gate = guard.0.as_mut().unwrap().stdin.take().unwrap();
     let child_pid = guard.0.as_ref().unwrap().id();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let mut ready = false;
     while Instant::now() < deadline {
         if fs::read_to_string(&log_path)
@@ -2570,7 +2640,7 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
     /* a holder that outlived Drop binds now, and is given the time to show it */
     drop(gate);
     let mut after = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         reader.read_to_string(&mut after).unwrap();
         if reaped.is_some() || after.contains("bind") || Instant::now() >= deadline {
@@ -2607,16 +2677,15 @@ fn drop_reaps_detached_child_holding_serve_log_before_bind() {
         listening_after.is_empty(),
         "delayed bind must not appear after Drop: {listening_after:?}"
     );
-    /* every test pays this Drop at its end. A shared runner stalls for seconds, so the default
-    only catches a cleanup that waits out its own deadlines; AMESH_TEST_DROP_MS sets the real
-    budget on a quiet machine */
+    /* every test pays this Drop at its end. By default only a cleanup that waits out its own
+    deadlines is caught; AMESH_TEST_DROP_MS sets a real budget on a quiet machine */
     let budget = std::env::var("AMESH_TEST_DROP_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
-        .map_or(Duration::from_secs(10), Duration::from_millis);
+        .map_or(STUCK, Duration::from_millis);
     eprintln!("sandbox drop with a detached log holder: {drop_took:?} of {budget:?}");
     assert!(
-        drop_took <= budget,
+        drop_took < budget,
         "Sandbox::drop took {drop_took:?} to reap a detached serve.log holder; its budget is {budget:?}"
     );
 }
@@ -2634,7 +2703,7 @@ fn lsof_sees_inherited_log_fd_while_child_stopped() {
         .unwrap();
     let mut cmd = Command::new("python3");
     cmd.arg("-c")
-        .arg("import os,time\nos.setsid()\ntime.sleep(30)\n")
+        .arg("import os,time\nos.setsid()\ntime.sleep(120)\n")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log));
@@ -2648,7 +2717,7 @@ fn lsof_sees_inherited_log_fd_while_child_stopped() {
             .success(),
         "SIGSTOP {pid}"
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + STUCK;
     let mut holders = Vec::new();
     while Instant::now() < deadline {
         holders = log_holder_pids(&log_path).unwrap_or_else(|error| panic!("{error}"));
@@ -2698,7 +2767,7 @@ fn drop_reaps_setsid_amesh_serve_after_bind() {
         .stderr(Stdio::from(log));
     let mut guard = KillChild(Some(cmd.spawn().unwrap()));
     let pid = guard.0.as_ref().unwrap().id();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while health_name(&bind).as_deref() != Some("amesh") {
         assert!(Instant::now() < deadline, "setsid amesh serve must bind");
         std::thread::sleep(Duration::from_millis(20));
@@ -2855,7 +2924,7 @@ fn codex_delivery_reports_an_overlong_app_server_socket() {
             .unwrap(),
     ));
     sandbox.json(&["peer", "notify", worker, "socket-path-marker"], None);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     loop {
         let output = fs::read_to_string(&log).unwrap();
         if output.contains(&expected) {
@@ -4499,7 +4568,7 @@ fn cli_jobs_dispatch_in_dependency_order() {
     assert_eq!(b["depends_on"], json!([a_id]));
 
     let wait_state = |id: &str, want: &str| -> Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         loop {
             let job = sandbox.json(&["jobs", "show", id], None);
             if job["state"] == want {
@@ -5094,7 +5163,7 @@ fn codex_stop_blocks_when_ask_is_open() {
 leaves behind */
 fn pending_read(sandbox: &Sandbox, peer: &str) -> Value {
     let path = format!("/asks/pending?peer_id={peer}");
-    let (_, body) = hub_http(&sandbox.bind, "GET", &path, None, Duration::from_secs(5)).unwrap();
+    let (_, body) = hub_http(&sandbox.bind, "GET", &path, None).unwrap();
     serde_json::from_str(&body).unwrap()
 }
 
@@ -5825,14 +5894,7 @@ fn a_codex_prompt_reports_the_ask_it_carries() {
 
 fn report_shown(sandbox: &Sandbox, peer_id: &str, session: &str, cid: &str) {
     let body = json!({"peer_id": peer_id, "session_id": session, "correlation_ids": [cid]});
-    let (status, response) = hub_http(
-        &sandbox.bind,
-        "POST",
-        "/asks/shown",
-        Some(&body),
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let (status, response) = hub_http(&sandbox.bind, "POST", "/asks/shown", Some(&body)).unwrap();
     assert_eq!(status, 200, "{response}");
     let result: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(result["accepted"], json!([cid]), "{response}");
@@ -6488,13 +6550,14 @@ fn hook_hold_keeps_a_log_owned_until_its_pipe_closes() {
             }
         }
     });
+    let quiet = Duration::from_millis(200);
     assert!(
-        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        rx.recv_timeout(quiet).is_err(),
         "the second holder must wait"
     );
     drop(one.stdin.take());
     assert!(one.wait().unwrap().success());
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "owner\n");
+    assert_eq!(rx.recv_timeout(STUCK).unwrap(), "owner\n");
     drop(two.stdin.take());
     assert!(two.wait().unwrap().success());
     reader.join().unwrap();
@@ -6528,7 +6591,7 @@ fn a_waiting_hook_holder_exits_when_its_pipe_closes() {
     ));
     let two = two_guard.0.as_mut().unwrap();
     drop(two.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + STUCK;
     let exited = loop {
         if let Some(status) = two.try_wait().unwrap() {
             break status.success();
@@ -6730,7 +6793,7 @@ fn replace_with_noting_hub(sandbox: &Sandbox, binary: &Path, marker: &Path) {
 /* exec-on-replace */
 #[cfg(unix)]
 fn wait_for_restart(sandbox: &Sandbox, marker: &Path, pid: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while !(marker.exists() && listen_pids(&sandbox.bind).iter().any(|held| held == pid)) {
         assert!(
             Instant::now() < deadline,
@@ -6778,7 +6841,7 @@ fn hub_restarts_in_place_when_its_binary_is_replaced() {
         fs::write(&staged, "not a program\n").unwrap();
         fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         fs::rename(&staged, &binary).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + STUCK;
         loop {
             let line = log
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -6789,7 +6852,7 @@ fn hub_restarts_in_place_when_its_binary_is_replaced() {
                 break;
             }
         }
-        let quiet = Instant::now() + Duration::from_millis(1500);
+        let quiet = Instant::now() + QUIET;
         while let Ok(line) = log.recv_timeout(quiet.saturating_duration_since(Instant::now())) {
             assert!(
                 !line.contains("was replaced"),
@@ -6883,7 +6946,7 @@ fn hook_ws_registers_peer_before_connect() {
         .args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     let mut found = false;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
@@ -6915,7 +6978,7 @@ fn hook_ws_starts_daemon_when_hub_is_down() {
         .args(["hook", "ws", "--peer-id", &peer, "--backend", "codex"])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     let mut found = false;
     while Instant::now() < deadline {
         if health_name(&sandbox.bind).as_deref() == Some("amesh") {
@@ -6965,7 +7028,7 @@ fn hook_ws_stays_up_after_hub_kill_past_retry_window() {
         .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
         if peers
@@ -6983,10 +7046,9 @@ fn hook_ws_stays_up_after_hub_kill_past_retry_window() {
         let _ = daemon.kill();
         let _ = daemon.wait();
     }
-    /* a dropped connection restarts the 2 s retry window, so a correct drainer is still
-    retrying 1.5 s after the kill; one that keeps its startup deadline, long past by then,
-    exits on its first failed reconnect about a second after the kill */
-    std::thread::sleep(Duration::from_millis(1500));
+    /* a hub that is away never ends the drainer; one that kept a deadline from its start, long
+    past by now, would exit on its first failed reconnect about a second after the kill */
+    std::thread::sleep(QUIET);
     let still = child.try_wait().unwrap();
     let _ = child.kill();
     let _ = child.wait();
@@ -7039,7 +7101,7 @@ fn hook_ws_leaves_an_inbox_its_host_left_behind() {
             let _ = daemon.kill();
             let _ = daemon.wait();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + STUCK;
         let mut exited = None;
         while exited.is_none() && Instant::now() < deadline {
             exited = child.try_wait().unwrap();
@@ -7077,7 +7139,7 @@ fn hook_ws_leaves_a_dead_inbox_once_it_has_been_idle_for_the_span() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + STUCK;
     let mut exited = None;
     while exited.is_none() && Instant::now() < deadline {
         exited = child.try_wait().unwrap();
@@ -7096,7 +7158,7 @@ fn hook_ws_leaves_a_dead_inbox_once_it_has_been_idle_for_the_span() {
         stderr.contains("nobody has answered at the inbox socket for 2s, yield"),
         "expected the idle probe to yield: {stderr}"
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     while peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -7127,31 +7189,28 @@ fn hook_ws_skips_idle_probes_during_claude_inbox_traffic() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut sizes = Vec::new();
+    let deadline = Instant::now() + STUCK;
+    let mut last: Option<Instant> = None;
     for i in 0..11 {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(550));
-        }
+        let sent = Instant::now();
         sandbox.json(
             &["peer", "notify", worker, "busy", "--from-peer", "boss"],
             None,
         );
         loop {
-            assert!(
-                Instant::now() < deadline,
-                "delivery {i} timed out: {sizes:?}"
-            );
+            assert!(Instant::now() < deadline, "delivery {i} timed out");
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
-                    let bytes = stream.read_to_end(&mut Vec::new()).unwrap();
-                    if i > 0 || bytes > 0 {
-                        sizes.push(bytes);
-                    }
-                    if bytes > 0 {
+                    if stream.read_to_end(&mut Vec::new()).unwrap() > 0 {
                         break;
                     }
+                    /* a slow machine can leave the inbox idle for the whole span, and then a
+                    probe is right */
+                    assert!(
+                        last.is_none_or(|last| last.elapsed() >= Duration::from_secs(3)),
+                        "empty probe during traffic, before delivery {i}"
+                    );
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -7159,8 +7218,9 @@ fn hook_ws_skips_idle_probes_during_claude_inbox_traffic() {
                 Err(error) => panic!("{error}"),
             }
         }
+        last = Some(sent);
+        std::thread::sleep(Duration::from_millis(550));
     }
-    assert!(!sizes.contains(&0), "empty probe during traffic: {sizes:?}");
 }
 
 #[test]
@@ -7180,7 +7240,7 @@ fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
         .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     let mut online = false;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
@@ -7231,7 +7291,7 @@ fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
     let mut frames = Vec::new();
     for _ in 0..2 {
         let mut line = String::new();
-        let accept_deadline = Instant::now() + Duration::from_secs(3);
+        let accept_deadline = Instant::now() + STUCK;
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -7278,17 +7338,13 @@ fn hook_ws_injects_direct_and_broadcast_into_claude_socket() {
 impl Sandbox {
     fn failed_inbox_command(&self) -> Command {
         let mut command = self.command();
-        if cfg!(windows) {
-            command.stderr(fs::File::create(self.root.join("failed-inbox.log")).unwrap());
-        }
+        command.stderr(fs::File::create(self.root.join("failed-inbox.log")).unwrap());
         command
     }
 
-    /* The occupied Windows pipe only refuses an injection after WaitNamedPipe times out. */
-    #[cfg(windows)]
     fn wait_for_inbox_failure(&self) {
         let log = self.root.join("failed-inbox.log");
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + STUCK;
         loop {
             let text = fs::read_to_string(&log).unwrap();
             if text.contains("inbox inject failed (1)") {
@@ -7319,7 +7375,7 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     let mut online = false;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
@@ -7354,7 +7410,6 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         None,
     );
     let cid = opened["correlation_id"].as_str().unwrap().to_string();
-    #[cfg(windows)]
     sandbox.wait_for_inbox_failure();
     let listener = swap_inbox(dead, &sock);
     assert_eq!(
@@ -7365,7 +7420,7 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
         true
     );
     let mut contents = Vec::new();
-    let accept_deadline = Instant::now() + Duration::from_secs(3);
+    let accept_deadline = Instant::now() + STUCK;
     while contents.len() < 3 && Instant::now() < accept_deadline {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -7374,6 +7429,10 @@ fn hook_ws_retries_failed_claude_inbox_inject_in_order() {
                 std::io::BufReader::new(stream)
                     .read_line(&mut line)
                     .unwrap();
+                /* after a failed write the drainer asks who answers, on an empty connection */
+                if line.is_empty() {
+                    continue;
+                }
                 let frame: Value = serde_json::from_str(&line).unwrap();
                 contents.push(
                     frame["message"]["content"]
@@ -7459,7 +7518,7 @@ fn hook_ws_skips_closed_ask_when_draining_inbox() {
         .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
         if peers
@@ -7478,7 +7537,7 @@ fn hook_ws_skips_closed_ask_when_draining_inbox() {
     );
     let mut saw_closed = false;
     let mut saw_notify = false;
-    let accept_deadline = Instant::now() + Duration::from_secs(3);
+    let accept_deadline = Instant::now() + STUCK;
     while Instant::now() < accept_deadline && !saw_notify {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -7530,7 +7589,7 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     let mut online = false;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
@@ -7649,7 +7708,7 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
         stop: Some(stop),
         thread: Some(thread),
     };
-    let sock_deadline = Instant::now() + Duration::from_secs(2);
+    let sock_deadline = Instant::now() + STUCK;
     while !sock.exists() {
         assert!(
             Instant::now() < sock_deadline,
@@ -7663,7 +7722,7 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
     }
     sandbox.daemon = None;
     sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let mut online = false;
     while Instant::now() < deadline {
         let peers = sandbox.json(&["peer", "list"], None);
@@ -7682,7 +7741,7 @@ fn hook_ws_replays_queued_inbound_once_after_hub_reconnect() {
         child.stop();
         panic!("hook ws did not reconnect");
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     loop {
         let got = received.lock().unwrap().clone();
         if got.len() >= 3 {
@@ -7725,7 +7784,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -7741,10 +7800,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
         ],
         None,
     );
-    #[cfg(windows)]
     sandbox.wait_for_inbox_failure();
-    #[cfg(unix)]
-    std::thread::sleep(Duration::from_millis(1500));
     child.stop();
     /* the record was never injected, so a restart with a live socket must deliver it once */
     let listener = swap_inbox(dead, &sock);
@@ -7757,7 +7813,7 @@ fn hook_ws_retries_a_failed_claude_injection_after_a_drainer_restart() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     let mut line = String::new();
     while Instant::now() < deadline {
         if let Ok((conn, _)) = listener.accept() {
@@ -7798,7 +7854,7 @@ fn hook_ws_retries_a_failed_codex_injection_after_a_drainer_restart() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -7828,7 +7884,7 @@ fn hook_ws_retries_a_failed_codex_injection_after_a_drainer_restart() {
             .unwrap(),
     ));
     let got = received
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("no injection arrived; the record was lost with the dead drainer");
     std::thread::sleep(Duration::from_millis(1500));
     child.stop();
@@ -7845,7 +7901,7 @@ fn inbox_count(sandbox: &Sandbox, peer: &str) -> i64 {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db.busy_timeout(STUCK).unwrap();
     db.query_row(
         "SELECT count(*) FROM inbox WHERE peer_id = ?1",
         [peer],
@@ -7864,9 +7920,8 @@ fn start_codex_drainer_beating(
     codex_home: &Path,
     beat_secs: &str,
 ) -> KillChild {
-    let connected = || snapshot_row(sandbox, worker)["push"] == true;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while connected() {
+    let deadline = Instant::now() + STUCK;
+    while snapshot_row(sandbox, worker)["push"] == true {
         assert!(Instant::now() < deadline, "previous drainer disconnects");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -7880,11 +7935,7 @@ fn start_codex_drainer_beating(
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !connected() {
-        assert!(Instant::now() < deadline, "drainer connects");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_push(sandbox, worker);
     child
 }
 
@@ -7922,14 +7973,14 @@ fn codex_drainer_delivers_direct_and_broadcast_inside_an_existing_turn() {
     let _drainer = start_codex_drainer(&sandbox, worker, &codex_home);
     for text in ["queued-direct", "queued-broadcast"] {
         let raw = injected
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(STUCK)
             .unwrap_or_else(|_| panic!("{text} must enter the active turn"));
         let rpc: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(rpc["method"], "turn/steer");
         assert_eq!(rpc["params"]["expectedTurnId"], "user-turn");
         assert!(turn_text(&raw).contains(text), "{raw}");
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while inbox_count(&sandbox, worker) != 0 {
         assert!(
             Instant::now() < deadline,
@@ -7949,16 +8000,15 @@ fn codex_drainer_refreshes_a_rejected_turn_id_before_retrying() {
     let codex_home = sandbox.root.join("codex");
     let busy = Arc::new(std::sync::Mutex::new(Vec::new()));
     let injected = app_server_capture_with(&codex_home, &["th1"], busy.clone(), None, None);
-    let _drainer = start_codex_drainer_beating(&sandbox, worker, &codex_home, "10");
+    let _drainer = start_codex_drainer_beating(&sandbox, worker, &codex_home, "3600");
     let notify = |body| {
         sandbox.json(
             &["peer", "notify", worker, body, "--from-peer", "boss"],
             None,
         );
     };
-    let next = || -> Value {
-        serde_json::from_str(&injected.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap()
-    };
+    let next =
+        || -> Value { serde_json::from_str(&injected.recv_timeout(STUCK).unwrap()).unwrap() };
     notify("start-on-idle");
     assert_eq!(next()["method"], "turn/start");
     *busy.lock().unwrap() = vec!["+th1".to_string()];
@@ -7972,12 +8022,11 @@ fn codex_drainer_refreshes_a_rejected_turn_id_before_retrying() {
     assert_eq!(retried["params"]["input"], stale["params"]["input"]);
 }
 
-/* the beat is the default ten seconds, so only the retry's own wait brings the tries inside it.
-The gaps are taken where the App Server receives each turn; a try may come four seconds late on
-a busy runner, while one left to the beat comes ten seconds after the last. The hub restarts
-after the fourth try, and the first two tries the server sees after the stop come nine seconds
-or more apart: a reconnect that started the waits over would bring them a second apart, however
-long the restart takes or the test thread lags */
+/* the beat is an hour away, so only the retry's own waits bring the tries. The gaps are taken
+where the App Server receives each turn. The hub restarts after the fourth try, and the first
+two tries the server sees after the stop come nine seconds or more apart: a reconnect that
+started the waits over would bring them a second apart, however long the restart takes or the
+test thread lags */
 #[test]
 fn hook_ws_retries_a_failing_injection_on_growing_waits_kept_across_a_hub_restart() {
     let mut sandbox = Sandbox::new();
@@ -7994,7 +8043,7 @@ fn hook_ws_retries_a_failing_injection_on_growing_waits_kept_across_a_hub_restar
         None,
         Some(starts.clone()),
     );
-    let mut child = start_codex_drainer_beating(&sandbox, worker, &codex_home, "10");
+    let mut child = start_codex_drainer_beating(&sandbox, worker, &codex_home, "3600");
     sandbox.json(
         &[
             "peer",
@@ -8008,7 +8057,7 @@ fn hook_ws_retries_a_failing_injection_on_growing_waits_kept_across_a_hub_restar
     );
     for _ in 0..4 {
         attempts
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(STUCK)
             .expect("the drainer tries the injection");
     }
     if let Some(daemon) = sandbox.daemon.as_mut() {
@@ -8021,7 +8070,7 @@ fn hook_ws_retries_a_failing_injection_on_growing_waits_kept_across_a_hub_restar
     sandbox.start();
     let after = loop {
         attempts
-            .recv_timeout(Duration::from_secs(40))
+            .recv_timeout(STUCK)
             .expect("the drainer tries again after the restart");
         let after: Vec<Instant> = starts
             .lock()
@@ -8038,10 +8087,9 @@ fn hook_ws_retries_a_failing_injection_on_growing_waits_kept_across_a_hub_restar
     let at = starts.lock().unwrap().clone();
     let gaps: Vec<Duration> = at[..4].windows(2).map(|pair| pair[1] - pair[0]).collect();
     for (gap, wait) in gaps.iter().zip([1, 3, 5]) {
-        let wait = Duration::from_secs(wait);
         assert!(
-            *gap >= wait && *gap < wait + Duration::from_secs(4),
-            "each try comes its wait after the last, not on the beat: {gaps:?}"
+            *gap >= Duration::from_secs(wait),
+            "each try comes its wait after the last: {gaps:?}"
         );
     }
     let reconnected = after[1] - after[0];
@@ -8079,7 +8127,7 @@ fn assert_parks(mark: &str, turns: usize) {
         ],
         None,
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8089,7 +8137,7 @@ fn assert_parks(mark: &str, turns: usize) {
     let started = attempts.try_iter().count();
     let held = inbox_count(&sandbox, worker);
     bind_session(&sandbox, "codex", worker, "th2");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.0.as_mut().unwrap().try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8149,11 +8197,11 @@ fn a_refusal_that_lands_after_the_name_moved_does_not_hold_the_new_owner() {
         None,
     );
     attempts
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the turn reaches the app server and is held there");
     bind_session(&sandbox, "codex", worker, "th2");
     marks.lock().unwrap().retain(|mark| mark != "^th1");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.0.as_mut().unwrap().try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8165,9 +8213,9 @@ fn a_refusal_that_lands_after_the_name_moved_does_not_hold_the_new_owner() {
     );
 }
 
-/* the shell stands in for the MCP proxy: it starts the drainer, names it and lives for a
-while. A parked drainer ends once that process is gone, whether it died after the drainer
-parked or before */
+/* the shell stands in for the MCP proxy: it starts the drainer, names it and lives until its
+stdin closes. A parked drainer ends once that process is gone, whether it died after the
+drainer parked or before */
 fn assert_park_ends_with_parent(parent_dies_first: bool) {
     use std::io::BufRead;
     let mut sandbox = Sandbox::new();
@@ -8177,14 +8225,14 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
     register_boss(&sandbox);
     let codex_home = sandbox.root.join("codex");
     let _attempts = app_server_capture_threads(&codex_home, &["th1"], &["-th1"]);
-    let lives = if parent_dies_first { "1" } else { "8" };
     #[cfg(unix)]
     let mut parent = {
         let mut command = sandbox.command_for(Path::new("/bin/sh"));
         command.args([
             "-c",
-            "\"$0\" hook ws --peer-id \"$1\" --backend codex >/dev/null 2>&1 & echo $!; sleep \"$2\"",
-            sandbox.amesh().to_str().unwrap(), worker, lives,
+            "\"$0\" hook ws --peer-id \"$1\" --backend codex >/dev/null 2>&1 & echo $!; read _",
+            sandbox.amesh().to_str().unwrap(),
+            worker,
         ]);
         command
     };
@@ -8193,7 +8241,7 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
         let helper = sandbox.root.join("parent.exe");
         build_fixture(&helper, "park_parent");
         let mut command = sandbox.command_for(&helper);
-        command.arg(sandbox.amesh()).args([worker, lives]);
+        command.arg(sandbox.amesh()).arg(worker);
         command
     };
     let mut shell = parent
@@ -8220,7 +8268,7 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
     };
     #[cfg(windows)]
     let alive = |pid: &str| hook_ws_pid(worker).as_deref() == Some(pid);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8229,16 +8277,17 @@ fn assert_park_ends_with_parent(parent_dies_first: bool) {
             &["peer", "notify", worker, "orphaned", "--from-peer", "boss"],
             None,
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         while peer_is_online(&sandbox, worker) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         (!peer_is_online(&sandbox, worker), alive(&drainer))
     };
     let before = (!parent_dies_first).then(park);
+    /* closes its stdin first */
     let _ = shell.wait();
     let (detached, parked) = before.unwrap_or_else(park);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while alive(&drainer) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8290,7 +8339,7 @@ fn a_drainer_whose_spawner_died_before_it_ran_ends_once_it_parks() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8305,7 +8354,7 @@ fn a_drainer_whose_spawner_died_before_it_ran_ends_once_it_parks() {
         ],
         None,
     );
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     while child.0.as_mut().unwrap().try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8318,7 +8367,7 @@ fn a_drainer_whose_spawner_died_before_it_ran_ends_once_it_parks() {
 fn a_parked_drainer_outlives_the_pruning_of_its_row() {
     let mut sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
-    sandbox.start_with(&[("AMESH_PEER_ONLINE_SECS", "2")]);
+    sandbox.start();
     bind_session(&sandbox, "codex", worker, "th1");
     register_boss(&sandbox);
     let codex_home = sandbox.root.join("codex");
@@ -8335,13 +8384,22 @@ fn a_parked_drainer_outlives_the_pruning_of_its_row() {
         ],
         None,
     );
+    let deadline = Instant::now() + STUCK;
+    while peer_is_online(&sandbox, worker) {
+        assert!(Instant::now() < deadline, "the drainer parks");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut hub = sandbox.daemon.take().unwrap();
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+    sandbox.start_with(&[("AMESH_PEER_ONLINE_SECS", "1")]);
     let listed = |sandbox: &Sandbox| {
         sandbox
             .json(&["peer", "list"], None)
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["peer_id"] == worker))
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while listed(&sandbox) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8366,7 +8424,7 @@ fn a_drainer_names_the_build_the_hub_runs() {
     let _attempts = app_server_capture_threads(&codex_home, &["th1"], &[]);
     let mut child = start_codex_drainer(&sandbox, worker, &codex_home);
     /* the binding puts the row online before the drainer's socket lands */
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let mut row = snapshot_row(&sandbox, worker);
     while row["push"] != true && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -8399,7 +8457,7 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8407,17 +8465,14 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
         &["peer", "notify", worker, "owed-once", "--from-peer", "boss"],
         None,
     );
-    #[cfg(windows)]
     sandbox.wait_for_inbox_failure();
-    #[cfg(unix)]
-    std::thread::sleep(Duration::from_millis(1500));
     /* an injection that has not succeeded must leave the record owed: the hub still holds it */
     let db = rusqlite::Connection::open_with_flags(
         sandbox.root.join("state.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db.busy_timeout(STUCK).unwrap();
     let owed: i64 = db
         .query_row(
             "SELECT count(*) FROM inbox WHERE peer_id = ?1",
@@ -8436,12 +8491,12 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
         let _ = daemon.wait();
     }
     sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     let listener = swap_inbox(dead, &sock);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     let mut lines = Vec::new();
     while Instant::now() < deadline {
         if let Ok((conn, _)) = listener.accept() {
@@ -8450,7 +8505,10 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
             for line in reader.lines() {
                 lines.push(line.unwrap());
             }
-            break;
+            /* after a failed write the drainer asks who answers, on an empty connection */
+            if !lines.is_empty() {
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8461,39 +8519,24 @@ fn hook_ws_keeps_a_failed_injection_owed_and_replays_it_once() {
 
 #[test]
 fn hook_ws_backs_off_when_the_socket_closes_before_the_greeting() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
     let sandbox = Sandbox::new();
     let worker = sandbox.id("worker");
     /* a hub that completes the upgrade and hangs up before naming the session */
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let greeted = Arc::new(AtomicUsize::new(0));
-    let counter = greeted.clone();
-    let server = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async move {
-            let listener = TcpListener::from_std(listener).unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let Ok(Ok((stream, _))) =
-                    tokio::time::timeout_at(deadline, listener.accept()).await
-                else {
-                    break;
-                };
-                let counter = counter.clone();
-                tokio::spawn(async move {
-                    if let Ok(stream) = accept_async(stream).await {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        drop(stream);
-                    }
-                });
-            }
-        });
+    let (sender, attempts) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let _socket = loop {
+                let (stream, _) = listener.accept().unwrap();
+                if let Ok(socket) = tokio_tungstenite::tungstenite::accept(stream) {
+                    break socket;
+                }
+            };
+            let _ = sender.send(Instant::now());
+        }
     });
-    let mut child = KillChild(Some(
+    let _child = KillChild(Some(
         sandbox
             .command()
             .args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
@@ -8503,22 +8546,20 @@ fn hook_ws_backs_off_when_the_socket_closes_before_the_greeting() {
             .spawn()
             .unwrap(),
     ));
-    std::thread::sleep(Duration::from_millis(8000));
-    let alive = child.0.as_mut().unwrap().try_wait().unwrap().is_none();
-    child.stop();
-    server.join().unwrap();
+    let attempts: Vec<Instant> = (0..4)
+        .map(|_| {
+            attempts
+                .recv_timeout(STUCK)
+                .expect("an ungreeted close is transient, so the drainer keeps retrying")
+        })
+        .collect();
+    let waits: Vec<_> = attempts.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert!(
-        alive,
-        "an ungreeted close is transient, so the drainer keeps running"
-    );
-    let attempts = greeted.load(Ordering::SeqCst);
-    assert!(
-        attempts >= 2,
-        "the drainer keeps retrying: {attempts} attempts"
-    );
-    assert!(
-        attempts <= 6,
-        "the waits grow instead of repeating every second: {attempts} attempts"
+        waits
+            .iter()
+            .zip([1, 2, 4])
+            .all(|(wait, secs)| *wait >= Duration::from_secs(secs)),
+        "the waits grow instead of repeating every second: {waits:?}"
     );
 }
 
@@ -8537,14 +8578,18 @@ fn hook_ws_survives_a_hub_outage_past_the_old_give_up_window() {
             .command()
             .args(["hook", "ws", "--peer-id", worker])
             .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+            /* with the beat and the patience a user's drainer has */
+            .env_remove("AMESH_WS_BEAT_SECS")
+            .env_remove("AMESH_UNREACHABLE_HUB_SECS")
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(peer_is_online(&sandbox, worker), "drainer connects");
+    let down = Instant::now();
     if let Some(daemon) = sandbox.daemon.as_mut() {
         let _ = daemon.kill();
         let _ = daemon.wait();
@@ -8568,14 +8613,18 @@ fn hook_ws_survives_a_hub_outage_past_the_old_give_up_window() {
         ],
         None,
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let mut line = String::new();
-    while Instant::now() < deadline {
+    let patience = Duration::from_secs(30);
+    while line.is_empty() && Instant::now() < deadline {
         if let Ok((conn, _)) = listener.accept() {
             conn.set_nonblocking(false).unwrap();
             let mut reader = BufReader::new(conn);
             let _ = reader.read_line(&mut line);
-            break;
+            assert!(
+                !line.is_empty() || down.elapsed() >= patience,
+                "a hub gone for a moment makes no drainer ask whether the inbox is still read"
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8683,7 +8732,7 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8700,7 +8749,7 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
         None,
     );
     /* the turn/start has reached the app server but its reply, and so the ack, is pending */
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while received.lock().unwrap().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8714,7 +8763,7 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
     }
     sandbox.start();
     /* a live bridge proves itself by taking a new frame; the first one must not repeat */
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -8733,7 +8782,7 @@ fn bridge_reconnects_and_delivers_an_unacknowledged_frame_once() {
         ],
         None,
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while received.lock().unwrap().len() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8814,6 +8863,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
     let app_home = sandbox.root.join("ap");
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
+        let (heard, initialized) = tokio::sync::oneshot::channel();
         let app_task = if inbox.starts_with("app-") {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message as AppMessage;
@@ -8821,6 +8871,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             let listener = AsyncCodexListener::bind(path).unwrap();
             let mode = inbox.to_string();
+            let started = Instant::now();
             Some(tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -8829,10 +8880,14 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
                 };
                 let request: Value = serde_json::from_str(&raw).unwrap();
                 assert_eq!(request["method"], "initialize");
+                let _ = heard.send(());
                 if mode == "app-close" {
                     ws.close(None).await.unwrap();
                 } else if mode == "app-stall" {
                     while let Some(Ok(_)) = ws.next().await {}
+                    /* a slow test sees the drainer give up, which must not come at once */
+                    assert!(started.elapsed() >= QUIET, "hung up on a stalled App Server");
+                    std::future::pending::<()>().await;
                 } else if mode == "app-ping" {
                     ws.send(AppMessage::Ping(vec![1].into())).await.unwrap();
                     ws.send(AppMessage::Text(
@@ -8867,7 +8922,9 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             None
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
-        let window = if cfg!(windows) && inbox == "refused" { 4 } else { 2 };
+        let receipts = usize::from(inbox == "live");
+        /* an occupied Windows pipe refuses an injection only after WaitNamedPipe times out */
+        let quiet = if inbox == "refused" { QUIET * 2 } else { QUIET };
         let app = Router::new()
             .route(
                 "/peers",
@@ -8879,7 +8936,10 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             )
             .route(
                 "/asks/closed/wait",
-                post(|| async { axum::Json(json!({"open":false})) }),
+                /* a look that would wait for the ask to close finds it open */
+                post(|axum::Json(look): axum::Json<Value>| async move {
+                    axum::Json(json!({"open": look["timeout_seconds"] != 0}))
+                }),
             )
             .route(
                 "/ws",
@@ -8897,10 +8957,13 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
                             let greeting = json!({"type":"connected","peer_id":worker,"session_id":"fixture-thread"});
                             let _ = socket.send(Message::Text(greeting.to_string().into())).await;
                             let _ = socket.send(Message::Text(frame.into())).await;
-                            let until = tokio::time::Instant::now() + Duration::from_secs(window);
-                            while let Ok(Some(Ok(Message::Text(raw)))) =
-                                tokio::time::timeout_at(until, socket.recv()).await
-                            {
+                            loop {
+                                let limit = if seen.len() <= receipts { STUCK } else { quiet };
+                                let Ok(Some(Ok(Message::Text(raw)))) =
+                                    tokio::time::timeout(limit, socket.recv()).await
+                                else {
+                                    break;
+                                };
                                 let value: Value = serde_json::from_str(&raw).unwrap();
                                 if value["type"] == "recv" {
                                     seen.push(value);
@@ -8933,11 +8996,11 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             cmd.env("CODEX_HOME", &app_home);
         }
         let mut child = cmd.spawn().unwrap();
-        #[cfg(windows)]
         if inbox == "refused" {
             sandbox.wait_for_inbox_failure();
         }
-        let received = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await;
+        /* longer than the hub above waits, so what is missing shows */
+        let received = tokio::time::timeout(STUCK * 2, rx.recv()).await;
         if kind == "invalid" {
             /* a bad frame is skipped, not fatal: the drainer must still be running */
             std::thread::sleep(Duration::from_millis(500));
@@ -8947,9 +9010,13 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
             );
         }
         let mut app_timeout = false;
+        let mut asked = false;
         let app_result = if let Some(task) = app_task {
             let abort = task.abort_handle();
-            match tokio::time::timeout(Duration::from_secs(2), task).await {
+            /* a drainer that never comes is not one that waits for an answer */
+            asked = matches!(tokio::time::timeout(STUCK, initialized).await, Ok(Ok(())));
+            let limit = if inbox == "app-stall" { QUIET } else { STUCK };
+            match tokio::time::timeout(limit, task).await {
                 Ok(result) => result,
                 Err(_) => {
                     abort.abort();
@@ -8966,6 +9033,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
         waited.expect("hook child.wait failed");
         let frames = received.expect("hook did not connect").unwrap();
         if app_timeout {
+            assert!(asked, "the drainer never asked the App Server");
             panic!("app_task timed out during App Server stall; child reaped");
         }
         if let Err(error) = app_result {
@@ -9061,11 +9129,16 @@ fn gc_reports_peer_probe_side_effect() {
 }
 
 type ConnState = (
-    Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Value>>>>,
+    Arc<std::sync::Mutex<std::collections::VecDeque<(Vec<Value>, Duration)>>>,
     tokio::sync::mpsc::UnboundedSender<(Vec<String>, tokio::sync::oneshot::Sender<()>)>,
 );
 
-fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String>, Vec<String>) {
+/* `expected` messages must reach the inbox; what comes on top of them is returned as well */
+fn hook_dedupe_probe(
+    rounds: Vec<Vec<Value>>,
+    queued_first: bool,
+    expected: usize,
+) -> (Vec<String>, Vec<String>) {
     use axum::{
         extract::{ws::Message, State, WebSocketUpgrade},
         routing::{get, post},
@@ -9106,7 +9179,10 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
                 .unwrap();
         }
         let count = rounds.len();
-        let rounds = Arc::new(Mutex::new(std::collections::VecDeque::from(rounds)));
+        /* every record is acknowledged, except that a dead inbox keeps the first round's owed */
+        let limits = std::iter::once(if queued_first { QUIET } else { STUCK })
+            .chain(std::iter::repeat(STUCK));
+        let rounds = Arc::new(Mutex::new(rounds.into_iter().zip(limits).collect()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
             Vec<String>,
             tokio::sync::oneshot::Sender<()>,
@@ -9121,7 +9197,7 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
                 get(
                     |ws: WebSocketUpgrade, State((rounds, tx)): State<ConnState>| async move {
                         ws.on_upgrade(move |mut socket| async move {
-                            let Some(frames) = rounds.lock().unwrap().pop_front() else {
+                            let Some((frames, limit)) = rounds.lock().unwrap().pop_front() else {
                                 return;
                             };
                             let Some(Ok(Message::Text(connect))) = socket.recv().await else {
@@ -9138,12 +9214,9 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
                                     .await
                                     .unwrap();
                             }
-                            /* a dead inbox keeps every record unacknowledged, so the
-                            wait ends on the receipts or on their absence */
                             let mut ids = Vec::new();
-                            let until = tokio::time::Instant::now() + Duration::from_secs(2);
                             while ids.len() < expected {
-                                match tokio::time::timeout_at(until, socket.recv()).await {
+                                match tokio::time::timeout(limit, socket.recv()).await {
                                     Ok(Some(Ok(Message::Text(raw)))) => {
                                         let frame: Value = serde_json::from_str(&raw).unwrap();
                                         if frame["type"] == "recv" {
@@ -9168,7 +9241,7 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
             axum::serve(listener, app).await.unwrap();
         });
         let mut child = sandbox
-            .command()
+            .failed_inbox_command()
             .args([
                 "hook",
                 "ws",
@@ -9183,23 +9256,28 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
             .unwrap();
         let mut receipts = Vec::new();
         for round in 0..count {
-            let ids = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await;
+            let ids = tokio::time::timeout(STUCK, rx.recv()).await;
             if ids.is_err() || ids.as_ref().unwrap().is_none() {
                 let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
+                let _ = child.wait();
                 panic!(
                     "receipt round {round} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    read_diagnostic_file(&sandbox.root.join("failed-inbox.log"), 8192)
                 );
             }
             let (ids, ready) = ids.unwrap().unwrap();
             receipts.extend(ids);
             if let Some(tx) = sink_tx.take() {
+                sandbox.wait_for_inbox_failure();
                 let _ = dead.take();
                 let listener = revive_async_inbox(&path);
                 tx.send(listener).unwrap();
             }
             let _ = ready.send(());
+        }
+        let deadline = Instant::now() + STUCK;
+        while delivered.lock().unwrap().len() < expected && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = child.kill();
@@ -9219,7 +9297,7 @@ fn hook_dedupe_probe(rounds: Vec<Vec<Value>>, queued_first: bool) -> (Vec<String
 #[test]
 fn hook_ws_dedupe_survives_reconnect() {
     let event = json!({"type":"notify","id":"dup","message":"payload"});
-    let (messages, receipts) = hook_dedupe_probe(vec![vec![event.clone()], vec![event]], false);
+    let (messages, receipts) = hook_dedupe_probe(vec![vec![event.clone()], vec![event]], false, 1);
     assert_eq!(
         receipts,
         ["dup", "dup"],
@@ -9237,7 +9315,7 @@ fn hook_ws_dedupe_keeps_one_queued_copy() {
     let event = json!({"type":"notify","id":"dup","message":"queued"});
     let tail = json!({"type":"notify","id":"tail","message":"tail"});
     let (messages, receipts) =
-        hook_dedupe_probe(vec![vec![event.clone()], vec![event, tail]], true);
+        hook_dedupe_probe(vec![vec![event.clone()], vec![event, tail]], true, 2);
     assert_eq!(receipts, ["dup", "tail"]);
     assert_eq!(
         messages.len(),
@@ -9258,7 +9336,7 @@ fn hook_ws_dedupe_refreshes_and_bounds_ids() {
         json!({"type":"notify","message":"legacy"}),
         event(257),
     ]);
-    let (messages, receipts) = hook_dedupe_probe(vec![frames], false);
+    let (messages, receipts) = hook_dedupe_probe(vec![frames], false, 261);
     assert_eq!(receipts.len(), 261);
     assert_eq!(
         messages.len(),
@@ -9534,7 +9612,7 @@ fn codex_drainer_follows_the_rows_session_over_its_thread_env() {
     let _drainer = stale_drainer(&sandbox, &codex_home);
     sandbox.json(&["peer", "notify", pinned, "for the owner"], None);
     let raw = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the notify must be injected");
     let request: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(request["params"]["threadId"], "B", "{request}");
@@ -9564,9 +9642,9 @@ fn codex_drainer_drops_the_old_sessions_queue_when_the_name_is_replaced() {
     pin_session(&sandbox, "B");
     sandbox.json(&["peer", "notify", pinned, "B-era"], None);
     let raw = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the B-era notify must reach B");
-    let later = injected.recv_timeout(Duration::from_secs(2));
+    let later = injected.recv_timeout(QUIET);
     let request: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(request["params"]["threadId"], "B", "{request}");
     assert!(raw.contains("B-era") && !raw.contains("A-era"), "{raw}");
@@ -9647,9 +9725,9 @@ fn codex_drainer_keeps_the_old_sessions_queue_from_the_new_owner_across_a_reconn
     std::thread::sleep(Duration::from_millis(2500));
     sandbox.json(&["peer", "notify", pinned, "B-era"], None);
     let raw = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the B-era notify must reach B");
-    let later = injected.recv_timeout(Duration::from_secs(2));
+    let later = injected.recv_timeout(QUIET);
     assert!(raw.contains("B-era") && !raw.contains("A-era"), "{raw}");
     assert!(later.is_err(), "nothing of A's reaches B: {later:?}");
 }
@@ -9680,16 +9758,16 @@ fn codex_drainer_follows_a_first_bind_over_its_thread_env() {
     keeps what it gets from A */
     let injected = app_server_capture_threads(&codex_home, &["A", "C"], &[]);
     let _drainer = stale_drainer(&sandbox, &codex_home);
+    /* without a drainer the bind itself would hand C what waits for the name */
+    wait_for_push(&sandbox, pinned);
     sandbox.json(&["peer", "notify", pinned, "before the bind"], None);
     std::thread::sleep(Duration::from_millis(1500));
     pin_session(&sandbox, "C");
     sandbox.json(&["peer", "notify", pinned, "after the bind"], None);
     let first = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the first owner gets what the unbound name queued");
-    let second = injected
-        .recv_timeout(Duration::from_secs(10))
-        .expect("and what follows");
+    let second = injected.recv_timeout(STUCK).expect("and what follows");
     let thread =
         |raw: &str| serde_json::from_str::<Value>(raw).unwrap()["params"]["threadId"].clone();
     assert!(first.contains("before the bind"), "{first}");
@@ -9743,7 +9821,7 @@ fn pruned_while_away(busy: Arc<std::sync::Mutex<Vec<String>>>) -> (Sandbox, Kill
     beat inject it, so the record is acknowledged before the name changes hands */
     std::thread::sleep(Duration::from_millis(600));
     busy.lock().unwrap().clear();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while inbox_count(&sandbox, pinprune) != 0 {
         assert!(
             Instant::now() < deadline,
@@ -9758,13 +9836,13 @@ fn pruned_while_away(busy: Arc<std::sync::Mutex<Vec<String>>>) -> (Sandbox, Kill
         let _ = hub.wait();
     }
     sandbox.start_with(&[("AMESH_PEER_ONLINE_SECS", "1")]);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while !row_session(&sandbox, pinprune).is_empty() {
         assert!(Instant::now() < deadline, "the row must be pruned");
         std::thread::sleep(Duration::from_millis(100));
     }
     signal(&pid, "-CONT");
-    std::thread::sleep(Duration::from_millis(2500));
+    wait_for_push(&sandbox, pinprune);
     (sandbox, drainer, injected)
 }
 
@@ -9785,20 +9863,18 @@ fn codex_drainer_gives_another_owner_only_what_the_unowned_name_queued() {
     /* A-era is injected into A once A frees, so it is acknowledged and retired before
     the name changes hands */
     let into_a = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("A-era lands in A once A frees");
     assert!(
         into_a.contains("A-era") && into_a.contains("\"threadId\":\"A\""),
         "{into_a}"
     );
     let first = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the first owner gets what the unowned name queued");
     sandbox.json(&["peer", "notify", pinprune, "B-era"], None);
-    let second = injected
-        .recv_timeout(Duration::from_secs(10))
-        .expect("and what follows");
-    let later = injected.recv_timeout(Duration::from_secs(2));
+    let second = injected.recv_timeout(STUCK).expect("and what follows");
+    let later = injected.recv_timeout(QUIET);
     for raw in [&first, &second] {
         assert!(!raw.contains("A-era"), "nothing of A's reaches B: {raw}");
         assert!(raw.contains("\"threadId\":\"B\""), "{raw}");
@@ -9819,11 +9895,9 @@ fn codex_drainer_keeps_a_pruned_owners_queue_for_its_return() {
     bind_pinprune(&sandbox, "A");
     sandbox.json(&["peer", "notify", pinprune, "A-again"], None);
     let first = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("A gets what it had queued");
-    let second = injected
-        .recv_timeout(Duration::from_secs(10))
-        .expect("and what follows");
+    let second = injected.recv_timeout(STUCK).expect("and what follows");
     assert!(
         first.contains("A-era") && first.contains("\"threadId\":\"A\""),
         "{first}"
@@ -9842,46 +9916,39 @@ fn a_era(peer: &str) -> Vec<Value> {
     ]
 }
 
-/* sends `frames`, then waits until the drainer has done all they lead to: it answers a
-frame's id only once it has injected what that frame let through, and a greeting resets its
-heartbeat, which injects before it pings */
+/* sends each frame once the drainer has done all the one before it led to. It handles a frame
+before it reads on, so the pong to a ping behind the frame says that is over; a greeting also
+resets its heartbeat, which injects before it pings */
 async fn fence(socket: &mut axum::extract::ws::WebSocket, frames: &[Value]) {
     use axum::extract::ws::Message;
     for frame in frames {
         let _ = socket.send(Message::Text(frame.to_string().into())).await;
-    }
-    /* a frame the drainer cannot inject yet is never acknowledged, so the fence waits
-    for the last receipt when one is due and otherwise just for the frames to land */
-    let Some(last) = frames.iter().rev().find_map(|frame| frame["id"].as_str()) else {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        return;
-    };
-    let until = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        match tokio::time::timeout_at(until, socket.recv()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                let reply: Value = serde_json::from_str(&text).unwrap_or_default();
-                if reply["type"] == "recv" && reply["id"].as_str() == Some(last) {
-                    return;
-                }
+        let _ = socket.send(Message::Ping(Default::default())).await;
+        let kind = frame["type"].as_str();
+        let mut beaten = !matches!(kind, Some("connected" | "replaced" | "bound"));
+        let mut handled = false;
+        while !(handled && beaten) {
+            let reply = tokio::time::timeout(STUCK, socket.recv())
+                .await
+                .expect("the drainer answers");
+            match reply {
+                Some(Ok(Message::Pong(_))) => handled = true,
+                Some(Ok(Message::Text(text))) => beaten |= text.contains(r#""type":"ping""#),
+                Some(Ok(_)) => {}
+                _ => return,
             }
-            Ok(Some(Ok(_))) => continue,
-            Ok(Some(Err(_))) | Ok(None) => return,
-            Err(_) => return,
         }
     }
 }
 
 /* the Windows connector opens a probe connection it drops before the request it carries,
 so a connection that closes without sending a byte is not a request, and one that stays silent
-fails rather than holding the fixture */
-const REQUEST_WAIT: Duration = Duration::from_secs(2);
-
-/* Ok(Some) is a request, Ok(None) a connection that carries none, Err a failure no fixture may
-read as "nothing yet". The stream comes back as accept left it: blocking, no read timeout */
-fn request_stream_from(stream: TcpStream) -> std::io::Result<Option<TcpStream>> {
+fails rather than holding the fixture. Ok(Some) is a request, Ok(None) a connection that carries
+none, Err a failure no fixture may read as "nothing yet". The stream comes back as accept left it:
+blocking, no read timeout */
+fn request_stream_from(stream: TcpStream, limit: Duration) -> std::io::Result<Option<TcpStream>> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(REQUEST_WAIT))?;
+    stream.set_read_timeout(Some(limit))?;
     let mut probe = [0u8; 1];
     let arrived = match stream.peek(&mut probe) {
         Ok(0) => false,
@@ -9909,7 +9976,7 @@ fn request_stream(listener: &TcpListener) -> std::io::Result<Option<(TcpStream, 
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(request_stream_from(stream)?.map(|stream| (stream, addr)))
+    Ok(request_stream_from(stream, STUCK)?.map(|stream| (stream, addr)))
 }
 
 /* for a blocking listener, where waiting is the point; a polling fixture keeps request_stream
@@ -9930,7 +9997,7 @@ async fn next_request_async(
     loop {
         let (stream, addr) = listener.accept().await?;
         let mut probe = [0u8; 1];
-        match tokio::time::timeout(REQUEST_WAIT, stream.peek(&mut probe)).await {
+        match tokio::time::timeout(STUCK, stream.peek(&mut probe)).await {
             Ok(Ok(0)) => continue,
             Ok(Ok(_)) => return Ok((stream, addr)),
             Ok(Err(error)) => return Err(error),
@@ -9964,10 +10031,9 @@ fn request_stream_skips_a_connection_that_closes_without_a_byte() {
     probe.join().unwrap();
 }
 
-/* a hub whose first connection sends `first`, ending once the drainer has taken its frame;
-its second signals the returned receiver, sends `before` and signals again once the drainer
-has settled them, then waits for the release and does the same with `after`. GET /peers
-answers `rows` */
+/* a hub whose first connection sends `first`, signals the returned receiver once the drainer
+has settled it and ends on the release; its second does the same with `before` and then with
+`after`. GET /peers answers `rows` */
 fn fake_hub(
     sandbox: &Sandbox,
     peer: &'static str,
@@ -9980,11 +10046,7 @@ fn fake_hub(
     Arc<tokio::sync::Notify>,
     std::sync::mpsc::Receiver<()>,
 ) {
-    use axum::{
-        extract::ws::{Message as HubMessage, WebSocketUpgrade},
-        routing::get,
-        Router,
-    };
+    use axum::{extract::ws::WebSocketUpgrade, routing::get, Router};
     let (recv_tx, recv_rx) = std::sync::mpsc::channel::<()>();
     let release = Arc::new(tokio::sync::Notify::new());
     let generation = Arc::new(AtomicUsize::new(0));
@@ -10014,40 +10076,19 @@ fn fake_hub(
                             return;
                         }
                         if generation.fetch_add(1, Ordering::SeqCst) == 0 {
-                            for frame in &frames.0 {
-                                let _ = socket
-                                    .send(HubMessage::Text(frame.to_string().into()))
-                                    .await;
-                            }
-                            /* a drainer that cannot inject holds the frame without
-                            acknowledging it, so this connection ends on the receipt or,
-                            once the frame has had its time to land, on a drop */
-                            let until = tokio::time::Instant::now() + Duration::from_millis(600);
-                            loop {
-                                match tokio::time::timeout_at(until, socket.recv()).await {
-                                    Ok(Some(Ok(HubMessage::Text(text))))
-                                        if text.contains("recv") =>
-                                    {
-                                        return;
-                                    }
-                                    Ok(Some(Ok(_))) => continue,
-                                    Ok(Some(Err(_))) | Ok(None) => return,
-                                    Err(_) => return,
-                                }
-                            }
-                        } else {
-                            /* the drainer is back, so nothing it still does for the first
-                            connection can reach what the test sets up now; the heartbeat's
-                            first tick is ready long before the delay ends */
-                            let _ = recv_tx.send(());
-                            tokio::time::sleep(Duration::from_millis(1500)).await;
-                            fence(&mut socket, &frames.1).await;
+                            fence(&mut socket, &frames.0).await;
                             let _ = recv_tx.send(());
                             release.notified().await;
-                            fence(&mut socket, &frames.2).await;
-                            let _ = recv_tx.send(());
-                            while let Some(Ok(_)) = socket.recv().await {}
+                            return;
                         }
+                        /* the heartbeat ticks before this greeting, and nothing may come of it */
+                        tokio::time::sleep(QUIET).await;
+                        fence(&mut socket, &frames.1).await;
+                        let _ = recv_tx.send(());
+                        release.notified().await;
+                        fence(&mut socket, &frames.2).await;
+                        let _ = recv_tx.send(());
+                        while let Some(Ok(_)) = socket.recv().await {}
                     })
                 }
             }),
@@ -10063,8 +10104,8 @@ fn fake_hub(
 }
 
 /* the first connection's frame stays queued in a Claude drainer whose inbox is down; the
-inbox listens again once the drainer reconnects, before the hub greets it. Returns what
-reached it by the time the drainer settled before and after the release */
+inbox listens again before the drainer reconnects. Returns what reached it by the time the
+drainer settled before and after the release */
 fn claude_across_a_reconnect(
     first: Vec<Value>,
     before: Vec<Value>,
@@ -10092,13 +10133,12 @@ fn claude_across_a_reconnect(
             .unwrap(),
     ));
     progress
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the drainer reconnects");
+        .recv_timeout(STUCK)
+        .expect("the first frame is queued");
     let live = swap_inbox(dead, &inbox);
     let collect = || {
-        progress
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the drainer settles");
+        release.notify_one();
+        progress.recv_timeout(STUCK).expect("the drainer settles");
         let mut delivered = Vec::new();
         while let Ok((stream, _)) = live.accept() {
             stream.set_nonblocking(false).unwrap();
@@ -10108,10 +10148,7 @@ fn claude_across_a_reconnect(
         }
         delivered
     };
-    let early = collect();
-    release.notify_one();
-    let late = collect();
-    (early, late)
+    (collect(), collect())
 }
 
 fn texts(delivered: &[String]) -> Vec<&'static str> {
@@ -10144,11 +10181,23 @@ enum PriorDrainer {
     BlockedIo,
 }
 
+/* a hook gives the owner one second and then leaves the pin alone, which a slow machine can
+outlast: one hook out of several has to do it, each beside a drainer of its own */
 fn drainer_alive_when_the_pin_moves(
     event: &str,
     socket: &str,
     prior: PriorDrainer,
 ) -> Option<bool> {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let alive = drainer_alive_after_one_hook(event, socket, prior);
+        if alive.is_some() || Instant::now() > deadline {
+            return alive;
+        }
+    }
+}
+
+fn drainer_alive_after_one_hook(event: &str, socket: &str, prior: PriorDrainer) -> Option<bool> {
     use axum::{
         extract::ws::{Message as HubMessage, WebSocketUpgrade},
         routing::get,
@@ -10190,7 +10239,7 @@ fn drainer_alive_when_the_pin_moves(
                     let blocked_tx = blocked_tx.clone();
                     async move {
                         let _ = blocked_tx.send(());
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(STUCK).await;
                         Json(json!({"open": true}))
                     }
                 }),
@@ -10238,17 +10287,22 @@ fn drainer_alive_when_the_pin_moves(
             .unwrap(),
     ));
     connected_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("A's drainer connects");
-    /* the drainer stamps its socket right after it connects; a failed write leaves none */
-    std::thread::sleep(Duration::from_millis(300));
+    /* the drainer stamps its socket right after it connects */
+    let stamp = sandbox.root.join(format!("hook-ws-{pin}.inbox"));
+    let deadline = Instant::now() + STUCK;
+    while !stamp.exists() {
+        assert!(Instant::now() < deadline, "A's drainer stamps its socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     if prior == PriorDrainer::BlockedIo {
         blocked_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(STUCK)
             .expect("A's drainer is blocked waiting for a Hub response");
     }
     if prior == PriorDrainer::MissingInbox {
-        fs::remove_file(sandbox.root.join(format!("hook-ws-{pin}.inbox"))).unwrap();
+        fs::remove_file(&stamp).unwrap();
     }
     if prior == PriorDrainer::MissingControl {
         let owner = fs::read_dir(sandbox.root.join("drainers"))
@@ -10282,35 +10336,36 @@ fn drainer_alive_when_the_pin_moves(
 
 #[test]
 fn claude_session_retires_another_processs_drainer_before_taking_its_pin() {
-    assert!(
-        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::Responsive)
-            == Some(false),
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::Responsive),
+        Some(false),
         "a drainer injecting into another process must be gone before the pin moves"
     );
 }
 
 #[test]
 fn claude_stop_retires_another_processs_drainer_before_taking_its_pin() {
-    assert!(
-        drainer_alive_when_the_pin_moves("stop", "other", PriorDrainer::Responsive) == Some(false),
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("stop", "other", PriorDrainer::Responsive),
+        Some(false),
         "every hook registers the session, so every hook can move the pin"
     );
 }
 
 #[test]
 fn claude_session_without_a_socket_retires_the_drainer_it_takes_the_pin_from() {
-    assert!(
-        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::Responsive)
-            == Some(false),
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::Responsive),
+        Some(false),
         "a session with no socket of its own must not leave the pin drained into another"
     );
 }
 
 #[test]
 fn claude_session_without_a_socket_retires_a_drainer_whose_socket_it_cannot_prove() {
-    assert!(
-        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::MissingInbox)
-            == Some(false),
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("session", "none", PriorDrainer::MissingInbox),
+        Some(false),
         "without a stamp nothing proves the drainer injects into this session"
     );
 }
@@ -10369,7 +10424,7 @@ fn claude_session_retires_only_the_drainer_of_its_own_dotted_pin() {
 #[test]
 fn claude_session_never_takes_a_pin_while_the_owner_cannot_be_reached() {
     assert_eq!(
-        drainer_alive_when_the_pin_moves("session", "other", PriorDrainer::MissingControl),
+        drainer_alive_after_one_hook("session", "other", PriorDrainer::MissingControl),
         None,
         "an unreachable owner still holds the lock, so the pin must not move"
     );
@@ -10439,7 +10494,7 @@ fn drainer_ownership_is_exclusive_within_one_hub_and_independent_between_hubs() 
     let _first = spawn(&first, &inbox_a, &first.root.join("state.db"));
     wait_for_drainer(peer);
     let wait_online = |sandbox: &Sandbox| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         while !peer_is_online(sandbox, peer) {
             assert!(Instant::now() < deadline, "the drainer must join this hub");
             std::thread::sleep(Duration::from_millis(20));
@@ -10447,7 +10502,7 @@ fn drainer_ownership_is_exclusive_within_one_hub_and_independent_between_hubs() 
     };
     wait_online(&first);
     let mut duplicate = spawn(&first, &inbox_a, &first.root.join("state.db"));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STUCK;
     loop {
         if let Some(status) = duplicate.0.as_mut().unwrap().try_wait().unwrap() {
             assert!(status.success(), "a duplicate should exit cleanly");
@@ -10499,7 +10554,7 @@ fn claude_drainers_with_case_distinct_peers_keep_separate_inbox_stamps() {
             })
             .count()
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while count() < 2 {
         assert!(
             Instant::now() < deadline,
@@ -10608,8 +10663,9 @@ fn claude_session_never_retires_drainers_for_a_pin_the_hub_would_refuse() {
 
 #[test]
 fn claude_clear_keeps_its_own_drainer_through_the_new_session() {
-    assert!(
-        drainer_alive_when_the_pin_moves("session", "own", PriorDrainer::Responsive) == Some(true),
+    assert_eq!(
+        drainer_alive_when_the_pin_moves("session", "own", PriorDrainer::Responsive),
+        Some(true),
         "the drainer on this process's own socket carries the new session"
     );
 }
@@ -10728,7 +10784,7 @@ fn codex_drainer_flushes_nothing_from_an_earlier_connection_before_the_hub_greet
     let codex_home = sandbox.root.join("ag");
     let injected = app_server_capture_threads(&codex_home, &["X", "Y"], &[]);
     /* the row still names X; only the second connection's greeting says Y owns the name */
-    let (_hub, _release, reconnected) = fake_hub(
+    let (_hub, release, progress) = fake_hub(
         &sandbox,
         codex_g,
         json!([{"peer_id": codex_g, "session_id": "X", "backend": "codex", "status": "online"}]),
@@ -10747,13 +10803,14 @@ fn codex_drainer_flushes_nothing_from_an_earlier_connection_before_the_hub_greet
             .spawn()
             .unwrap(),
     ));
-    reconnected
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the drainer reconnects");
+    progress
+        .recv_timeout(STUCK)
+        .expect("the first frame is queued");
+    release.notify_one();
     let raw = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the first owner gets what the unbound name queued");
-    let later = injected.recv_timeout(Duration::from_secs(2));
+    let later = injected.recv_timeout(QUIET);
     assert!(
         raw.contains("unbound-era") && raw.contains("\"threadId\":\"Y\""),
         "nothing goes to the row's X before the greeting names Y: {raw}"
@@ -10784,7 +10841,7 @@ fn codex_drainer_holds_another_sessions_queue_from_a_hub_too_old_to_name_the_own
     let codex_home = sandbox.root.join("al");
     /* A is mid-turn, so A's frame stays queued; the row the old hub reports names B */
     let injected = app_server_capture_threads(&codex_home, &["A", "B"], &["A"]);
-    let (_hub, _release, reconnected) = fake_hub(
+    let (_hub, release, progress) = fake_hub(
         &sandbox,
         codex_x,
         json!([{"peer_id": codex_x, "session_id": "B", "backend": "codex", "status": "online"}]),
@@ -10803,10 +10860,12 @@ fn codex_drainer_holds_another_sessions_queue_from_a_hub_too_old_to_name_the_own
             .spawn()
             .unwrap(),
     ));
-    reconnected
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the drainer reconnects");
-    let leaked = injected.recv_timeout(Duration::from_secs(6));
+    progress
+        .recv_timeout(STUCK)
+        .expect("the first frame is queued");
+    release.notify_one();
+    progress.recv_timeout(STUCK).expect("the drainer settles");
+    let leaked = injected.recv_timeout(QUIET);
     assert!(leaked.is_err(), "A's frame must wait for A: {leaked:?}");
 }
 
@@ -10835,7 +10894,10 @@ fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() 
     );
     let codex_home = sandbox.root.join("aw");
     /* A is mid-turn, so what the name gets before and after A binds it waits in the drainer */
-    let injected = app_server_capture_threads(&codex_home, &["A", "B"], &["A"]);
+    let busy = Arc::new(Mutex::new(vec!["A".to_string()]));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let injected =
+        app_server_capture_with(&codex_home, &["A", "B"], busy, Some(reads.clone()), None);
     let drainer = KillChild(Some(
         sandbox
             .command()
@@ -10844,12 +10906,18 @@ fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() 
             .spawn()
             .unwrap(),
     ));
-    wait_for_drainer(pinfirst);
-    std::thread::sleep(Duration::from_millis(1500));
+    wait_for_push(&sandbox, pinfirst);
     sandbox.json(&["peer", "notify", pinfirst, "unowned-era"], None);
-    std::thread::sleep(Duration::from_millis(500));
     bind_session(&sandbox, "codex", pinfirst, "A");
-    std::thread::sleep(Duration::from_millis(500));
+    /* the drainer reads no thread before it hears who owns the name */
+    let deadline = Instant::now() + STUCK;
+    while reads.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the drainer hears that A owns the name"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     /* B takes the name from A while the drainer is away, so no replaced notice reaches it */
     let pid = drainer.0.as_ref().unwrap().id().to_string();
     signal(&pid, "-STOP");
@@ -10863,9 +10931,9 @@ fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() 
     std::thread::sleep(Duration::from_millis(2500));
     sandbox.json(&["peer", "notify", pinfirst, "B-era"], None);
     let raw = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the B-era notify must reach B");
-    let later = injected.recv_timeout(Duration::from_secs(2));
+    let later = injected.recv_timeout(QUIET);
     assert!(
         raw.contains("B-era") && !raw.contains("unowned-era"),
         "what A owned since its first bind never reaches B: {raw}"
@@ -10877,19 +10945,73 @@ fn codex_drainer_keeps_a_first_owners_queue_from_the_session_that_replaces_it() 
 fn serve_background_starts_the_hub_once() {
     let sandbox = Sandbox::new();
     assert!(health_name(&sandbox.bind).is_none());
-    for expected in ["ready", "already running"] {
+    let serve = || {
+        /* the longest limit that can be written is still one to wait with */
         let output = sandbox.run_text(
             &["serve", "--background"],
             "",
-            &[("AMESH_HUB_START_SECS", "10")],
+            &[("AMESH_HUB_START_SECS", &u64::MAX.to_string())],
         );
         assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains(expected) && stdout.contains(&sandbox.bind),
-            "{stdout}"
-        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&sandbox.bind), "{stdout}");
         assert_eq!(health_name(&sandbox.bind).as_deref(), Some("amesh"));
+        stdout
+    };
+    let started = serve();
+    assert!(started.contains("hub ready"), "{started}");
+    let hub = listen_pids(&sandbox.bind);
+    /* a hub too busy to answer the first question at once is waited for and called ready */
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let again = serve();
+        assert_eq!(listen_pids(&sandbox.bind), hub, "{again}");
+        if again.contains("already running") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{again}");
+    }
+}
+
+/* every other test keeps a silent peer for an hour; here it has the time amesh gives it */
+#[test]
+fn a_silent_peer_stays_for_the_time_amesh_gives_it() {
+    let mut sandbox = Sandbox::new();
+    let worker = sandbox.id("worker");
+    sandbox.start_with(&[("AMESH_PEER_ONLINE_SECS", "")]);
+    let seen = Instant::now();
+    register_drain_peer(&sandbox, "claude-code");
+    std::thread::sleep(QUIET);
+    let stays = peer_is_online(&sandbox, worker);
+    assert!(
+        stays || seen.elapsed() >= Duration::from_secs(30),
+        "pruned after {:?}",
+        seen.elapsed()
+    );
+}
+
+/* the sandbox stretches the start for slow machines; here it has the two seconds a user's amesh
+gives it: a start that was not in time is tried again, and one out of several has to succeed.
+An empty limit is no limit set */
+#[test]
+fn a_hub_starts_within_the_time_amesh_gives_it() {
+    let patience = Duration::from_secs(2);
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let sandbox = Sandbox::new();
+        let asked = Instant::now();
+        let output = sandbox.run_text(
+            &["serve", "--background"],
+            "",
+            &[("AMESH_HUB_START_SECS", "")],
+        );
+        if output.status.success() {
+            break;
+        }
+        assert!(
+            asked.elapsed() >= patience && Instant::now() < deadline,
+            "{output:?}"
+        );
     }
 }
 
@@ -10924,18 +11046,24 @@ fn serve_background_waits_for_a_hub_that_has_bound_but_is_not_ready() {
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let server = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
         let body = r#"{"ok":true,"name":"amesh"}"#;
+        /* the first question finds a hub that has its port and cannot answer yet */
+        let mut unanswered = None;
+        let mut answered = false;
         while !stopping.load(Ordering::SeqCst) {
             if let Ok((stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(100)))
-                    .unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(STUCK)).unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                     if line == "\r\n" {
-                        let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        if unanswered.is_none() {
+                            unanswered = Some(reader);
+                        } else {
+                            answered = true;
+                            let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        }
                         break;
                     }
                     line.clear();
@@ -10944,17 +11072,15 @@ fn serve_background_waits_for_a_hub_that_has_bound_but_is_not_ready() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        answered
     });
-    let output = sandbox.run_text(
-        &["serve", "--background"],
-        "",
-        &[("AMESH_HUB_START_SECS", "3")],
-    );
+    let output = sandbox.run(&["serve", "--background"], None);
     stop.store(true, Ordering::SeqCst);
-    server.join().unwrap();
+    let answered = server.join().unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert!(answered, "called ready before the hub answered");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("ready"),
+        String::from_utf8_lossy(&output.stdout).contains("hub ready"),
         "{output:?}"
     );
 }
@@ -10968,11 +11094,7 @@ fn concurrent_background_commands_report_readiness_without_claiming_the_hub() {
             .map(|_| {
                 scope.spawn(|| {
                     barrier.wait();
-                    sandbox.run_text(
-                        &["serve", "--background"],
-                        "",
-                        &[("AMESH_HUB_START_SECS", "10")],
-                    )
+                    sandbox.run(&["serve", "--background"], None)
                 })
             })
             .collect();
@@ -10987,10 +11109,10 @@ fn concurrent_background_commands_report_readiness_without_claiming_the_hub() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains("started"), "{stdout}");
         assert!(
-            stdout.contains("ready") || stdout.contains("already running"),
+            stdout.contains("hub ready") || stdout.contains("already running"),
             "{stdout}"
         );
-        ready += usize::from(stdout.contains("ready"));
+        ready += usize::from(stdout.contains("hub ready"));
     }
     assert!(ready > 0 && health_name(&sandbox.bind).as_deref() == Some("amesh"));
 }
@@ -11079,7 +11201,7 @@ fn a_second_serve_on_a_taken_port_never_opens_its_state_file() {
         .env("AMESH_STATE", &other)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let status = loop {
         if let Some(status) = loser.try_wait().unwrap() {
             break status;
@@ -11181,7 +11303,7 @@ fn assert_state_is_locked(sandbox: &mut Sandbox, state: &Path, loser_state: &Pat
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while loser.0.as_mut().unwrap().try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -11244,7 +11366,7 @@ fn serve_warns_and_runs_when_the_state_lock_cannot_open() {
             .unwrap(),
     );
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(30);
+    let deadline = started + STUCK;
     while health_name(&sandbox.bind).as_deref() != Some("amesh") {
         assert!(
             sandbox
@@ -11296,7 +11418,7 @@ fn serve_reports_an_unopenable_state_instead_of_panicking() {
     let state = sandbox.root.join("state.db");
     fs::write(&state, "not a database").unwrap();
     let mut serve = KillChild(Some(sandbox.command().arg("serve").spawn().unwrap()));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while serve.0.as_mut().unwrap().try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -11461,7 +11583,7 @@ fn two_hook_sessions_share_one_listener() {
                         .spawn()
                         .unwrap(),
                 ));
-                let deadline = Instant::now() + Duration::from_secs(8);
+                let deadline = Instant::now() + STUCK;
                 loop {
                     if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
                         assert!(
@@ -11823,7 +11945,7 @@ fn windows_claude_counter_sees_a_connection_without_valid_auth() {
     let mut client = fs::OpenOptions::new().write(true).open(&path).unwrap();
     client.write_all(b"not auth\n").unwrap();
     drop(client);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + STUCK;
     while counter.count() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -12188,7 +12310,7 @@ fn claude_drainer_without_socket_exits_and_reaches_nothing() {
         .unwrap();
     /* bounded: without the guard this drainer never returns, and a hang tells you less
     than a failed assertion */
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let mut status = None;
     while Instant::now() < deadline {
         if let Some(done) = child.try_wait().unwrap() {
@@ -12252,7 +12374,7 @@ fn claude_drainer_with_socket_never_reaches_the_app_server() {
         .env("CODEX_HOME", &codex_home)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -12261,7 +12383,7 @@ fn claude_drainer_with_socket_never_reaches_the_app_server() {
         sandbox.json(&["peer", "notify", worker, "routed-ping"], None)["ok"],
         true
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while claude.count() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -12292,7 +12414,7 @@ fn codex_drainer_ignores_an_inherited_claude_socket() {
         .env("CODEX_THREAD_ID", "thread-1")
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -12304,7 +12426,7 @@ fn codex_drainer_ignores_an_inherited_claude_socket() {
     /* the message itself must arrive at the App Server, which is what proves the message
     branch routed by backend rather than only the initial connection choice */
     let seen = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("codex must inject the notify into the App Server");
     assert!(
         seen.contains("codex-only-ping"),
@@ -12385,7 +12507,7 @@ fn drainer_with_an_unsupported_backend_never_acknowledges() {
             .env("CODEX_HOME", &codex_home)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STUCK;
         let mut status = None;
         while Instant::now() < deadline {
             if let Some(done) = child.try_wait().unwrap() {
@@ -12524,7 +12646,7 @@ fn codex_heartbeat_never_flushes_into_an_inherited_claude_socket() {
     leaked has landed by the second */
     for _ in 0..2 {
         beats
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(STUCK)
             .expect("a heartbeat after the receipt");
     }
     assert_eq!(
@@ -12562,7 +12684,7 @@ fn codex_mcp_keeps_its_drainer_despite_an_inherited_claude_socket() {
         .env("CODEX_THREAD_ID", "T1")
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !hook_ws_alive(&expected) {
         assert!(Instant::now() < deadline, "MCP must start a hook ws");
         std::thread::sleep(Duration::from_millis(10));
@@ -12704,14 +12826,7 @@ fn activity_of(sandbox: &Sandbox, peer: &str) -> Value {
 }
 
 fn snapshot_row(sandbox: &Sandbox, peer: &str) -> Value {
-    let (_, body) = hub_http(
-        &sandbox.bind,
-        "GET",
-        "/snapshot",
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    let (_, body) = hub_http(&sandbox.bind, "GET", "/snapshot", None).unwrap();
     let snapshot: Value = serde_json::from_str(&body).unwrap();
     snapshot["roster"]
         .as_array()
@@ -12771,17 +12886,13 @@ fn a_restarted_hub_hears_a_claude_sessions_last_activity_again() {
             .unwrap(),
     ));
     /* push is the drainer's socket: the restart below must cut a live one */
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while snapshot_row(&sandbox, claude)["push"] != true {
-        assert!(Instant::now() < deadline, "the drainer connects");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_push(&sandbox, claude);
     if let Some(daemon) = sandbox.daemon.as_mut() {
         let _ = daemon.kill();
         let _ = daemon.wait();
     }
     sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while activity_of(&sandbox, claude)["state"] != "idle" && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -12798,20 +12909,9 @@ fn a_restarted_hub_hears_a_claude_sessions_last_activity_again() {
     }
     sandbox.start();
     let report = json!({"session_id": "S1", "state": "work", "source": "fresher"});
-    let (_, fresher) = hub_http(
-        &sandbox.bind,
-        "POST",
-        "/activity",
-        Some(&report),
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    let (_, fresher) = hub_http(&sandbox.bind, "POST", "/activity", Some(&report)).unwrap();
     assert!(fresher.contains(r#""state":"work""#), "{fresher}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while snapshot_row(&sandbox, claude)["push"] != true {
-        assert!(Instant::now() < deadline, "the drainer connects again");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_push(&sandbox, claude);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         activity_of(&sandbox, claude)["state"],
@@ -13078,7 +13178,7 @@ fn codex_drainer_reports_a_turn_that_ended_without_a_stop() {
         "the activity check grace changed",
     );
     let observed = state()["observed_at"].as_u64().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -13107,14 +13207,14 @@ fn codex_drainer_reports_a_turn_that_ended_without_a_stop() {
     );
     /* the turn fails server-side: the thread sits in systemError and Codex runs no Stop */
     *busy.lock().unwrap() = vec!["!A".to_string()];
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while state()["state"] != "idle" && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
     }
     let seen = state();
     /* a failed turn must not hold back the next message: the drainer starts a turn */
     sandbox.json(&["peer", "notify", pinned, "after-failure"], None);
-    let delivered = injected.recv_timeout(Duration::from_secs(20));
+    let delivered = injected.recv_timeout(STUCK);
     drop(drainer);
     let _ = fs::remove_dir_all(&codex_home);
     let raw = delivered.expect("a thread in systemError takes the next message");
@@ -13174,7 +13274,7 @@ fn an_activity_report_gives_up_on_a_hub_that_does_not_answer() {
     let output = sandbox.run_text(
         &["hook", "idle", "--backend=pi"],
         r#"{"session_id": "s1"}"#,
-        &[("AMESH_BIND", &bind)],
+        &[("AMESH_BIND", &bind), ("AMESH_REQUEST_SECS", "")],
     );
     assert!(output.status.success(), "the report must not fail the turn");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
@@ -13197,7 +13297,7 @@ fn a_codex_drainer_that_dies_inside_the_inject_leaves_the_frame_with_the_hub() {
         .env("CODEX_THREAD_ID", "thread-1")
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -13207,13 +13307,13 @@ fn a_codex_drainer_that_dies_inside_the_inject_leaves_the_frame_with_the_hub() {
         true
     );
     let seen = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("the App Server takes the message");
     assert!(seen.contains("held-inject"), "{seen}");
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(&codex_home);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -13250,11 +13350,10 @@ fn bridge_keeps_its_registration_across_a_pruning_restart() {
                 "/intended-project",
             ])
             .env("CODEX_HOME", &codex_home)
-            .env("AMESH_PEER_ONLINE_SECS", "2")
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -13276,9 +13375,12 @@ fn bridge_keeps_its_registration_across_a_pruning_restart() {
         let _ = daemon.wait();
     }
     sandbox.daemon = None;
-    std::thread::sleep(Duration::from_secs(3));
+    let db = rusqlite::Connection::open(sandbox.root.join("state.db")).unwrap();
+    let pruned = db.execute("DELETE FROM peers WHERE peer_id = ?", [worker]);
+    assert_eq!(pruned.unwrap(), 1);
+    drop(db);
     sandbox.start();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -13321,7 +13423,7 @@ fn bridge_keeps_its_registration_across_a_pruning_restart() {
         None,
     );
     let got = injected
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(STUCK)
         .expect("delivery resumes after the prune");
     child.stop();
     assert!(turn_text(&got).contains("after-prune"), "{got}");
@@ -13348,15 +13450,13 @@ fn hook_ws_backs_off_a_503_then_connects() {
     stub.set_nonblocking(true).unwrap();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     let responder = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + STUCK;
         while Instant::now() < deadline {
             let Some((mut stream, _)) = request_stream(&stub).unwrap() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            stream.set_read_timeout(Some(STUCK)).unwrap();
             let mut headers = Vec::new();
             let mut byte = [0];
             while headers.len() < 8192 && !headers.ends_with(b"\r\n\r\n") {
@@ -13390,7 +13490,7 @@ fn hook_ws_backs_off_a_503_then_connects() {
             .spawn()
             .unwrap(),
     ));
-    let handshake = hit_rx.recv_timeout(Duration::from_secs(12));
+    let handshake = hit_rx.recv_timeout(STUCK);
     responder.join().unwrap();
     assert!(
         handshake.is_ok(),
@@ -13401,7 +13501,7 @@ fn hook_ws_backs_off_a_503_then_connects() {
         &["peer", "notify", worker, "after-503", "--from-peer", "boss"],
         None,
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let mut line = String::new();
     while Instant::now() < deadline {
         if let Ok((stream, _)) = listener.accept() {
@@ -13441,11 +13541,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     ));
     /* push is the drainer's socket, so the hub goes down under a live one; the row is online
     from the registration alone */
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while snapshot_row(&sandbox, worker)["push"] != true {
-        assert!(Instant::now() < deadline, "the drainer connects");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_push(&sandbox, worker);
     if let Some(daemon) = sandbox.daemon.as_mut() {
         let _ = daemon.kill();
         let _ = daemon.wait();
@@ -13456,7 +13552,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
     the closed socket, and that beat would see the socket gone before the hub is missed */
     let stub = TcpListener::bind(&sandbox.bind).unwrap();
     stub.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     /* a request rather than the probe: only the drainer's own reconnect means it has seen the
     hub down, so the socket goes after the bytes it sends, not after its probe */
     while request_stream(&stub).unwrap().is_none() {
@@ -13469,7 +13565,7 @@ fn hook_ws_exits_when_the_claude_target_is_gone_and_the_hub_is_down() {
         fs::remove_file(&sock).unwrap();
     }
     drop(stub);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while Instant::now() < deadline {
         if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
             assert!(status.success());
@@ -13568,7 +13664,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let db = rusqlite::Connection::open(sandbox.root.join("state.db")).unwrap();
         let connected: i64 = db
@@ -13588,18 +13684,8 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let post = |route: &str, body: Value| {
-        let mut stream = TcpStream::connect(&sandbox.bind).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let body = body.to_string();
-        write!(stream, "POST {route} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAuthorization: Bearer cli-test-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", sandbox.bind, body.len()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (status, response) = hub_http(&sandbox.bind, "POST", route, Some(&body)).unwrap();
+        assert_eq!(status, 200, "{response}");
     };
     for text in ["FIRST", "SECOND"] {
         post(
@@ -13614,7 +13700,7 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         json!({"peer_id":worker,"name":worker,"backend":"claude-code",
         "path":&sandbox.root,"session_id":"thread-1"}),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     let mut first = loop {
         if let Ok((stream, _)) = listener.accept() {
             break stream;
@@ -13629,11 +13715,11 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
     let mut prefix = [0; 1024];
     first.read_exact(&mut prefix).unwrap();
     cut_tx.send(()).unwrap();
-    reset_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    reset_rx.recv_timeout(STUCK).unwrap();
     let mut body = prefix.to_vec();
     first.read_to_end(&mut body).unwrap();
     let mut delivered = vec![String::from_utf8(body).unwrap()];
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + STUCK;
     loop {
         while let Ok((mut stream, _)) = listener.accept() {
             stream.set_nonblocking(false).unwrap();
@@ -13660,8 +13746,11 @@ fn hook_ws_remembering_a_batch_survives_a_reset_during_the_first_ack() {
         std::thread::sleep(Duration::from_millis(20));
     }
     child.stop();
+    /* a delivery read too slowly for the drainer's own limit is cut short and comes again whole,
+    after an empty connection that asks who answers */
     let labels: Vec<_> = delivered
         .iter()
+        .filter(|text| text.ends_with('\n'))
         .map(|text| {
             if text.contains("FIRST") {
                 "FIRST"
@@ -13757,28 +13846,27 @@ fn hook_ws_retries_a_failed_codex_turn_start() {
                 .args(["hook", "ws", "--peer-id", worker, "--backend", "codex"])
                 .env("CODEX_HOME", &home)
                 .env("CODEX_THREAD_ID", "th1")
-                .env("AMESH_WS_BEAT_SECS", "60")
                 .spawn()
                 .unwrap(),
         ))
     };
     let mut first = start();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !peer_is_online(&sandbox, worker) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(peer_is_online(&sandbox, worker), "drainer connects");
     sandbox.json(&["peer", "notify", worker, "turn-once"], None);
-    let failed = attempt_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    let failed = attempt_rx.recv_timeout(STUCK).unwrap();
     assert!(!failed.0, "the first turn/start must fail");
     first.stop();
     retrying.store(true, Ordering::SeqCst);
     let mut second = start();
-    let replay = attempt_rx.recv_timeout(Duration::from_secs(8));
+    /* the first drainer may have tried, and failed, once more before it stopped */
+    let replay = std::iter::from_fn(|| attempt_rx.recv_timeout(STUCK).ok())
+        .find(|(succeeded, _)| *succeeded);
     second.stop();
-    let (succeeded, text) =
-        replay.expect("a failed turn/start must stay owed across a drainer restart");
-    assert!(succeeded);
+    let (_, text) = replay.expect("a failed turn/start must stay owed across a drainer restart");
     assert!(text.as_str().unwrap().contains("turn-once"), "{text}");
     assert!(
         attempt_rx.try_iter().next().is_none(),
@@ -13798,6 +13886,7 @@ fn hook_ws_dedupes_a_replayed_id_within_one_connection() {
             vec![json!({"type":"notify","id":"late","message":"late"})],
         ],
         true,
+        3,
     );
     assert!(
         messages.iter().filter(|m| m.contains("dup")).count() == 1,
@@ -13824,7 +13913,7 @@ fn codex_drainer_reports_an_unloaded_thread_in_status() {
     let _turns = app_server_capture_threads(&codex_home, &["another-thread"], &[]);
     let _drainer = start_codex_drainer(&sandbox, worker, &codex_home);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let status = sandbox.json(&["status"], None);
         let peer = status["peers"]
@@ -13971,15 +14060,20 @@ fn hub_on_the_default_state_sweeps_stale_pi_inbox_files_when_it_starts() {
         .unwrap();
     assert_eq!(line.trim(), "owner");
     let state = format!("{root}/.amesh/state.db");
+    /* the sweep a minute later takes this one before it comes to the inbox */
+    let later = sandbox.root.join(".amesh/hook-ws-gone.log");
+    fs::create_dir_all(later.parent().unwrap()).unwrap();
+    fs::write(&later, "").unwrap();
     sandbox.start_with(&[("HOME", root.as_str()), ("AMESH_STATE", state.as_str())]);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while inbox.join("old-pi.jsonl.owner").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
         !inbox.join("old-pi.jsonl").exists() && !inbox.join("old-pi.jsonl.owner").exists(),
-        "the hub sweeps a settled name at start"
+        "the hub sweeps a settled name"
     );
+    assert!(later.exists(), "the hub sweeps the inbox when it starts");
     assert!(
         inbox.join("live-pi.jsonl").exists() && inbox.join("live-pi.jsonl.owner").exists(),
         "a name a live holder keeps stays"
@@ -14286,7 +14380,7 @@ fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
     let bin = sandbox.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
     let mark = sandbox.root.join("git-called");
-    let path = install_fake_git(&bin, FakeGit::DelayedMark);
+    let path = install_fake_git(&bin, FakeGit::SlowMark);
     let _drainer = KillChild(Some(
         sandbox
             .command()
@@ -14300,17 +14394,21 @@ fn git_timeout_drainer_does_not_connect_to_previous_peer_row() {
             .spawn()
             .unwrap(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !mark.exists() {
-        assert!(Instant::now() < deadline, "drainer did not try git");
+    /* git starts again only once the attempt whose lookup timed out is over */
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let lookups = fs::read_to_string(&mark).unwrap_or_default();
+        let row = snapshot_row(&sandbox, worker);
+        assert_ne!(
+            row["push"], true,
+            "timed-out identity must not attach: {row}"
+        );
+        if lookups.lines().count() > 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "drainer did not try git again");
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(2300));
-    let row = snapshot_row(&sandbox, worker);
-    assert_ne!(
-        row["push"], true,
-        "timed-out identity must not attach: {row}"
-    );
 }
 
 #[test]

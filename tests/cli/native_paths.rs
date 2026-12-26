@@ -33,7 +33,7 @@ fn mcp_in_byte_cwd(sandbox: &Sandbox, cwd: &Path, bind: &str, claimed: bool) -> 
     let mut child = command.spawn().unwrap();
     let frame = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"amesh_whoami", "arguments":{}}});
     let _ = writeln!(child.stdin.take().unwrap(), "{frame}");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -133,7 +133,7 @@ fn non_utf8_state_uses_the_requested_database() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -256,7 +256,7 @@ fn non_utf8_attachment_path_is_rejected_before_write() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -265,7 +265,6 @@ fn non_utf8_attachment_path_is_rejected_before_write() {
         "POST",
         "/attachments",
         Some(&json!({"filename":"a", "content_base64":"eA=="})),
-        Duration::from_secs(5),
     )
     .expect("response");
     assert_eq!(status, 500, "{response}");
@@ -289,7 +288,7 @@ fn non_utf8_multipart_attachment_path_is_rejected_before_write() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -299,9 +298,7 @@ fn non_utf8_multipart_attachment_path_is_rejected_before_write() {
     );
     let body = "--mesh-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--mesh-boundary--\r\n";
     let mut stream = TcpStream::connect(&sandbox.bind).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
     write!(stream, "POST /attachments/form HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer cli-test-token\r\nContent-Type: multipart/form-data; boundary=mesh-boundary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", sandbox.bind, body.len()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -458,7 +455,7 @@ fn non_utf8_tui_cwd_reports_project_root() {
         .arg("tui")
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -524,7 +521,7 @@ fn hook_hold_opens_a_non_utf8_path() {
         .arg(&path)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while fs::read(&path).map_or(true, |data| data.is_empty()) && Instant::now() < deadline {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -612,7 +609,7 @@ fn non_utf8_home_remains_usable_by_the_hub() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while health_name(&sandbox.bind).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -761,7 +758,7 @@ fn non_utf8_codex_home_is_rejected_before_bridge_hub_contact() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -886,7 +883,7 @@ fn review_hook_ws_checks_cwd_before_hub_contact() {
         ])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1031,7 +1028,7 @@ fn hook_ws_stops_on_non_utf8_git_root_without_registering() {
         ])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1140,7 +1137,7 @@ fn codex_mcp_with_non_utf8_git_root_stays_unbound_and_answers() {
     });
     let call = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"amesh_whoami", "arguments":{}, "_meta":{"threadId":"thread-1"}}});
     writeln!(child.0.as_mut().unwrap().stdin.as_mut().unwrap(), "{call}").unwrap();
-    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let first = rx.recv_timeout(STUCK).unwrap().unwrap();
     let first: Value = serde_json::from_str(&first).unwrap();
     let before = fs::read_to_string(&log)
         .unwrap()
@@ -1153,7 +1150,7 @@ fn codex_mcp_with_non_utf8_git_root_stays_unbound_and_answers() {
         .count();
     let list = json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"});
     writeln!(child.0.as_mut().unwrap().stdin.as_mut().unwrap(), "{list}").unwrap();
-    let second = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let second = rx.recv_timeout(STUCK).unwrap().unwrap();
     let second: Value = serde_json::from_str(&second).unwrap();
     let alive = child.0.as_mut().unwrap().try_wait().unwrap().is_none();
     let peers = sandbox.json(&["peer", "list"], None);

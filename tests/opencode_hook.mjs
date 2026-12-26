@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Lengthen, Patience, STUCK, Until } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -15,9 +16,12 @@ if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   process.exit(1);
 }
 const [pluginPath, executable, cwd] = process.argv.slice(2);
-const source = await readFile(pluginPath, "utf8");
+/* the hub's greeting */
+const source = Lengthen(await readFile(pluginPath, "utf8"), "setTimeout(() => socket.close(), 12000)");
 const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.meta.url), "utf8"));
 const commands = [];
+const Shipped = AbortSignal.timeout;
+Patience();
 const originalExecFile = childProcess.execFile;
 let onRegistration, onClose, onLookup;
 let running = 0;
@@ -55,6 +59,13 @@ let activityBusy = 0;
 answers, a server that never replies, or one that cuts the connection; the request
 itself stays real */
 let activityFault;
+/* only the report that no server ever answers keeps the second it gets */
+const Patient = AbortSignal.timeout;
+let faultBudget;
+AbortSignal.timeout = (ms) => {
+  if (activityFault) faultBudget = ms;
+  return (activityFault?.silent ? Shipped : Patient).call(AbortSignal, ms);
+};
 const originalRequest = http.request;
 http.request = (options, callback) => {
   const isActivity = options?.path === "/activity";
@@ -130,6 +141,9 @@ globalThis.WebSocket = class extends NativeWebSocket {
     super(url);
     this.frames = [];
     sockets.push(this);
+    this.addEventListener("message", ({ data }) => {
+      this.greeted ||= JSON.parse(data).type === "connected";
+    });
     this.addEventListener("close", () => onClose?.(this));
   }
   send(text) {
@@ -246,14 +260,6 @@ const Invoke = async (name, sessionID, args = {}) =>
     .execute(args, { sessionID, signal: new AbortController().signal });
 const Text = (result) =>
   typeof result.content === "string" ? result.content : result.content[0].text;
-async function Until(predicate, message, ms = 8000) {
-  const end = performance.now() + ms;
-  while (performance.now() < end) {
-    if (await predicate()) return;
-    await new Promise((done) => setTimeout(done, 25));
-  }
-  assert.fail(message);
-}
 const Processed = () => processed;
 const Lookups = (id) => lookups.get(id) ?? 0;
 const peers = () => Cli(["peer", "list"]);
@@ -265,6 +271,14 @@ function Watch(id) {
     { signal: controller.signal, error: (type, message) => ({ type, message }) },
   ).catch((error) => error);
   return { close: () => controller.abort(), ended };
+}
+/* the root's connection, once the hub has greeted it */
+async function Connection(peer) {
+  const live = () =>
+    sockets.find((socket) =>
+      socket.greeted && socket.readyState === 1 && socket.frames.some((frame) => frame.peer_id === peer));
+  await Until(live, "the root is connected");
+  return live();
 }
 async function OpenWindow(id) {
   const start = sockets.length;
@@ -457,7 +471,6 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
           await Until(
             () => reconnected().length >= 2,
             "the drainer must retry admission",
-            30000,
           );
           assert.equal(admitted.length, 0);
           await Until(
@@ -641,11 +654,12 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       try {
         const cases = [
           { port: dead, match: "amesh daemon unreachable" },
-          { port: silent.address().port, match: "outcome unknown" },
+          { port: silent.address().port, match: "outcome unknown", silent: true },
           { port: cutting.address().port, match: "outcome unknown" },
         ];
         for (const [index, fault] of cases.entries()) {
           const beforeLogs = logs.length;
+          faultBudget = undefined;
           activityFault = fault;
           Emit({
             type: "session.execution.started",
@@ -656,6 +670,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
               logs.slice(beforeLogs).some((line) => line.includes(fault.match)),
             "failure " + index + " logs its diagnosis",
           );
+          assert.equal(faultBudget, 1000, "a report is given up after a second");
           assert.equal(
             activityRequests.length,
             before + index + 1,
@@ -755,11 +770,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         release();
         admissionGate = undefined;
       });
-      const socket = sockets.find(
-        (socket) =>
-          socket.readyState === 1 &&
-          socket.frames.some((frame) => frame.peer_id === a),
-      );
+      const socket = await Connection(a);
       const count = attempts.length;
       await Invoke("amesh_notify_peer", "ses_b", {
         peer_name: a,
@@ -785,11 +796,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
     await t.test(
       "successful admission survives lost recv with one stored message",
       async () => {
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === a),
-        );
+        const socket = await Connection(a);
         socket.dropReceipt = true;
         await Invoke("amesh_notify_peer", "ses_b", {
           peer_name: a,
@@ -814,11 +821,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
     await t.test(
       "409 remains unconfirmed and later frames proceed",
       async () => {
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === a),
-        );
+        const socket = await Connection(a);
         admissionError = Object.assign(new Error(""), {
           _tag: "Session.SyntheticConflictError",
           name: "Session.SyntheticConflictError",
@@ -892,14 +895,17 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
             ?.state === "idle",
         "recorded idle",
       );
-      const socket = sockets.find(
-        (socket) =>
-          socket.readyState === 1 &&
-          socket.frames.some((frame) => frame.peer_id === a),
+      const before = activityRequests.length;
+      (await Connection(a)).close();
+      await Connection(a);
+      /* the hub may not have dropped the old state yet, so the report itself counts */
+      await Until(
+        () =>
+          activityRequests.slice(before).some(
+            ({ body }) => body?.session_id === "opencode:ses_a" && body.state === "idle" && body.check,
+          ),
+        "the new connection reports the last state",
       );
-      const count = sockets.length;
-      socket.close();
-      await Until(() => sockets.length > count, "new connection");
       await Until(
         async () =>
           (await Details()).find((peer) => peer.peer_id === a)?.activity
@@ -910,11 +916,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
     await t.test(
       "transferred backlog keeps original recipient spelling",
       async () => {
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === a),
-        );
+        const socket = await Connection(a);
         const connect = socket.frames.find((frame) => frame.type === "connect");
         assert.equal(connect.recv, true);
         assert.equal(connect.mark_replay, undefined);
@@ -938,11 +940,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
     await t.test(
       "display sender rejects terminal control characters",
       async () => {
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === a),
-        );
+        const socket = await Connection(a);
         socket.dispatchEvent(
           new MessageEvent("message", {
             data: JSON.stringify({
@@ -969,13 +967,14 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       },
     );
     await t.test("queue capacity includes the active admission", async () => {
+      const socket = await Connection(a);
+      /* a frame of the hub's own would make up for a budget that is one too large */
+      await Until(
+        async () => (await Details()).find((peer) => peer.peer_id === a).queued === 0,
+        "the hub has nothing left to send",
+      );
       let release;
       admissionGate = new Promise((done) => (release = done));
-      const socket = sockets.find(
-        (socket) =>
-          socket.readyState === 1 &&
-          socket.frames.some((frame) => frame.peer_id === a),
-      );
       try {
         for (let n = 0; n < 129; n++)
           socket.dispatchEvent(
@@ -996,27 +995,14 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         release();
         admissionGate = undefined;
       }
-      await Until(
-        () =>
-          sockets.some(
-            (socket) =>
-              socket.readyState === 1 &&
-              socket.frames.some((frame) => frame.peer_id === a) &&
-              socket !== sockets.at(0),
-          ),
-        "capacity reconnect",
-      );
+      await Connection(a);
     });
     await t.test(
       "aggregate byte budget closes connection before admission",
       async () => {
         let release;
         admissionGate = new Promise((done) => (release = done));
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === b),
-        );
+        const socket = await Connection(b);
         try {
           for (let n = 0; n < 3; n++)
             socket.dispatchEvent(
@@ -1036,16 +1022,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
           release();
           admissionGate = undefined;
         }
-        await Until(
-          () =>
-            sockets.some(
-              (value) =>
-                value !== socket &&
-                value.readyState === 1 &&
-                value.frames.some((frame) => frame.peer_id === b),
-            ),
-          "byte budget reconnect",
-        );
+        await Connection(b);
       },
     );
     for (const kind of ["oversized", "identity", "replaced", "displaced"]) {
@@ -1053,20 +1030,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         const id = "ses_" + kind;
         sessions.set(id, { id, location });
         const peer = Text(await Invoke("amesh_whoami", id));
-        await Until(
-          () =>
-            sockets.some(
-              (socket) =>
-                socket.readyState === 1 &&
-                socket.frames.some((frame) => frame.peer_id === peer),
-            ),
-          "root socket",
-        );
-        const socket = sockets.find(
-          (socket) =>
-            socket.readyState === 1 &&
-            socket.frames.some((frame) => frame.peer_id === peer),
-        );
+        const socket = await Connection(peer);
         const event =
           kind === "oversized"
             ? {
@@ -1097,6 +1061,8 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
             await Invoke("amesh_ask", "ses_a", {
               peer_name: b,
               query: "leave this unanswered",
+              /* a watched one that a slow run leaves open makes the hub remind the other root */
+              watch: false,
             }),
           ),
         );
@@ -1109,6 +1075,11 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
           );
         setTimeout(() => abort.abort(), 100);
         await assert.rejects(waiting, /abort|unknown/i);
+        /* still on its way, it would meet the admission error a later test sets for another root */
+        await Until(
+          () => admitted.some((item) => item.text.includes("leave this unanswered")),
+          "the other root takes the ask",
+        );
       },
     );
     await t.test(
@@ -1422,6 +1393,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
   });
   await t.test(
     "cleanup is bounded when an in-process session read stalls",
+    { timeout: STUCK },
     async () => {
       let release,
         entered = false;
@@ -1446,15 +1418,9 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         },
       });
       await Until(() => entered, "event read started");
-      const started = performance.now();
       try {
-        await Promise.race([
-          stopCleanup(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("cleanup exceeded 3s")), 3000),
-          ),
-        ]);
-        assert(performance.now() - started < 3000);
+        /* the read ends only after this, so a cleanup that waits for it never returns */
+        await stopCleanup();
       } finally {
         release();
       }

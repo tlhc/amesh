@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { RunHarness } from "./node_fixture.mjs";
+import { RunHarness, Until } from "./node_fixture.mjs";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -225,15 +225,8 @@ async function RunCase([name, from, to, expected]) {
     delete env[key];
   const hub = spawn(executable, ["serve"], { cwd: dir, env, stdio: "ignore" });
   try {
-    const deadline = performance.now() + 5000;
-    while (true) {
-      try {
-        const res = await fetch(`http://${bind}/health`);
-        if (res.ok) break;
-      } catch {}
-      assert(performance.now() < deadline, "hub ready");
-      await new Promise((done) => setTimeout(done, 20));
-    }
+    const healthy = () => fetch(`http://${bind}/health`).then((res) => res.ok, () => false);
+    await Until(healthy, "hub ready");
     const setup = await Run(executable, ["setup", "opencode"], { cwd: dir, env });
     assert.equal(setup.status, 0, setup.stderr);
     const plugin = join(config, "plugins/amesh/server.js");
@@ -250,8 +243,12 @@ async function RunCase([name, from, to, expected]) {
           ...env,
           AMESH_CIRCLE: "inherited-wrong-circle",
           AMESH_PEER_ID: "inherited-wrong-peer",
+          /* a mutation that hangs its target is reported once this is over. On a slow
+          machine too short a wait can only take a mutation for caught */
+          AMESH_TEST_STUCK_MS: "10000",
         },
-        timeout: 60000,
+        /* less than the ten minutes of silence after which the whole sweep is ended */
+        timeout: 540000,
       },
       expected,
     );

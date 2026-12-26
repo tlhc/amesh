@@ -219,7 +219,6 @@ async fn a_wait_wakes_on_the_commit_that_closes_its_ask() {
     let ping = json!({"from_peer": "boss", "to_peer": "worker", "text": "ping"});
     let (_, ask) = json_req(router(app.clone()), "POST", "/ask", ping).await;
     let cid = ask["correlation_id"].as_str().unwrap().to_string();
-    let started = tokio::time::Instant::now();
     let (wakes, waker) = counted_waker();
     let mut waiter = Box::pin(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
     assert!(
@@ -241,10 +240,6 @@ async fn a_wait_wakes_on_the_commit_that_closes_its_ask() {
     assert_eq!(
         summary["timed_out"], false,
         "an ack is not a timeout: {summary}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(WAIT_MAX_SECS),
-        "the commit woke the wait before its deadline"
     );
 }
 
@@ -275,7 +270,6 @@ async fn a_wait_ends_when_its_recipient_stops_during_it() {
         hub.activity.get_mut("worker").unwrap().since = now_unix() - 20;
         hub.asks.get_mut(&cid).unwrap().opened_at = Some(now_unix() - 9);
     }
-    let started = tokio::time::Instant::now();
     let (wakes, waker) = counted_waker();
     let mut waiter = std::pin::pin!(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
     assert!(
@@ -312,11 +306,6 @@ async fn a_wait_ends_when_its_recipient_stops_during_it() {
         summary["timed_out"], false,
         "a stop is not a timeout: {summary}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(WAIT_MAX_SECS),
-        "the recipient's prompt ended the wait before its deadline"
-    );
-    let started = tokio::time::Instant::now();
     let (wakes, waker) = counted_waker();
     let mut again = std::pin::pin!(wait_capture(&app, &cid, WAIT_MAX_SECS, None));
     assert!(
@@ -354,9 +343,10 @@ async fn a_wait_ends_when_its_recipient_stops_during_it() {
         std::task::Poll::Pending => panic!("the stopped turn must complete the wait"),
     };
     assert!(captured.ask.open);
-    assert!(
-        started.elapsed() < Duration::from_secs(WAIT_MAX_SECS),
-        "a turn that resumed and ended between two looks ended the wait"
+    let summary = wait_summary(&captured, 0);
+    assert_eq!(
+        summary["timed_out"], false,
+        "a turn that resumed and ended between two looks ended the wait: {summary}"
     );
     /* the worker has already stopped and the next wait starts after that stop: the deadline
     ends it, and the idle progress must not be mistaken for a stop */

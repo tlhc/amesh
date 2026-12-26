@@ -833,12 +833,13 @@ fn bind_codex_thread(
     if let Some(thread) = codex_thread_env() {
         bind_codex_peer(identity, cwd, claimed, Some(&thread));
     }
-    let deadline = Instant::now() + Duration::from_secs(CODEX_BIND_SECS);
+    let window = env_secs("AMESH_CODEX_BIND_SECS", CODEX_BIND_SECS);
+    let deadline = Instant::now() + Duration::from_secs(window);
     let mut last = String::from("no probe answered");
     while probing.load(Ordering::Relaxed) && current_peer(identity).is_none() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            eprintln!("amesh mcp: no Codex thread after {CODEX_BIND_SECS}s ({last}); waiting for the first tool call");
+            eprintln!("amesh mcp: no Codex thread after {window}s ({last}); waiting for the first tool call");
             break;
         }
         let probe = async {
@@ -4229,13 +4230,15 @@ fn hook_ws(raw: &[String]) -> Result<()> {
     })
 }
 
-/* a timing a test can shorten; unset, zero or unreadable keeps the default */
+/* a timing a test can shorten; unset, zero or unreadable keeps the default, and more than 136
+years counts as 136, for a longer one can be too long to add to a clock */
 pub(crate) fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
+        .min(u32::MAX.into())
 }
 
 struct Queued {

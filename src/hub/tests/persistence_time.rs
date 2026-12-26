@@ -686,7 +686,7 @@ async fn a_failed_session_bind_keeps_the_previous_heartbeat_and_backlog() {
             let mut hub = state.lock().await;
             let peer = hub.peers.get_mut("worker").unwrap();
             peer.session_id = session.into();
-            peer.last_seen = fresh - 600;
+            peer.last_seen = fresh - 2 * PEER_ONLINE_SECS;
             queue_inbox(
                 &mut hub,
                 "worker",
@@ -745,7 +745,7 @@ fn check_waiting_write_leaves_the_runtime_free(route: &'static str) {
         let Some((arrived, resume)) = BUSY_GATE.lock().unwrap().take() else {
             return false;
         };
-        arrived.send(()).is_ok() && resume.recv_timeout(Duration::from_secs(5)).is_ok()
+        arrived.send(()).is_ok() && resume.recv().is_ok()
     }
 
     let serial = SERIAL.lock().unwrap();
@@ -774,13 +774,13 @@ fn check_waiting_write_leaves_the_runtime_free(route: &'static str) {
         json!({"to_peer": "worker", "message": "wait in sqlite"})
     };
     let writer = runtime.spawn(json_req(app.clone(), "POST", route, body));
-    let waiting = at_rx.recv_timeout(Duration::from_secs(2));
+    let waiting = at_rx.recv_timeout(STUCK);
     let (health_tx, health_rx) = gate::sync_channel(1);
     let reader = runtime.spawn(async move {
         let (status, _) = json_req(app, "GET", "/health", Value::Null).await;
         let _ = health_tx.send(status);
     });
-    let before_release = health_rx.recv_timeout(Duration::from_secs(2));
+    let before_release = health_rx.recv_timeout(STUCK);
     other.execute_batch("ROLLBACK").unwrap();
     let _ = resume_tx.send(());
     let (status, body) = runtime.block_on(writer).unwrap();

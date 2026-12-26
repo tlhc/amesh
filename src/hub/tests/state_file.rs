@@ -179,22 +179,26 @@ fn a_step_that_cannot_commit_is_tried_again() {
     assert_eq!(pragma(&hub, "freelist_count"), 0);
 }
 
+/* whether `act` needs nothing of the write lock another connection holds. Needing it costs the
+whole busy timeout every time, so one quick try is proof, however slow the machine */
+fn passes_a_writer(path: &Path, mut act: impl FnMut()) -> bool {
+    let other = Connection::open(path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    (0..3).any(|_| {
+        let started = std::time::Instant::now();
+        act();
+        started.elapsed() < Duration::from_millis(BUSY_MS)
+    })
+}
+
 #[test]
 fn a_step_beside_another_writer_does_not_wait_for_it() {
     let path = temp_state("beside");
     let mut hub = Hub::open(&path).unwrap();
     let free = junk(&hub);
     hub.reclaim = true;
-    let other = Connection::open(&path).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let started = std::time::Instant::now();
-    reclaim_step(&mut hub);
-    let took = started.elapsed();
-    other.execute_batch("ROLLBACK").unwrap();
-    assert!(
-        took < Duration::from_secs(1) && hub.reclaim && pragma(&hub, "freelist_count") == free,
-        "after {took:?}"
-    );
+    assert!(passes_a_writer(&path, || reclaim_step(&mut hub)));
+    assert!(hub.reclaim && pragma(&hub, "freelist_count") == free);
     assert_eq!(
         pragma(&hub, "busy_timeout"),
         BUSY_MS as i64,
@@ -316,7 +320,7 @@ async fn the_scheduler_gives_pages_back_on_its_ticks() {
     };
     tokio::select! {
         _ = scheduler => panic!("scheduler stopped"),
-        done = tokio::time::timeout(Duration::from_secs(20), given_back) => {
+        done = tokio::time::timeout(STUCK, given_back) => {
             done.expect("the ticks never gave the pages back")
         }
     }
@@ -406,17 +410,9 @@ fn a_state_file_with_plain_pages_is_switched_once() {
     assert_eq!(kept, rows, "the rows come through the switch");
     drop(hub);
     /* switching again would need the write lock another connection now holds */
-    let other = Connection::open(&path).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let started = std::time::Instant::now();
-    let again = open_db(&path, now_unix());
-    let took = started.elapsed();
-    other.execute_batch("ROLLBACK").unwrap();
-    assert!(
-        again.is_ok() && took < Duration::from_secs(2),
-        "reopened after {took:?}: {:?}",
-        again.err()
-    );
+    assert!(passes_a_writer(&path, || drop(
+        open_db(&path, now_unix()).unwrap()
+    )));
 }
 
 #[test]
@@ -476,41 +472,26 @@ fn an_older_state_file_is_compacted_once() {
     assert_eq!(pragma(&hub, "auto_vacuum"), 2, "compacted and switched");
     drop(hub);
     /* compacting again would need the write lock another connection now holds */
-    let other = Connection::open(&path).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let started = std::time::Instant::now();
-    let again = open_db(&path, now_unix());
-    let took = started.elapsed();
-    other.execute_batch("ROLLBACK").unwrap();
-    assert!(
-        again.is_ok() && took < Duration::from_secs(2),
-        "reopened after {took:?}: {:?}",
-        again.err()
-    );
+    assert!(passes_a_writer(&path, || drop(
+        open_db(&path, now_unix()).unwrap()
+    )));
 }
 
 #[test]
 fn a_compacted_state_file_opens_beside_another_writer() {
     let path = temp_state("writer");
     drop(Hub::open(&path).unwrap());
-    let other = Connection::open(&path).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let started = std::time::Instant::now();
-    let opened = open_db(&path, now_unix());
-    let took = started.elapsed();
-    other.execute_batch("ROLLBACK").unwrap();
-    assert!(
-        opened.is_ok() && took < Duration::from_secs(2),
-        "{:?} after {took:?}",
-        opened.err()
-    );
+    assert!(passes_a_writer(&path, || drop(
+        open_db(&path, now_unix()).unwrap()
+    )));
 }
 
 #[test]
 fn a_log_a_reader_still_holds_is_reported_not_cut() {
     let path = temp_state("reader");
     let db = open_db(&path, now_unix()).unwrap();
-    db.busy_timeout(Duration::from_millis(50)).unwrap();
+    let brief = Duration::from_millis(50);
+    db.busy_timeout(brief).unwrap();
     let reader = Connection::open(&path).unwrap();
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM peers;")

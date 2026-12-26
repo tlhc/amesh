@@ -6,7 +6,6 @@ use super::{
     tube::{capped, mix, Body, Canvas},
     Act, App, KeyCode, Line,
 };
-use std::time::Instant;
 
 pub(super) enum Band {
     Cable(String, String),
@@ -200,7 +199,7 @@ impl App {
                     self.preview = false;
                     self.choose(n)
                 } else {
-                    self.copied = Some((Instant::now(), "no match".into()))
+                    self.copied = Some((None, "no match".into()))
                 }
             }
             _ => (),

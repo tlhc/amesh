@@ -8,6 +8,12 @@ mod wire;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/* how long a test waits for what must happen: only a hang lasts this long, so the limit never
+measures the machine. A slower way to the same result has to take longer than this, or it
+stands in for the one under test */
+#[cfg(test)]
+const STUCK: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[tokio::main]
 async fn main() {
     sys::keep_std_handles_private();

@@ -102,7 +102,7 @@ fn knowledge_publish_posts_the_documented_body() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["from_peer"], "p-test");
     assert_eq!(body["title"], "Release gate");
     assert_eq!(body["body"], "run the whole suite before tagging");
@@ -122,7 +122,7 @@ fn knowledge_publish_omits_ttl_so_the_hub_default_holds() {
     let seen = hub_once(&sandbox.bind, "200 OK", json!({"ok": true}));
     let output = sandbox.run_text(&full_publish(), "", &[("AMESH_PEER_ID", "p-test")]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert!(body.get("ttl_seconds").is_none(), "{body}");
     assert_eq!(body["from_peer"], "p-test");
 }
@@ -135,10 +135,7 @@ fn knowledge_publish_replaces_passes_the_id() {
     args.extend(["--replaces", "kn-old"]);
     let output = sandbox.run_text(&args, "", &[("AMESH_PEER_ID", "p-test")]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(
-        seen.recv_timeout(Duration::from_secs(5)).unwrap()["replaces"],
-        "kn-old"
-    );
+    assert_eq!(seen.recv_timeout(STUCK).unwrap()["replaces"], "kn-old");
 }
 
 #[test]
@@ -220,7 +217,7 @@ fn knowledge_search_posts_query_and_limit() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["query"], "sqlite write amplification");
     assert_eq!(body["limit"], 3);
     assert_eq!(body["from_peer"], "p-test");
@@ -236,7 +233,7 @@ fn knowledge_search_omits_limit_so_the_hub_default_holds() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["query"], "one two");
     assert!(body.get("limit").is_none(), "{body}");
 }
@@ -277,7 +274,7 @@ fn knowledge_get_revoke_and_delete_post_the_id() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["id"], "kn-1");
     assert_eq!(body["from_peer"], "p-test");
 
@@ -288,7 +285,7 @@ fn knowledge_get_revoke_and_delete_post_the_id() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["id"], "kn-1");
     assert_eq!(body["reason"], "superseded");
     assert_eq!(body["from_peer"], "p-test");
@@ -304,7 +301,7 @@ fn knowledge_get_revoke_and_delete_post_the_id() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(
         body,
         json!({"from_peer": "p-test", "id": "kn-1"}),
@@ -545,7 +542,7 @@ fn knowledge_publish_accepts_inline_values_that_start_with_dashes() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    let body = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = seen.recv_timeout(STUCK).unwrap();
     assert_eq!(body["title"], "--x");
     assert_eq!(body["body"], "-- y");
 }
@@ -569,10 +566,7 @@ fn knowledge_publish_keeps_inline_multiline_body_bytes() {
         &[("AMESH_PEER_ID", "p-test")],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(
-        seen.recv_timeout(Duration::from_secs(5)).unwrap()["body"],
-        body
-    );
+    assert_eq!(seen.recv_timeout(STUCK).unwrap()["body"], body);
 }
 
 #[test]

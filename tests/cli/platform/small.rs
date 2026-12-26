@@ -76,7 +76,7 @@ pub(crate) enum FakeGit {
     Slow,
     Grandchild,
     Mark,
-    DelayedMark,
+    SlowMark,
 }
 
 #[cfg(unix)]
@@ -96,14 +96,24 @@ pub(crate) fn install_stream_probe(path: &Path) {
     super::build_fixture(path, "regular_streams");
 }
 
+/* a stand-in that does not answer outlives every limit a test sets, so none ends by itself
+while a test still watches it */
 pub(crate) fn install_fake_git(bin: &Path, fixture: FakeGit) -> String {
     #[cfg(unix)]
-    write_script(&bin.join("git"), match fixture {
-        FakeGit::Slow => "#!/bin/sh\nexec /bin/sleep 120\n",
-        FakeGit::Grandchild => "#!/bin/sh\n/bin/sleep 120 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n",
-        FakeGit::Mark => "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
-        FakeGit::DelayedMark => "#!/bin/sh\necho started > \"$AMESH_TEST_GIT_MARK\"\n/bin/sleep 1.8\nprintf '.git\\n'\n",
-    });
+    write_script(
+        &bin.join("git"),
+        match fixture {
+            FakeGit::Slow => "#!/bin/sh\nexec /bin/sleep 600\n",
+            FakeGit::Grandchild => {
+                "#!/bin/sh\n/bin/sleep 600 &\necho $! > \"$AMESH_TEST_GIT_PID\"\nprintf '.git\\n'\n"
+            }
+            FakeGit::Mark => "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nexit 1\n",
+            /* the test kills its caller while it runs, so it ends with the sandbox */
+            FakeGit::SlowMark => {
+                "#!/bin/sh\necho called >> \"$AMESH_TEST_GIT_MARK\"\nwhile [ -e \"$AMESH_TEST_GIT_MARK\" ]; do /bin/sleep 1; done\n"
+            }
+        },
+    );
     #[cfg(windows)]
     super::build_fixture(
         &bin.join("git.exe"),
@@ -111,7 +121,7 @@ pub(crate) fn install_fake_git(bin: &Path, fixture: FakeGit) -> String {
             FakeGit::Slow => "git_slow",
             FakeGit::Grandchild => "git_grandchild",
             FakeGit::Mark => "git_mark",
-            FakeGit::DelayedMark => "git_delayed_mark",
+            FakeGit::SlowMark => "git_slow_mark",
         },
     );
     prepend_path(bin)
@@ -136,7 +146,7 @@ fn prepend_path(bin: &Path) -> String {
 pub(crate) fn install_slow_version_probe(bin: &Path) -> String {
     #[cfg(unix)]
     {
-        write_script(&bin.join("opencode"), "#!/bin/sh\nexec /bin/sleep 120\n");
+        write_script(&bin.join("opencode"), "#!/bin/sh\nexec /bin/sleep 600\n");
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
     }
     #[cfg(windows)]
@@ -151,14 +161,14 @@ pub(crate) fn legacy_sleeper(root: &Path) -> std::process::Child {
     {
         let _ = root;
         std::process::Command::new("sleep")
-            .arg("30")
+            .arg("600")
             .spawn()
             .unwrap()
     }
     #[cfg(windows)]
     {
         let helper = root.join("legacy.exe");
-        super::build_fixture(&helper, "sleep_30");
+        super::build_fixture(&helper, "sleeper");
         std::process::Command::new(helper).spawn().unwrap()
     }
 }

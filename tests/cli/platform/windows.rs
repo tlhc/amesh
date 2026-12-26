@@ -1,4 +1,4 @@
-use super::super::Sandbox;
+use super::super::{Sandbox, STUCK};
 use socket2::{Domain, Socket, Type};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -192,7 +192,13 @@ pub(crate) fn sweep_dead_sandboxes() {
         if !unlinked_dir(&parent) {
             return;
         }
+        /* what older runs left behind is worth a few seconds in all, however much it is */
+        let patience = Duration::from_secs(5);
+        let deadline = Instant::now() + patience;
         for item in fs::read_dir(parent).into_iter().flatten().flatten() {
+            if Instant::now() >= deadline {
+                break;
+            }
             let name = item.file_name();
             let Some(port) = name.to_str().and_then(|name| name.parse::<u16>().ok()) else {
                 continue;
@@ -207,7 +213,7 @@ pub(crate) fn sweep_dead_sandboxes() {
                 continue;
             };
             if owner_gone(&item.path()) == Some(true) {
-                sweep_stale_root(&item.path(), Instant::now() + Duration::from_secs(5));
+                sweep_stale_root(&item.path(), deadline);
             }
         }
     });
@@ -308,7 +314,14 @@ fn owned_process(root: &Path, pid: u32) -> Option<OwnedHandle> {
         .then_some(process)
 }
 
-fn stop(process: &OwnedHandle) -> io::Result<()> {
+const STUCK_MS: u32 = STUCK.as_millis() as u32;
+
+fn stop(process: &OwnedHandle, deadline: Instant) -> io::Result<()> {
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32
+    };
     let query = process.as_raw_handle();
     if unsafe { WaitForSingleObject(query, 0) } == WAIT_OBJECT_0 {
         return Ok(());
@@ -317,7 +330,7 @@ fn stop(process: &OwnedHandle) -> io::Result<()> {
     let pid = unsafe { GetProcessId(query) };
     let exited_after_error = |error: &io::Error| {
         let wait = if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-            5000
+            left()
         } else {
             0
         };
@@ -341,7 +354,7 @@ fn stop(process: &OwnedHandle) -> io::Result<()> {
             return Err(error);
         }
     }
-    if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+    if unsafe { WaitForSingleObject(handle, left()) } != WAIT_OBJECT_0 {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "owned process did not exit",
@@ -402,7 +415,7 @@ pub(crate) fn listen_pids(bind: &str) -> Vec<String> {
 pub(crate) fn kill_listen(bind: &str, root: &Path) {
     for pid in listen_pids(bind) {
         if let Some(process) = pid.parse().ok().and_then(|pid| owned_process(root, pid)) {
-            stop(&process).unwrap();
+            stop(&process, Instant::now() + STUCK).unwrap();
         }
     }
 }
@@ -534,7 +547,7 @@ fn windows_query_finds_and_reaps_a_live_owned_child() {
     let other = sandbox.root.join("other");
     fs::create_dir(&other).unwrap();
     let helper = sandbox.root.join("owned.exe");
-    build_fixture(&helper, "sleep_30");
+    build_fixture(&helper, "sleeper");
     let peer = sandbox.id("owned-probe");
     let mut child = super::super::KillChild(Some(
         Command::new(helper)
@@ -546,9 +559,9 @@ fn windows_query_finds_and_reaps_a_live_owned_child() {
     let query = owned_process(&sandbox.root, pid).expect("live child is owned");
     assert_eq!(hook_ws_pid(peer), Some(pid.to_string()));
     assert!(owned_process(&other, pid).is_none());
-    stop(&query).unwrap();
+    stop(&query, Instant::now() + STUCK).unwrap();
     assert_eq!(
-        unsafe { WaitForSingleObject(query.as_raw_handle(), 5000) },
+        unsafe { WaitForSingleObject(query.as_raw_handle(), STUCK_MS) },
         WAIT_OBJECT_0,
         "owned live child did not exit after stop"
     );
@@ -654,7 +667,7 @@ fn windows_cleanup_retries_a_transient_root_sharing_violation() {
         "{detail}"
     );
     let mut retries = 0;
-    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |event| {
+    let result = clean_root(&root, Instant::now() + STUCK, |event| {
         if matches!(event, CleanupEvent::Retrying(code) if code == ERROR_SHARING_VIOLATION as i32) {
             retries += 1;
             drop(held.take());
@@ -670,7 +683,8 @@ fn windows_cleanup_fails_on_a_persistent_root_sharing_violation() {
     let sandbox = Sandbox::new();
     let root = sandbox.root.join("held-root");
     let held = held_directory(&root);
-    let error = clean_root(&root, Instant::now() + Duration::from_millis(150), |_| {}).unwrap_err();
+    let patience = Duration::from_millis(150);
+    let error = clean_root(&root, Instant::now() + patience, |_| {}).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
     assert!(
         root.exists(),
@@ -683,11 +697,11 @@ fn windows_cleanup_fails_on_a_persistent_root_sharing_violation() {
 fn windows_cleanup_rescans_for_a_late_owned_process() {
     let sandbox = Sandbox::new();
     let source = sandbox.root.join("late-source.exe");
-    build_fixture(&source, "sleep_30");
+    build_fixture(&source, "sleeper");
     let root = sandbox.root.join("held-root");
     let mut held = Some(held_directory(&root));
     let mut child = super::super::KillChild(None);
-    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |event| {
+    let result = clean_root(&root, Instant::now() + STUCK, |event| {
         if !matches!(event, CleanupEvent::Retrying(_)) {
             return;
         }
@@ -722,10 +736,10 @@ fn windows_cleanup_retries_access_denied_from_a_late_image() {
     let root = sandbox.root.join("late-image");
     fs::create_dir(&root).unwrap();
     let executable = root.join("late.exe");
-    build_fixture(&executable, "sleep_30");
+    build_fixture(&executable, "sleeper");
     let mut child = super::super::KillChild(None);
     let mut denied = false;
-    let result = clean_root(&root, Instant::now() + Duration::from_secs(5), |event| {
+    let result = clean_root(&root, Instant::now() + STUCK, |event| {
         match event {
             CleanupEvent::BeforeRemove if child.0.is_none() => {
                 /* A live image appears after the empty scan, with cwd outside this root. */
@@ -784,7 +798,7 @@ fn clean_root(
             }
         }
         for process in &processes {
-            stop(process)?;
+            stop(process, deadline)?;
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -801,8 +815,7 @@ impl Drop for Sandbox {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Err(error) = clean_root(&self.root, Instant::now() + Duration::from_secs(5), |_| {})
-        {
+        if let Err(error) = clean_root(&self.root, Instant::now() + STUCK, |_| {}) {
             let blockers = if delete_blocked(&error) {
                 cleanup_diagnostics(&self.root)
             } else {
@@ -896,9 +909,9 @@ fn windows_node_fixture_forwards_streams_and_reaps_its_child() {
         node.canonicalize().unwrap()
     );
     child.stop();
-    let gone = unsafe { WaitForSingleObject(query.as_raw_handle(), 5000) } == WAIT_OBJECT_0;
+    let gone = unsafe { WaitForSingleObject(query.as_raw_handle(), STUCK_MS) } == WAIT_OBJECT_0;
     if !gone {
-        stop(&query).unwrap();
+        stop(&query, Instant::now() + STUCK).unwrap();
     }
     assert!(
         gone,
@@ -959,12 +972,18 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
         .stderr(fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let limit = Duration::from_secs(600);
+    let started = Instant::now();
+    let (mut printed, mut since) = (0, started);
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break (status, false);
         }
-        if Instant::now() >= deadline {
+        let now = fs::metadata(&stdout).unwrap().len();
+        if now != printed {
+            (printed, since) = (now, Instant::now());
+        }
+        if since.elapsed() >= limit || started.elapsed() >= limit * 6 {
             unsafe {
                 TerminateJobObject(job.as_raw_handle(), 1);
             }
@@ -974,7 +993,7 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_ne!(unsafe { TerminateJobObject(job.as_raw_handle(), 1) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     loop {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         assert_ne!(
@@ -1003,6 +1022,11 @@ pub(crate) fn harness_output(command: &mut Command) -> Output {
         stdout: fs::read(stdout).unwrap(),
         stderr: fs::read(stderr).unwrap(),
     };
-    assert!(!timed_out, "harness still running after 600s: {:?}", output);
+    assert!(
+        !timed_out,
+        "harness still running after {:?}, silent for {:?}: {output:?}",
+        started.elapsed(),
+        since.elapsed()
+    );
     output
 }

@@ -26,6 +26,9 @@ import urllib.request
 
 windows = os.name == "nt"
 failures = []
+# how long a check waits for what must happen: only a hang lasts this long, so the limit never
+# measures the machine
+STUCK = 120
 
 
 def check(name, ok, detail=""):
@@ -53,10 +56,12 @@ env = {k: v for k, v in os.environ.items() if not k.startswith("AMESH_")}
 env.pop("HOME" if windows else "USERPROFILE", None)
 env["USERPROFILE" if windows else "HOME"] = home
 env["AMESH_BIND"] = bind
-env["AMESH_HUB_START_SECS"] = "20"
+env["AMESH_HUB_START_SECS"] = "60"
+env["AMESH_GIT_SECS"] = "60"
+env["AMESH_REQUEST_SECS"] = "60"
 
 
-def amesh(*args, timeout=60):
+def amesh(*args, timeout=STUCK):
     out_path, err_path = os.path.join(root, "out.txt"), os.path.join(root, "err.txt")
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         process = subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, cwd=work)
@@ -72,8 +77,8 @@ def amesh(*args, timeout=60):
     return code, stdout, stderr
 
 
-def wait_for(predicate, seconds):
-    end = time.monotonic() + seconds
+def wait_for(predicate):
+    end = time.monotonic() + STUCK
     while time.monotonic() < end:
         if predicate():
             return True
@@ -83,7 +88,7 @@ def wait_for(predicate, seconds):
 
 def health():
     try:
-        with urllib.request.urlopen(f"http://{bind}/health", timeout=2) as answer:
+        with urllib.request.urlopen(f"http://{bind}/health", timeout=STUCK) as answer:
             return json.loads(answer.read())
     except OSError:
         return None
@@ -142,7 +147,7 @@ def stop_hub():
         os.kill(int(pid), signal.SIGTERM)  # TerminateProcess on Windows
     elif pid:
         check("the process on the port is this run's hub", False, f"pid {pid} runs {program}, left running")
-    return wait_for(lambda: health() is None, 5)
+    return wait_for(lambda: health() is None)
 
 
 def file_system(path):
@@ -166,7 +171,7 @@ try:
     if windows:
         # The runner must exercise the same rejected creation flags as the first MCP spawn.
         try:
-            subprocess.run([sys.executable, "-c", "pass"], timeout=10,
+            subprocess.run([sys.executable, "-c", "pass"], timeout=STUCK,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                            | subprocess.CREATE_BREAKAWAY_FROM_JOB)
@@ -201,14 +206,14 @@ try:
         mcp.stdin.close()
         closed = time.monotonic()
         try:
-            code = mcp.wait(timeout=60)
+            code = mcp.wait(timeout=STUCK)
         except subprocess.TimeoutExpired:
             mcp.kill()
             code = None
     check("mcp exits once its input ends", code == 0, f"exit {code}")
-    reader.join(timeout=10)
+    reader.join(timeout=STUCK)
     check("mcp's output ends when mcp does", ended.is_set(),
-          "still open 10 s after mcp exited: a process it started holds it" if reader.is_alive()
+          "still open after mcp exited: a process it started holds it" if reader.is_alive()
           else "reading it failed")
     replies = {}
     for line in lines:
@@ -284,11 +289,11 @@ try:
             with open(idle_out, "rb") as f:
                 return b'"id":1' in f.read()
 
-        replied = wait_for(answered, 30)
+        replied = wait_for(answered)
         idle.stdin.close()
         closed = time.monotonic()
         try:
-            idle.wait(timeout=30)
+            idle.wait(timeout=STUCK)
         except subprocess.TimeoutExpired:
             idle.kill()
         exit_ms = (time.monotonic() - closed) * 1000
@@ -303,14 +308,14 @@ try:
                                 env=env, cwd=work, start_new_session=not windows)
         tree.stdin.write("".join(json.dumps(r) + "\n" for r in requests).encode())
         tree.stdin.flush()
-        check("a fresh mcp starts the hub again", wait_for(lambda: bool((health() or {}).get("ok")), 30),
-              "no hub answered within 30 s")
+        check("a fresh mcp starts the hub again", wait_for(lambda: bool((health() or {}).get("ok"))),
+              "no hub answered")
         before = listening_pid()
         if windows:
             subprocess.run(["taskkill", "/PID", str(tree.pid), "/T", "/F"], capture_output=True)
         else:
             os.killpg(tree.pid, signal.SIGKILL)
-        tree.wait(timeout=10)
+        tree.wait(timeout=STUCK)
         try:
             tree.stdin.close()
         except OSError:

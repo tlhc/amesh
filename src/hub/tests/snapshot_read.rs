@@ -11,10 +11,6 @@ fn app() -> (App, TempState) {
     (app, path)
 }
 
-/* a read that waits for the lock its own test holds never ends, so the limit only has to
-outlast a slow machine */
-const STUCK: Duration = Duration::from_secs(30);
-
 /* what a reader gets right now; a snapshot that waits for the hub lock fails here */
 async fn view(app: &App, circle: Option<&str>) -> wire::SnapshotView {
     let query = SnapshotQuery {
@@ -420,7 +416,7 @@ async fn readers_beside_a_writer_never_see_half_a_write() {
         .collect();
     writer.await.unwrap();
     for reader in readers {
-        tokio::time::timeout(Duration::from_secs(30), reader)
+        tokio::time::timeout(STUCK, reader)
             .await
             .expect("a reader never saw the last write")
             .unwrap();

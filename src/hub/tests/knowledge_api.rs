@@ -925,7 +925,7 @@ fn knowledge_delete_beside_a_reader_reports_the_bytes_as_left_behind() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + STUCK;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;

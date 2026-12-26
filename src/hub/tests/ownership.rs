@@ -1040,7 +1040,7 @@ async fn the_owner_session_comes_back_to_its_backlog() {
     assert_eq!(connected["session_id"], "S1");
     let mut got = Vec::new();
     for _ in 0..2 {
-        let frame = tokio::time::timeout(Duration::from_secs(3), r.next())
+        let frame = tokio::time::timeout(STUCK, r.next())
             .await
             .unwrap()
             .unwrap()
@@ -1143,7 +1143,7 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
             "this peer requires delivery acknowledgements; connect with recv:true"
         );
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(3), r.next())
+            tokio::time::timeout(STUCK, r.next())
                 .await
                 .expect("the refused legacy connection must close"),
             Some(Ok(WsMsg::Close(_))) | None
@@ -1161,7 +1161,8 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
         frame = r.next().await.unwrap().unwrap();
     }
     assert!(frame.to_string().contains("connected"));
-    let nothing = tokio::time::timeout(Duration::from_millis(500), r.next()).await;
+    let quiet = Duration::from_millis(500);
+    let nothing = tokio::time::timeout(quiet, r.next()).await;
     assert!(
         nothing.is_err(),
         "nothing is replayed before the owner is proved: {nothing:?}"
@@ -1177,7 +1178,7 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
         )
         .unwrap();
     }
-    let nothing = tokio::time::timeout(Duration::from_millis(200), r.next()).await;
+    let nothing = tokio::time::timeout(quiet, r.next()).await;
     assert!(
         nothing.is_err(),
         "new messages must also wait for the owner: {nothing:?}"
@@ -1191,7 +1192,7 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let bound = tokio::time::timeout(Duration::from_secs(3), r.next())
+    let bound = tokio::time::timeout(STUCK, r.next())
         .await
         .unwrap()
         .unwrap()
@@ -1201,7 +1202,7 @@ async fn unproven_connection_waits_for_its_session(recv: bool) {
     assert_eq!(bound["session_id"], "S1");
     let mut ids = Vec::new();
     for _ in 0..3 {
-        let frame = tokio::time::timeout(Duration::from_secs(3), r.next())
+        let frame = tokio::time::timeout(STUCK, r.next())
             .await
             .unwrap()
             .unwrap()

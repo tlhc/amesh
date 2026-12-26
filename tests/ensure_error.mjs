@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { STUCK, Until } from "./node_fixture.mjs";
 
 const self = fileURLToPath(import.meta.url);
 const root = join(dirname(self), "..");
@@ -79,8 +80,7 @@ async function runA() {
   (await loadHook("/nonexistent/amesh-ensure-probe"))(mockPi(handlers, calls));
   try {
     await handlers.get("session_start")({}, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    assert.equal(existsSync(join(home, "serve.log")), true, "Ensure must open serve.log before spawn");
+    await Until(() => existsSync(join(home, "serve.log")), "Ensure must open serve.log before spawn");
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
   }
@@ -112,14 +112,13 @@ async function runB() {
   (await loadHook("/nonexistent/amesh-ensure-probe"))(mockPi(handlers, calls));
   try {
     await handlers.get("session_start")({}, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const missing = () => logs.filter((line) =>
+      /log owner: spawn \/nonexistent\/amesh-ensure-probe ENOENT/.test(line)).length;
+    await Until(() => missing() > 0, "a missing owner helper is reported");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
     console.error = orig;
     assert.equal(attempts, 0, "a missing owner helper must keep the hub socket closed");
-    assert.equal(
-      logs.filter((line) => /log owner: spawn \/nonexistent\/amesh-ensure-probe ENOENT/.test(line)).length,
-      1,
-      "a missing owner helper is reported once while retries back off",
-    );
+    assert.equal(missing(), 1, "a missing owner helper is reported once while retries back off");
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
   }
@@ -144,13 +143,11 @@ async function runTry() {
   (await loadHook("/nonexistent/amesh-ensure-probe"))(mockPi(handlers, calls));
   try {
     await handlers.get("session_start")({}, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    console.error = orig;
-    assert.match(
-      logs.join("\n"),
-      /spawn \/nonexistent\/amesh-ensure-probe ENOENT/,
-      `Invoke must still run after Ensure reject, got ${logs.join(" | ")}`,
+    await Until(
+      () => /spawn \/nonexistent\/amesh-ensure-probe ENOENT/.test(logs.join("\n")),
+      "Invoke must still run after Ensure reject",
     );
+    console.error = orig;
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
   }
@@ -177,7 +174,7 @@ if (caseName === "A") {
     const result = spawnSync(process.execPath, [self], {
       env,
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 2 * STUCK,
     });
     assert.equal(result.status, 0, `${name} stdout=${result.stdout} stderr=${result.stderr}`);
     assert.match(result.stdout, new RegExp(`ensure-case-${name} ok`));

@@ -57,6 +57,7 @@ mod native {
 
 #[cfg(windows)]
 mod native {
+    use crate::STUCK;
     use async_io::Async;
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::fs::{File, OpenOptions};
@@ -278,15 +279,15 @@ mod native {
         pub(crate) fn accept(&self) -> io::Result<(ClaudeStream, ())> {
             let connection = self.accept_raw()?;
             Ok((
-                authenticate(connection).expect("Claude inbox connection has invalid auth"),
+                authenticate(connection, STUCK).expect("Claude inbox connection has invalid auth"),
                 (),
             ))
         }
     }
 
-    fn authenticate(mut connection: ClaudeStream) -> io::Result<ClaudeStream> {
+    fn authenticate(mut connection: ClaudeStream, limit: Duration) -> io::Result<ClaudeStream> {
         connection.set_nonblocking(true)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + limit;
         let mut line = Vec::new();
         while Instant::now() < deadline && line.len() < 4096 {
             let mut byte = [0];
@@ -324,7 +325,8 @@ mod native {
             match listener.accept_raw() {
                 Ok(connection) => {
                     seen += 1;
-                    authenticate(connection).expect("Claude inbox connection has invalid auth");
+                    authenticate(connection, STUCK)
+                        .expect("Claude inbox connection has invalid auth");
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return seen,
                 Err(error) => panic!("Claude inbox accept: {error}"),
@@ -359,20 +361,20 @@ mod native {
         let path = inbox_name(PathBuf::from(uuid::Uuid::new_v4().to_string()));
         let listener = ClaudeListener::bind(&path).unwrap();
         let client = OpenOptions::new().write(true).open(&path).unwrap();
+        let connection = listener.accept_raw().unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
+        /* a read that blocks ends when the client goes, with an end of file and not a timeout */
         let holder = std::thread::spawn(move || {
-            let _ = wait.recv_timeout(Duration::from_secs(6));
+            let _ = wait.recv_timeout(STUCK);
             drop(client);
         });
-        let start = Instant::now();
-        let rejected = std::panic::catch_unwind(|| drain_inbox_connections(&listener)).is_err();
-        let elapsed = start.elapsed();
+        let refused = authenticate(connection, Duration::from_millis(100)).err();
         let _ = release.send(());
         holder.join().unwrap();
-        assert!(rejected, "connected client without auth must fail");
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "auth read blocked: {elapsed:?}"
+        assert_eq!(
+            refused.map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut),
+            "connected client without auth must fail"
         );
     }
 
@@ -444,7 +446,7 @@ mod native {
             drop(next);
             let mut reader = tokio::io::BufReader::new(server);
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            tokio::time::timeout(STUCK, reader.read_line(&mut line))
                 .await
                 .expect("Claude inbox auth deadline")
                 .expect("Claude inbox auth read");

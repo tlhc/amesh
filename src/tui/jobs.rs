@@ -94,7 +94,7 @@ impl App {
         let Some(c) = self.groups.get(group) else {
             match act {
                 Act::Open(false) => self.go_home(),
-                Act::Find(_) => self.copied = Some((std::time::Instant::now(), "no match".into())),
+                Act::Find(_) => self.copied = Some((None, "no match".into())),
                 _ => (),
             }
             return act;
@@ -137,7 +137,7 @@ impl App {
                     self.copied = None;
                     self.sel = Some(id)
                 } else {
-                    self.copied = Some((std::time::Instant::now(), "no match".into()));
+                    self.copied = Some((None, "no match".into()));
                 }
             }
             _ => (),

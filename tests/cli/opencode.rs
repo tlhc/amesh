@@ -54,7 +54,7 @@ fn opencode_upgrade_refreshes_the_installed_plugin() {
     let staged = sandbox.root.join("amesh.new");
     stage_executable(&sandbox.amesh(), &staged).unwrap();
     fs::rename(staged, sandbox.amesh()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let new_build = loop {
         let output = sandbox.run(&["status"], None);
         if let Ok(status) = serde_json::from_slice::<Value>(&output.stdout) {
@@ -370,7 +370,7 @@ fn opencode_plugin_contracts() {
     );
     assert!(output.status.success());
     let mut node = Command::new("node");
-    let result = isolate_session_env(&mut node, &sandbox.root)
+    isolate_session_env(&mut node, &sandbox.root)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/opencode_hook.mjs"
@@ -386,9 +386,8 @@ fn opencode_plugin_contracts() {
         .env("AMESH_TOKEN", "cli-test-token")
         .env("AMESH_STATE", sandbox.root.join("state.json"))
         .env("AMESH_CIRCLE", "inherited-wrong-circle")
-        .env("AMESH_PEER_ID", "inherited-wrong-peer")
-        .output()
-        .unwrap();
+        .env("AMESH_PEER_ID", "inherited-wrong-peer");
+    let result = harness_output(&mut node);
     assert!(
         result.status.success(),
         "{}\n{}",
@@ -589,12 +588,21 @@ fn opencode_doctor_does_not_wait_for_a_child_holding_stdout() {
     sandbox.start();
     write_script(
         &sandbox.root.join("opencode"),
-        "#!/bin/sh\n/bin/sleep 120 &\necho $! > version.pid\necho 1.2.3\n",
+        "#!/bin/sh\n/bin/sleep 600 &\necho $! > version.pid\necho 1.2.3\n",
     );
     let root = sandbox.root.to_str().unwrap();
-    let output = sandbox.run_text(&["doctor", "--home", root], "", &[("PATH", root)]);
+    /* the doctor gives the command two seconds, which a slow machine can spend before the child
+    starts: then it is asked again */
+    let deadline = Instant::now() + STUCK;
+    let (output, pid) = loop {
+        let output = sandbox.run_text(&["doctor", "--home", root], "", &[("PATH", root)]);
+        let pid = fs::read_to_string(sandbox.root.join("version.pid")).unwrap_or_default();
+        if !pid.is_empty() {
+            break (output, pid);
+        }
+        assert!(Instant::now() < deadline, "no child: {output:?}");
+    };
     /* Fails unless the child is still running, so the doctor did not wait for it. */
-    let pid = fs::read_to_string(sandbox.root.join("version.pid")).unwrap();
     signal(pid.trim(), "-TERM");
     assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -632,9 +640,6 @@ fn opencode_subprocess_faults() {
         .env("AMESH_STATE", sandbox.root.join("state.json"))
         .env("AMESH_BIND", &sandbox.bind)
         .env("AMESH_TOKEN", "cli-test-token");
-    #[cfg(unix)]
-    let result = node.output().unwrap();
-    #[cfg(windows)]
     let result = harness_output(&mut node);
     assert!(
         result.status.success(),

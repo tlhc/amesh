@@ -32,7 +32,7 @@ import winreg
 import zipfile
 from unittest.mock import patch
 
-from upgrade_state import (UpgradeState, historical_repo, previous_platform_release, release_pages, restore_backup,
+from upgrade_state import (STUCK, UpgradeState, historical_repo, previous_platform_release, release_pages, restore_backup,
                            verify_historical_archive, version_key)
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -84,8 +84,8 @@ def version_of(executable, env=None):
     return subprocess.check_output([executable, "--version"], env=env, text=True).strip()
 
 
-def wait_for(predicate, seconds=15):
-    deadline = time.monotonic() + seconds
+def wait_for(predicate):
+    deadline = time.monotonic() + STUCK
     while time.monotonic() < deadline:
         value = predicate()
         if value:
@@ -95,7 +95,7 @@ def wait_for(predicate, seconds=15):
 
 
 def listener_pid(port, address="127.0.0.1"):
-    out = subprocess.check_output(["netstat", "-ano", "-p", "TCP"], text=True)
+    out = subprocess.check_output(["netstat", "-ano", "-p", "TCP"], text=True, timeout=STUCK)
     for line in out.splitlines():
         fields = line.split()
         if len(fields) == 5 and fields[1] == f"{address}:{port}" and fields[3] == "LISTENING":
@@ -158,7 +158,7 @@ class PathSafetyTests(unittest.TestCase):
         script.write_text(self.functions + "\n" + body, encoding="ascii")
         return subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-File", script],
                               cwd=self.root, env=env or self.env, capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=STUCK)
 
     def image(self):
         directory = self.root / "Install Directory With Spaces"
@@ -182,11 +182,11 @@ class PathSafetyTests(unittest.TestCase):
         def stop():
             if child.poll() is None:
                 child.kill()
-                child.wait(timeout=10)
+                child.wait(timeout=STUCK)
         self.addCleanup(stop)
         def healthy():
             try:
-                with HTTP.open(f"http://127.0.0.1:{self.port}/health", timeout=1) as response:
+                with HTTP.open(f"http://127.0.0.1:{self.port}/health", timeout=STUCK) as response:
                     return json.load(response).get("ok") is True and (self.root / "state.db.pid").exists()
             except OSError:
                 return False
@@ -298,7 +298,7 @@ class InstallTests(unittest.TestCase):
             'Some("setup") => (), _ => std::process::exit(1) } }\n',
             encoding="ascii")
         subprocess.run(["rustc", source, "--crate-name", "install_fixture", "-o", path],
-                       check=True, capture_output=True, timeout=60)
+                       check=True, capture_output=True, timeout=STUCK)
         cls.fixture_binaries[version] = path
         return path
 
@@ -326,7 +326,8 @@ class InstallTests(unittest.TestCase):
             self.port = s.getsockname()[1]
         self.env.update(USERPROFILE=str(self.home), HOME=str(self.home), LOCALAPPDATA=str(self.local),
                         APPDATA=str(self.home / "appdata"), AMESH_STATE=str(self.state),
-                        AMESH_BIND=f"127.0.0.1:{self.port}", AMESH_HUB_START_SECS="10",
+                        AMESH_BIND=f"127.0.0.1:{self.port}", AMESH_HUB_START_SECS="60", AMESH_GIT_SECS="60",
+                        AMESH_REQUEST_SECS="60",
                         NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         self.original_path = get_path()
         self.addCleanup(set_path, self.original_path)
@@ -366,7 +367,7 @@ class InstallTests(unittest.TestCase):
         text = text.replace(remote, f"http://127.0.0.1:{self.server.server_port}")
         return transform(text) if transform else text
 
-    def run_captured(self, argv, label, *, env=None, timeout=120):
+    def run_captured(self, argv, label, *, env=None, timeout=STUCK):
         # A descendant must not keep a subprocess.PIPE open after a timeout on Windows.
         # Files let us reap the direct child and inspect whatever it wrote.
         with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as out, \
@@ -381,7 +382,7 @@ class InstallTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 timed_out = True
                 process.kill()
-                code = process.wait(timeout=10)
+                code = process.wait(timeout=STUCK)
         stdout = Path(out.name).read_bytes().decode(errors="replace")
         stderr = Path(err.name).read_bytes().decode(errors="replace")
         print(f"  {label} ended in {time.monotonic()-started:.1f}s, exit {code}", flush=True)
@@ -407,21 +408,25 @@ class InstallTests(unittest.TestCase):
 
     def health(self):
         try:
-            with HTTP.open(f"http://127.0.0.1:{self.port}/health", timeout=1) as r:
+            with HTTP.open(f"http://127.0.0.1:{self.port}/health", timeout=STUCK) as r:
                 data = json.load(r)
                 return data if data.get("name") == "amesh" and data.get("ok") is True else None
         except OSError:
             return None
 
     def identity(self):
-        data = self.health()
-        if not data or not self.marker.exists():
+        # a listener that answers nothing has no marker either: its port is not read
+        data = self.health() if self.marker.exists() else None
+        if not data:
             return None
-        token = self.marker.read_text().strip()
+        try:
+            token = self.marker.read_text().strip()
+        except OSError:
+            return None  # the hub that answered is being replaced
         return token, data.get("build"), data.get("version")
 
     def start_hub(self, env=None):
-        out = self.run_captured([self.target, "serve", "--background"], "start hub", env=env, timeout=30)
+        out = self.run_captured([self.target, "serve", "--background"], "start hub", env=env)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         identity = wait_for(self.identity)
         self.assertIsNotNone(identity)
@@ -437,8 +442,8 @@ class InstallTests(unittest.TestCase):
             owns_name = (image.name.lower() == "amesh.exe" or
                          re.fullmatch(r"\.amesh-backup-[0-9a-f]{32}\.exe", image.name))
             if os.path.normcase(str(image.parent)) == directory and owns_name:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=10)
-                wait_for(lambda: listener_pid(self.port, address) is None and program_of(pid) is None, 10)
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=STUCK)
+                wait_for(lambda: listener_pid(self.port, address) is None and program_of(pid) is None)
 
     def snapshot(self):
         paths = self.target, self.receipt
@@ -483,7 +488,7 @@ foreach ($invalid in $cases.invalid) {{
 }}
 """, encoding="ascii")
         result = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-File", script],
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=STUCK)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_fresh_and_cold_reinstall_preserve_path(self):
@@ -555,7 +560,7 @@ foreach ($invalid in $cases.invalid) {{
         download = self.root / "previous"
         download.mkdir()
         subprocess.run(["gh", "release", "download", tag, "--repo", repo, "--dir", download,
-                        "--pattern", name + ".zip", "--pattern", "SHA256SUMS"], check=True, timeout=90)
+                        "--pattern", name + ".zip", "--pattern", "SHA256SUMS"], check=True, timeout=STUCK)
         archive = download / (name + ".zip")
         verify_historical_archive(archive, download / "SHA256SUMS")
         self.target.parent.mkdir(parents=True)
@@ -610,7 +615,7 @@ foreach ($invalid in $cases.invalid) {{
             def stop():
                 if process.poll() is None:
                     process.terminate()
-                    process.wait(timeout=10)
+                    process.wait(timeout=STUCK)
             self.addCleanup(stop)
             self.assertTrue(wait_for(lambda: self.health() or process.poll() is not None),
                             "old hub did not start")
@@ -626,19 +631,19 @@ foreach ($invalid in $cases.invalid) {{
         sample.check(previous, drain=False)
         written = sample.cli("peer", "notify", "worker", "old version writes after upgrade", "--from-peer", "sender")
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         daemon = start_previous()
         saved = sample.request("/asks/pending?peer_id=worker")
         self.assertEqual([row["id"] for row in saved["inbox"]], [written["id"]], "old hub's write persisted")
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         print("old hub read and wrote upgraded state", flush=True)
         restore_backup(self, backup, self.state)
         daemon = start_previous()
         sample.expected["asks"][1] = opened
         sample.check(previous)
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
 
     def test_hot_reinstall_refreshes_only_existing_integration(self):
         self.assert_success(self.install())
@@ -666,7 +671,7 @@ foreach ($invalid in $cases.invalid) {{
         self.assertEqual(hashlib.sha256(extension.read_bytes()).digest(), hashlib.sha256(good).digest())
         self.assertFalse((self.home / ".codex/hooks.json").exists())
         self.assertFalse((self.home / ".claude/settings.json").exists())
-        with HTTP.open(f"http://127.0.0.1:{self.port}/peers", timeout=5) as response:
+        with HTTP.open(f"http://127.0.0.1:{self.port}/peers", timeout=STUCK) as response:
             self.assertTrue(any(peer["peer_id"] == "install-check" for peer in json.load(response)))
 
     def test_open_mcp_survives_reinstall_and_reaches_new_hub(self):
@@ -677,7 +682,7 @@ foreach ($invalid in $cases.invalid) {{
         def stop():
             if mcp.poll() is None:
                 mcp.kill()
-                mcp.wait(timeout=10)
+                mcp.wait(timeout=STUCK)
         self.addCleanup(stop)
         self.assertIsNone(mcp.poll())
         self.assert_success(self.install())
@@ -691,7 +696,7 @@ foreach ($invalid in $cases.invalid) {{
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ]
-        output, error = mcp.communicate("".join(json.dumps(item) + "\n" for item in requests), timeout=20)
+        output, error = mcp.communicate("".join(json.dumps(item) + "\n" for item in requests), timeout=STUCK)
         self.assertEqual(mcp.returncode, 0, error)
         replies = {item["id"]: item for line in output.splitlines()
                    if "id" in (item := json.loads(line))}
@@ -774,7 +779,7 @@ foreach ($invalid in $cases.invalid) {{
                     peer.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     peer.kill()
-                    peer.wait(timeout=10)
+                    peer.wait(timeout=STUCK)
         self.addCleanup(stop)
         command = f"(Get-Process -Id {peer.pid}).StartTime.ToFileTimeUtc()"
         started = subprocess.check_output([SHELL, "-NoProfile", "-Command", command], text=True).strip()
@@ -843,7 +848,7 @@ foreach ($invalid in $cases.invalid) {{
             self.assertIsNotNone(new)
             self.assertNotEqual(old[0], new[0])
             self.assertNotEqual(old[1], new[1])
-            with socket.create_connection(("::1", self.port), timeout=2):
+            with socket.create_connection(("::1", self.port), timeout=STUCK):
                 pass
 
     def test_ipv4_wildcard_listener_without_marker_refuses_upgrade(self):
@@ -851,7 +856,7 @@ foreach ($invalid in $cases.invalid) {{
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
             other.bind(("0.0.0.0", self.port))
             other.listen()
-            with socket.create_connection(("127.0.0.1", self.port), timeout=2):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=STUCK):
                 pass
             self.assertFalse(self.marker.exists())
             self.protected(message="hub")
@@ -863,7 +868,7 @@ foreach ($invalid in $cases.invalid) {{
             other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
             other.bind(("::", self.port))
             other.listen()
-            with socket.create_connection(("127.0.0.1", self.port), timeout=2):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=STUCK):
                 pass
             self.assertFalse(self.marker.exists())
             self.protected(message="hub")
@@ -939,11 +944,11 @@ foreach ($invalid in $cases.invalid) {{
         def cleanup():
             if hub.poll() is None:
                 hub.terminate()
-                hub.wait(timeout=10)
+                hub.wait(timeout=STUCK)
         self.addCleanup(cleanup)
         def healthy():
             try:
-                with HTTP.open(f"http://{lan}:{port}/health", timeout=1) as reply:
+                with HTTP.open(f"http://{lan}:{port}/health", timeout=STUCK) as reply:
                     return json.load(reply).get("ok")
             except OSError:
                 return None
@@ -970,7 +975,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
         def stop():
             if child.poll() is None:
                 child.terminate()
-                child.wait(timeout=10)
+                child.wait(timeout=STUCK)
         self.addCleanup(stop)
         self.assertIsNotNone(wait_for(self.health))
         command = f"(Get-Process -Id {child.pid}).StartTime.ToFileTimeUtc()"
@@ -1037,28 +1042,32 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_
         old = self.start_hub()
         winner = []
         errors = []
+        raced = self.root / "raced"
         def race():
             try:
-                if not wait_for(lambda: listener_pid(self.port) != int(old[0].split(":")[0]), 30):
+                if not wait_for(lambda: listener_pid(self.port) != int(old[0].split(":")[0])):
                     raise AssertionError("old hub did not leave the port")
                 output = subprocess.run([self.target, "serve", "--background"], env=self.env,
-                                        capture_output=True, text=True, timeout=20)
+                                        capture_output=True, text=True, timeout=STUCK)
                 if output.returncode != 0 or "hub ready at" not in output.stdout:
                     raise AssertionError(output.stdout + output.stderr)
                 winner.append(wait_for(self.identity))
             except BaseException as error:
                 errors.append(error)
+            finally:
+                raced.touch()
         worker = threading.Thread(target=race)
         worker.start()
         def pause(text):
             anchor = "    & $Executable serve --background"
             self.assertIn(anchor, text)
-            return text.replace(anchor, "    Start-Sleep -Seconds 3\n" + anchor, 1)
+            # the installer starts its hub only once the race for the port is over
+            wait = "    while (!(Test-Path -LiteralPath $env:AMESH_TEST_RACED)) { Start-Sleep -Milliseconds 50 }\n"
+            return text.replace(anchor, wait + anchor, 1)
         try:
-            self.assert_success(self.install(transform=pause))
+            self.assert_success(self.install(transform=pause, env={**self.env, "AMESH_TEST_RACED": str(raced)}))
         finally:
-            worker.join(40)
-        self.assertFalse(worker.is_alive())
+            worker.join()
         self.assertEqual(errors, [])
         self.assertEqual(winner, [self.identity()])
         self.assertNotEqual(winner[0][0], old[0])

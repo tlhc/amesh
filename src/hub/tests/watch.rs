@@ -37,6 +37,11 @@ fn watched_hub(
     (hub, path, boss, worker, t0)
 }
 
+/* a watch set `secs` ahead by a request that began after `before` and is over by now */
+fn armed_for(secs: u64, before: u64, until: u64) -> bool {
+    (before + secs..=now_unix() + secs).contains(&until)
+}
+
 fn pushed(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> Vec<Value> {
     let mut events = Vec::new();
     while let Ok(outbound) = rx.try_recv() {
@@ -426,6 +431,7 @@ fn a_watch_survives_a_reload_without_repeating_itself() {
 
 #[tokio::test]
 async fn amesh_watch_registers_over_mcp_and_http() {
+    let before = now_unix();
     let (app, inner, _state) = test_app_with_hub();
     register(app.clone(), "boss", "pi", "one").await;
     register(app.clone(), "worker", "pi", "one").await;
@@ -448,8 +454,7 @@ async fn amesh_watch_registers_over_mcp_and_http() {
     assert_eq!(registered["ok"], true);
     assert_eq!(registered["correlation_id"], cid);
     let until = registered["watch_until"].as_u64().unwrap();
-    let now = now_unix();
-    assert!((now + 59..=now + 61).contains(&until), "{until} vs {now}");
+    assert!(armed_for(60, before, until), "{until} vs {before}");
     assert_eq!(
         inner.lock().await.asks[&cid]
             .watch
@@ -466,7 +471,11 @@ async fn amesh_watch_registers_over_mcp_and_http() {
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(
-        body["watch_until"].as_u64().unwrap() >= now + WATCH_DEFAULT_SECS - 1,
+        armed_for(
+            WATCH_DEFAULT_SECS,
+            before,
+            body["watch_until"].as_u64().unwrap()
+        ),
         "no deadline_seconds means the default: {body}"
     );
     let (st, body) = mcp_tool(
@@ -484,10 +493,9 @@ async fn amesh_watch_registers_over_mcp_and_http() {
     )
     .await;
     let capped = tool_json(&body)["watch_until"].as_u64().unwrap();
-    let now = now_unix();
     assert!(
-        (now + WATCH_MAX_SECS - 1..=now + WATCH_MAX_SECS + 1).contains(&capped),
-        "the deadline is capped: {capped} vs {now}"
+        armed_for(WATCH_MAX_SECS, before, capped),
+        "the deadline is capped: {capped} vs {before}"
     );
     let (_, orphan) = json_req(
         app.clone(),
@@ -539,7 +547,7 @@ async fn an_ask_arms_its_watch_at_creation() {
         .as_u64()
         .expect("an ask arms its watch by default");
     assert!(
-        (before + WATCH_ASK_DEFAULT_SECS..=before + WATCH_ASK_DEFAULT_SECS + 1).contains(&until),
+        armed_for(WATCH_ASK_DEFAULT_SECS, before, until),
         "{until} vs {before}"
     );
     assert!(
@@ -563,10 +571,9 @@ async fn an_ask_arms_its_watch_at_creation() {
     )
     .await;
     let until = ask["watch_until"].as_u64().unwrap();
-    let now = now_unix();
     assert!(
-        (now + 6..=now + 8).contains(&until),
-        "a deadline arms the watch for that long: {until} vs {now}"
+        armed_for(7, before, until),
+        "a deadline arms the watch for that long: {until} vs {before}"
     );
     let (_, ask) = json_req(
         app.clone(),
@@ -576,10 +583,9 @@ async fn an_ask_arms_its_watch_at_creation() {
     )
     .await;
     let capped = ask["watch_until"].as_u64().unwrap();
-    let now = now_unix();
     assert!(
-        (now + WATCH_MAX_SECS - 1..=now + WATCH_MAX_SECS + 1).contains(&capped),
-        "the deadline is capped: {capped} vs {now}"
+        armed_for(WATCH_MAX_SECS, before, capped),
+        "the deadline is capped: {capped} vs {before}"
     );
     let (st, ask) = json_req(
         app.clone(),
@@ -605,8 +611,7 @@ async fn an_ask_arms_its_watch_at_creation() {
     let until = tool_json(&body)["watch_until"]
         .as_u64()
         .expect("the MCP tool passes deadline_seconds on");
-    let now = now_unix();
-    assert!((now + 8..=now + 10).contains(&until), "{until} vs {now}");
+    assert!(armed_for(9, before, until), "{until} vs {before}");
     let (_, body) = mcp_tool(
         app,
         "amesh_ask",
@@ -665,6 +670,7 @@ async fn an_anonymous_ask_is_unwatched_unless_asked() {
 
 #[tokio::test]
 async fn ask_many_arms_each_child() {
+    let before = now_unix();
     let (app, inner, _state) = test_app_with_hub();
     for id in ["boss", "worker", "other"] {
         register(app.clone(), id, "pi", "one").await;
@@ -687,10 +693,9 @@ async fn ask_many_arms_each_child() {
     let watches = batch["watches"]
         .as_object()
         .expect("the batch lists each child's watch");
-    let now = now_unix();
     for cid in &asks {
         let until = watches[cid].as_u64().unwrap();
-        assert!((now + 7..=now + 9).contains(&until), "{until} vs {now}");
+        assert!(armed_for(8, before, until), "{until} vs {before}");
         assert_eq!(
             inner.lock().await.asks[cid].watch.as_ref().map(|w| w.until),
             Some(until)
@@ -725,7 +730,6 @@ async fn an_ask_to_an_offline_recipient_pushes_only_what_changes() {
         token: None,
         state_path: path.to_path_buf(),
     };
-    let t0 = now_unix();
     let opened = open_ask(
         State(app.clone()),
         auth_headers(&app),
@@ -745,6 +749,7 @@ async fn an_ask_to_an_offline_recipient_pushes_only_what_changes() {
     assert_eq!(opened["recipient"], "offline", "{opened}");
     let cid = opened["correlation_id"].as_str().unwrap().to_string();
     let mut hub = inner.lock().await;
+    let t0 = hub.asks[&cid].opened_at.unwrap();
     assert_eq!(hub.asks[&cid].watch.as_ref().unwrap().sent, "offline");
     pushed(&mut worker);
     advance_asks(&mut hub, t0 + 1);
@@ -774,6 +779,7 @@ async fn an_ask_to_an_offline_recipient_pushes_only_what_changes() {
 
 #[tokio::test]
 async fn a_deadline_arms_the_watch_even_with_watch_false() {
+    let before = now_unix();
     let (app, inner, _state) = test_app_with_hub();
     for id in ["boss", "worker", "other"] {
         register(app.clone(), id, "pi", "one").await;
@@ -789,8 +795,7 @@ async fn a_deadline_arms_the_watch_even_with_watch_false() {
     let until = ask["watch_until"]
         .as_u64()
         .expect("a deadline arms the watch whatever watch says");
-    let now = now_unix();
-    assert!((now + 6..=now + 8).contains(&until), "{until} vs {now}");
+    assert!(armed_for(7, before, until), "{until} vs {before}");
     let (_, body) = mcp_tool(
         app.clone(),
         "amesh_ask",

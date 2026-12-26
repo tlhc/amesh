@@ -58,7 +58,7 @@ pub(crate) struct App {
     opts: Opts,
     snap: Option<Snapshot>,
     error: Option<String>,
-    last_ok: Option<Instant>,
+    last_ok: Option<f64>,
     groups: Vec<Chain>,
     reading: Option<Pick>,
     changed: Option<f64>,
@@ -67,7 +67,7 @@ pub(crate) struct App {
     moving_now: bool,
     sel: Option<String>,
     input: Input,
-    copied: Option<(Instant, String)>,
+    copied: Option<(Option<f64>, String)>,
     /* the reading view's first shown line, and how many lines a page is */
     scroll: usize,
     page: usize,
@@ -152,13 +152,13 @@ impl App {
             ),
             Err(error) => format!("copy failed: {error}"),
         };
-        self.copied = Some((Instant::now(), notice));
+        self.copied = Some((None, notice));
     }
 
     fn copy_notice(&self) -> Option<String> {
         self.copied
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+            .filter(|(shown, _)| shown.is_none_or(|at| self.home_view.seconds - at < 2.))
             .map(|(_, notice)| notice.clone())
     }
 
@@ -250,7 +250,7 @@ impl App {
                 self.snap = Some(frame);
                 self.refresh_list();
                 self.error = None;
-                self.last_ok = Some(Instant::now());
+                self.last_ok = Some(self.home_view.seconds);
             }
             Err(error) => {
                 self.error = Some(hub_trouble(&error).map(str::to_owned).unwrap_or(error))
@@ -446,6 +446,11 @@ impl App {
         if cols < 30 || rows < 8 {
             return Screen::Lines(vec![Line::raw(layout::fit("pane too small", cols))]);
         }
+        /* a notice's two seconds start with the first frame that has room for it: a terminal that
+        is stuck or too small does not use them up */
+        if let Some((shown, _)) = &mut self.copied {
+            shown.get_or_insert(self.home_view.seconds);
+        }
         let mut lines = if self.reading.is_some() {
             self.read_screen(cols, rows)
         } else if self.home {
@@ -492,7 +497,7 @@ impl App {
 
     fn fresh(&self) -> bool {
         self.last_ok
-            .is_some_and(|t| t.elapsed() <= Duration::from_secs(2))
+            .is_some_and(|t| self.home_view.seconds - t <= 2.)
     }
 
     fn delay(&self) -> u64 {
@@ -583,11 +588,7 @@ impl App {
     /* whole seconds rounded up, so a snapshot past the fresh two seconds reads at least 3s */
     fn age(&self) -> String {
         self.last_ok.map_or("--".to_string(), |t| {
-            let elapsed = t.elapsed();
-            format!(
-                "{}s",
-                elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
-            )
+            format!("{}s", (self.home_view.seconds - t).ceil() as u64)
         })
     }
 

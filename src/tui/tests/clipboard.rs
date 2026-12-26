@@ -53,12 +53,15 @@ fn osc52_copies_the_card_commands_and_handles_missing_actions() {
 fn copy_footer_expires_and_failed_writes_do_not_claim_success() {
     let mut a = copy_app();
     a.copy_command(0, false, &mut Vec::new());
+    /* a terminal that was too small or stuck for a while shows it all the same */
+    screen_text(&mut a, 20, 5);
+    a.home_view.seconds += 5.;
     let text = screen_text(&mut a, 100, 30).last().unwrap().clone();
     assert!(
         text.starts_with("sent to clipboard (OSC 52): amesh peer notify codex 'review?'"),
         "{text}"
     );
-    a.copied.as_mut().unwrap().0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    a.home_view.seconds += 2.;
     let text = screen_text(&mut a, 100, 30).last().unwrap().clone();
     assert!(!text.contains("sent to clipboard"), "{text}");
     a.copied = None;

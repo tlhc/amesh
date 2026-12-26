@@ -97,11 +97,13 @@ fn main() {
     }
 }
 
-#[cfg(any(git_slow, git_grandchild, git_mark, git_delayed_mark))]
+/* a stand-in that does not answer outlives every limit a test sets, so none ends by itself
+while a test still watches it */
+#[cfg(any(git_slow, git_grandchild, git_mark, git_slow_mark))]
 fn main() {
     use std::{env, fs, io::Write, process::Command, thread, time::Duration};
     if env::args().nth(1).as_deref() == Some("--fixture-child") || cfg!(git_slow) {
-        thread::sleep(Duration::from_secs(120));
+        thread::sleep(Duration::from_secs(600));
     } else if cfg!(git_grandchild) {
         let child = Command::new(env::current_exe().unwrap())
             .arg("--fixture-child")
@@ -113,24 +115,23 @@ fn main() {
         )
         .unwrap();
         println!(".git");
-    } else if cfg!(git_mark) {
+    } else {
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(env::var_os("AMESH_TEST_GIT_MARK").unwrap())
             .unwrap();
         writeln!(file, "called").unwrap();
+        if cfg!(git_slow_mark) {
+            thread::sleep(Duration::from_secs(600));
+        }
         std::process::exit(1);
-    } else {
-        fs::write(env::var_os("AMESH_TEST_GIT_MARK").unwrap(), b"started\n").unwrap();
-        thread::sleep(Duration::from_millis(1800));
-        println!(".git");
     }
 }
 
-#[cfg(slow_version)]
+#[cfg(any(slow_version, sleeper))]
 fn main() {
-    std::thread::sleep(std::time::Duration::from_secs(120));
+    std::thread::sleep(std::time::Duration::from_secs(600));
 }
 
 #[cfg(park_parent)]
@@ -140,7 +141,6 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let program = args.next().unwrap();
     let peer = args.next().unwrap();
-    let seconds = args.next().unwrap().to_str().unwrap().parse().unwrap();
     let child = Command::new(program)
         .args(["hook", "ws", "--peer-id"])
         .arg(peer)
@@ -152,10 +152,5 @@ fn main() {
         .unwrap();
     println!("{}", child.id());
     std::io::stdout().flush().unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(seconds));
-}
-
-#[cfg(sleep_30)]
-fn main() {
-    std::thread::sleep(std::time::Duration::from_secs(30));
+    let _ = std::io::stdin().read_line(&mut String::new());
 }

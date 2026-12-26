@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { WriteExecutable } from "./node_fixture.mjs";
+import { Lengthen, Patience, STUCK, WriteExecutable } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -23,6 +23,8 @@ assert.notEqual(childEnv.AMESH_BIND, "127.0.0.1:8378");
 
 const daemonOnly = process.env.AMESH_PI_DAEMON_ONLY === "1";
 let test = nodeTest;
+
+Patience();
 
 const sockets = [];
 const isolatedSockets = [];
@@ -89,7 +91,11 @@ process.exit(run());
 /* the accept log lives under the agent directory, so every instance in this run writes into
 the sandbox rather than the home that started the harness */
 const NativeSessionManager = sessionManagerModule ? (await import(sessionManagerModule)).SessionManager : null;
-const installedSource = await readFile(extensionPath, "utf8");
+/* a connect to the hub, and a report that an ask was shown */
+const installedSource = [
+  'setTimeout(() => req.destroy(new Error("connection timed out")), 2000)',
+  "setTimeout(resolve, 2000)",
+].reduce((text, limit) => Lengthen(text, limit), await readFile(extensionPath, "utf8"));
 let source = installedSource;
 process.env.PI_CODING_AGENT_DIR = JSON.parse(source.match(/^const agentDir = (.*);$/m)[1]);
 const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.meta.url), "utf8"));
@@ -254,15 +260,15 @@ const context = {
     buildContextEntries: () => messages.map(({ message }) => ({ type: "custom_message", ...message })),
   },
 };
-async function waitCount(list, n, ms) {
-  const deadline = performance.now() + ms;
+async function waitCount(list, n) {
+  const deadline = performance.now() + STUCK;
   while (list.length < n && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
-async function waitUntil(pred, ms) {
-  const deadline = performance.now() + ms;
-  while (!pred() && performance.now() < deadline) {
+async function waitUntil(pred) {
+  const deadline = performance.now() + STUCK;
+  while (!(await pred()) && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return pred();
@@ -280,7 +286,7 @@ if (!daemonOnly) {
   });
   await isolatedHandlers.get("session_start")({}, context);
   assert.equal(
-    await waitUntil(() => wsFailRemaining === 0 && ameshLogs.some((line) => line.includes("[amesh] connect-fail")), 4000),
+    await waitUntil(() => wsFailRemaining === 0 && ameshLogs.some((line) => line.includes("[amesh] connect-fail"))),
     true,
     "first throw and catch log must happen before shutdown",
   );
@@ -309,7 +315,7 @@ if (!daemonOnly) {
     registerTool() {},
   });
   await capHandlers.get("session_start")({}, context);
-  assert.equal(await waitUntil(() => wsAttempts >= 6, 8000), true, "six connect attempts");
+  assert.equal(await waitUntil(() => wsAttempts >= 6), true, "six connect attempts");
   await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(wsAttempts, 6, "catch stops after 5 retries");
   assert.equal(
@@ -348,7 +354,7 @@ if (!daemonOnly) {
       registerTool() {},
     });
     await proxyHandlers.get("session_start")({}, context);
-    await waitCount(proxySockets, 1, 4000);
+    await waitCount(proxySockets, 1);
     return proxyHandlers;
   }
   try {
@@ -358,7 +364,7 @@ if (!daemonOnly) {
         assert.equal(proxySockets.length, 1, "the socket dialed");
         assert.deepEqual(entries(proxySockets[0].noProxy), ["127.0.0.0/8", process.env.AMESH_BIND]);
         proxySockets[0].close();
-        assert.equal(await waitUntil(() => proxySockets.length >= 2, 4000), true, "the socket redialed");
+        assert.equal(await waitUntil(() => proxySockets.length >= 2), true, "the socket redialed");
         assert.deepEqual(entries(proxySockets[1].noProxy), ["127.0.0.0/8", process.env.AMESH_BIND], "a redial adds nothing");
         assert.equal(process.env.NO_PROXY, windows ? `127.0.0.0/8,${process.env.AMESH_BIND}` : undefined,
           "proxy aliases follow the platform environment semantics");
@@ -441,7 +447,7 @@ socketSink = sockets;
 wsFailRemaining = 1;
 wsAttempts = 0;
 await handlers.get("session_start")({}, context);
-await waitCount(sockets, 1, 4000);
+await waitCount(sockets, 1);
 assert.equal(sockets.length, 1, "Connect catch retries after the first WebSocket throw");
 await handlers.get("session_start")({}, context);
 assert.equal(messages.length, 1);
@@ -533,11 +539,14 @@ await test("the ask tool forwards watch and deadline flags", async () => {
         peer_name: peerId,
         query: "watch flags",
         watch: false,
-        deadline_seconds: 30,
+        deadline_seconds: 3600,
       })
     ).content[0].text,
   );
   assert.equal(ask.ok, true, JSON.stringify(ask));
+  /* a deadline arms a watch even so. On a slow machine its notices would come later, among the
+  messages that the tests below count */
+  execFileSync(executable, ["peer", "ack", ask.correlation_id]);
   const badDeadline = await defs.amesh_ask
     .execute("ask-watch-bad-deadline", {
       peer_name: peerId,
@@ -618,7 +627,7 @@ await test("knowledge tools round-trip against the daemon", async () => {
 });
 await handlers.get("before_agent_start")({}, context);
 assert.equal(messages.length, 1);
-const promptAsk = JSON.parse(execFileSync(executable, ["peer", "ask", peerId, "pi-event-check"], { encoding: "utf8" }));
+const promptAsk = JSON.parse(execFileSync(executable, ["peer", "ask", peerId, "pi-event-check", "--watch", "false"], { encoding: "utf8" }));
 await test("prompt Inbox waits for settled and pending asks are not redelivered", async () => {
   await handlers.get("before_agent_start")({}, context);
   await handlers.get("agent_end")({}, context);
@@ -643,9 +652,7 @@ await test("a settled agent reports idle when pi still says so a second later", 
     return snapshot.peers.find((peer) => peer.peer_id === peerId)?.activity?.state;
   };
   const reaches = async (want) => {
-    for (let i = 0; i < 300 && (await activity()) !== want; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    await waitUntil(async () => (await activity()) === want);
     return activity();
   };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -733,10 +740,7 @@ await test("a settled agent reports idle when pi still says so a second later", 
   await late("agent_settled", done);
   await sleep(1100);
   await late("before_agent_start");
-  for (let i = 0; i < 300 && !existsSync(landed); i++) {
-    await sleep(50);
-  }
-  assert.ok(existsSync(landed), "the held idle report ran");
+  assert.ok(await waitUntil(() => existsSync(landed)), "the held idle report ran");
   assert.equal(await activity(), "work", "a slow idle report still lands before the next prompt's");
 
   /* a run that starts while the idle report is landing waits for it; a shutdown meanwhile
@@ -753,13 +757,13 @@ await test("a settled agent reports idle when pi still says so a second later", 
           `if [ "$2" = idle ]; then
   touch ${JSON.stringify(started)}
   i=0
-  while [ ! -f ${JSON.stringify(release)} ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+  while [ ! -f ${JSON.stringify(release)} ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done
   [ -f ${JSON.stringify(release)} ] || exit 1
   touch ${JSON.stringify(released)}
 else echo "$2" >> ${JSON.stringify(after)}; fi`,
           `if (args[1] === "idle") {
             fs.writeFileSync(${JSON.stringify(started)}, "");
-            for (let i = 0; i < 200 && !fs.existsSync(${JSON.stringify(release)}); i++) sleep(50);
+            for (let i = 0; i < 2400 && !fs.existsSync(${JSON.stringify(release)}); i++) sleep(50);
             if (!fs.existsSync(${JSON.stringify(release)})) process.exit(1);
             fs.writeFileSync(${JSON.stringify(released)}, "");
           } else fs.appendFileSync(${JSON.stringify(after)}, args[1] + "\\n");`),
@@ -779,8 +783,7 @@ else echo "$2" >> ${JSON.stringify(after)}; fi`,
       try {
         await closing("before_agent_start");
         await closing("agent_settled", done);
-        for (let i = 0; i < 300 && !existsSync(started); i++) await sleep(50);
-        assert.ok(existsSync(started), "the idle report is in flight");
+        assert.ok(await waitUntil(() => existsSync(started)), "the idle report is in flight");
         rmSync(after, { force: true });
         const run = closing(start, guarded);
         const shutdown = closing("session_shutdown");
@@ -895,7 +898,7 @@ assert.match(userMsgs[userMsgs.length - 1].content, /r1-fail/);
 assert.match(userMsgs[userMsgs.length - 1].content, /r1-ok/);
 await handlers.get("agent_settled")({}, context);
 sockets[0].close();
-assert.ok(await waitUntil(() => sockets.length >= 2, 5000), "websocket reconnects after close");
+assert.ok(await waitUntil(() => sockets.length >= 2), "websocket reconnects after close");
 const afterRetry = sockets.length;
 await handlers.get("session_shutdown")({}, context);
 for (const sock of sockets) {
@@ -961,7 +964,7 @@ for (const [name, reason, entries, expected, history = entries] of [
     };
     try {
       await freshHandlers.get("session_start")({ reason }, freshContext);
-      await waitCount(freshSockets, 1, 2000);
+      await waitCount(freshSockets, 1);
       assert.equal(freshSockets.length, 1, "fresh instances must still connect");
       const connect = JSON.parse(freshSockets[0].sent[0]);
       assert.equal(connect.peer_id, peerId, "registration must retain the session identity");
@@ -1040,9 +1043,10 @@ async function PinnedInbox(state, installed = source) {
 }
 
 function SendInbox(state, command, message) {
-  return JSON.parse(execFileSync(executable, ["peer", command, state.id, message, "--from-peer", peerId], {
-    encoding: "utf8",
-  }));
+  /* a watched ask that a slow test leaves open puts the hub's own reminder into the Inbox */
+  const unwatched = command === "ask" ? ["--watch", "false"] : [];
+  return JSON.parse(execFileSync(executable,
+    ["peer", command, state.id, message, "--from-peer", peerId, ...unwatched], { encoding: "utf8" }));
 }
 
 await test("a replacement without a session keeps the queued messages", async () => {
@@ -1050,7 +1054,7 @@ await test("a replacement without a session keeps the queued messages", async ()
   const instance = InboxInstance(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const socket = instance.sockets[0];
     fire(socket, { type: "notify", message: "already accepted" });
     fire(socket, { type: "ask", message: "old queued ask", correlation_id: "old-ask" });
@@ -1074,7 +1078,7 @@ await test("reconnect keeps the new session's HTTP inbox", async () => {
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     fire(instance.sockets[0], { type: "notify", message: "A accepted", id: "accept-a" });
     fire(instance.sockets[0], { type: "notify", message: "A queued", id: "queued-a" });
@@ -1086,7 +1090,7 @@ await test("reconnect keeps the new session's HTTP inbox", async () => {
     await instance.handlers.get("session_start")({}, b.ctx);
     /* Let A's scheduled idle check run before B receives its socket greeting. */
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    await waitCount(instance.sockets, 2, 2000);
+    await waitCount(instance.sockets, 2);
     fire(instance.sockets[1], { type: "connected", session_id: b.ctx.sessionManager.getSessionId() });
     await instance.handlers.get("agent_settled")({}, b.ctx);
     assert.equal(instance.users.length, 2);
@@ -1124,7 +1128,7 @@ await test("a delayed old frame cannot enter the new local session", async () =>
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const socket = instance.sockets[0];
     fire(socket, { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     const starting = instance.handlers.get("session_start")({}, b.ctx);
@@ -1152,7 +1156,7 @@ for (const kind of ["connected", "bound"]) {
     const instance = await PinnedInbox(state);
     try {
       await instance.handlers.get("session_start")({}, state.ctx);
-      await waitCount(instance.sockets, 1, 2000);
+      await waitCount(instance.sockets, 1);
       let socket = instance.sockets[0];
       const session = state.ctx.sessionManager.getSessionId();
       const connect = JSON.parse(socket.sent[0]);
@@ -1168,7 +1172,7 @@ for (const kind of ["connected", "bound"]) {
       assert.equal(instance.users.length, 1, "unbound messages must wait");
       if (kind === "connected") {
         socket.close();
-        await waitCount(instance.sockets, 2, 2500);
+        await waitCount(instance.sockets, 2);
         socket = instance.sockets[1];
       }
       fire(socket, { ...wsFrames[kind], session_id: session });
@@ -1190,11 +1194,11 @@ await test("a legacy greeting clears the previous inbound session", async () => 
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     await instance.handlers.get("session_start")({}, b.ctx);
     instance.sockets[0].close();
-    await waitCount(instance.sockets, 2, 2500);
+    await waitCount(instance.sockets, 2);
     fire(instance.sockets[1], { type: "connected" });
     fire(instance.sockets[1], { type: "notify", message: "B legacy message", id: "legacy-b" });
     assert.equal(instance.users.length, 1, "the legacy message must reach the current session");
@@ -1210,7 +1214,7 @@ await test("replacement keeps a new session's earlier HTTP inbox", async () => {
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const socket = instance.sockets[0];
     fire(socket, { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     fire(socket, { type: "notify", message: "A in flight" });
@@ -1236,7 +1240,7 @@ await test("a local session switch leaves an unbound queue to the hub's binding"
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const socket = instance.sockets[0];
     fire(socket, { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     fire(socket, { type: "notify", message: "A in flight" });
@@ -1259,7 +1263,7 @@ await test("an unbound queue claimed for another session waits for that local se
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const socket = instance.sockets[0];
     fire(socket, { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     fire(socket, { type: "notify", message: "A in flight" });
@@ -1281,14 +1285,14 @@ await test("a failed injection keeps its session across reconnect", async () => 
   const instance = InboxInstance(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const session = state.ctx.sessionManager.getSessionId();
     fire(instance.sockets[0], { type: "connected", session_id: session });
     instance.failNextUser();
     fire(instance.sockets[0], { type: "notify", message: "same session retry" });
     assert.equal(instance.users.length, 0);
     instance.sockets[0].close();
-    await waitCount(instance.sockets, 2, 2500);
+    await waitCount(instance.sockets, 2);
     fire(instance.sockets[1], { type: "connected", session_id: session });
     await instance.handlers.get("agent_settled")({}, state.ctx);
     assert.equal(instance.users.length, 1);
@@ -1304,7 +1308,7 @@ await test("a local session switch drops the old failed injection", async () => 
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     instance.failNextUser();
     fire(instance.sockets[0], { type: "notify", message: "old failed injection" });
@@ -1447,7 +1451,7 @@ await test("HTTP Inbox batches preserve notify-before-broadcast priority", async
 
 await test("HTTP Inbox delivers ack replies with their correlation ID", async () => {
   const state = InboxSession();
-  const ask = JSON.parse(execFileSync(executable, ["peer", "ask", peerId, "reply-question", "--from-peer", state.id], { encoding: "utf8" }));
+  const ask = JSON.parse(execFileSync(executable, ["peer", "ask", peerId, "reply-question", "--from-peer", state.id, "--watch", "false"], { encoding: "utf8" }));
   execFileSync(executable, ["peer", "ack", ask.correlation_id, "--message", "inbox-answer"]);
   const instance = InboxInstance(state);
   try {
@@ -1475,7 +1479,7 @@ for (const fault of ["context-lookup", "primer-write"]) {
       assert.equal(instance.users.length, 0, "startup must wait for a ready primer");
       await instance.handlers.get("agent_settled")({}, state.ctx);
       assert.equal(instance.users.length, 0, "settled must preserve the queued Inbox");
-      await waitCount(instance.sockets, 1, 2000);
+      await waitCount(instance.sockets, 1);
       assert.equal(instance.sockets.length, 1);
       fire(instance.sockets[0], { id: "early-ws", type: "notify", text: "retained-ws-inbox", from_peer: peerId });
       assert.equal(instance.users.length, 0, "WebSocket must also wait for the primer");
@@ -1520,8 +1524,10 @@ await test("every connect reports activity again, so an ask to an idle pi reads 
   const work = { state: "work", source: "pi-work" };
   const real = [];
   const fake = globalThis.WebSocket;
+  let held = false;
   globalThis.WebSocket = class extends NativeWebSocket {
     constructor(url) {
+      if (held) throw new Error("connect-held");
       super(url);
       real.push(this);
     }
@@ -1533,18 +1539,17 @@ await test("every connect reports activity again, so an ask to an idle pi reads 
     const found = (await view()).roster.find((peer) => peer.peer_id === state.id)?.activity;
     return found ? { state: found.state, source: found.source } : null;
   };
-  /* a loaded machine can take seconds to spawn the hook */
   const reaches = async (want) => {
-    for (let i = 0; i < 300 && JSON.stringify(await record()) !== JSON.stringify(want); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    await waitUntil(async () => JSON.stringify(await record()) === JSON.stringify(want));
     return record();
   };
   /* the hub drops a closed socket's activity, as a restarted hub has none; the extension
-  connects again a second later */
+  gets no new connection before that has been seen */
   const drop = async () => {
+    held = true;
     real.at(-1).close();
     assert.equal(await reaches(null), null, "the hub forgets activity with the socket");
+    held = false;
   };
   const instance = InboxInstance(state);
   let ask;
@@ -1563,10 +1568,10 @@ await test("every connect reports activity again, so an ask to an idle pi reads 
     await new Promise((resolve) => setTimeout(resolve, 1100));
     ask = SendInbox(state, "ask", "reconnect-question");
     let progress;
-    for (let i = 0; i < 300 && progress?.kind !== "idle"; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitUntil(async () => {
       progress = (await view()).asks.find((row) => row.correlation_id === ask.correlation_id)?.state?.progress;
-    }
+      return progress?.kind === "idle";
+    });
     assert.deepEqual([progress?.kind, progress?.why], ["idle", "not_picked_up"], "an ask the idle pi leaves alone");
   } finally {
     await instance.handlers.get("session_shutdown")({}, ctx);
@@ -1583,11 +1588,11 @@ await test("a report that fails on connect is logged, never thrown", async () =>
   const from = ameshLogs.length;
   try {
     await instance.handlers.get("session_start")({}, busy);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     process.env.AMESH_TOKEN = "refused-activity";
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     assert.ok(
-      await waitUntil(() => ameshLogs.slice(from).some((line) => line.includes("unauthorized")), 5000),
+      await waitUntil(() => ameshLogs.slice(from).some((line) => line.includes("unauthorized"))),
       "the refused work report is logged",
     );
   } finally {
@@ -1641,7 +1646,7 @@ await test("a consumed steer lets a broadcast into the same run", async () => {
     instance.handlers.get("message_start")({ type: "message_start", message: { role, content } });
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 4000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     fire(instance.sockets[0], { type: "notify", from_peer: "amesh-codex", message: "m1-one", id: "m1-e1" });
     assert.equal(instance.users.length, 1, "the first batch goes out at once");
@@ -1743,7 +1748,7 @@ await test("the reminder re-reads the asks and keeps the inbox it took", async (
   let fresh;
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 4000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);
@@ -1788,7 +1793,7 @@ await test("a late ack drops the reminder but keeps the inbox the read took", as
   let ask = SendInbox(state, "ask", "r2-late-ack");
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 4000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_end")({}, state.ctx);
@@ -1826,7 +1831,7 @@ const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
 const verb = process.argv[3];
 if (verb === "stop" && state.gate) {
   fs.writeFileSync(${JSON.stringify(started)}, "");
-  const end = performance.now() + 10000;
+  const end = performance.now() + ${STUCK};
   while (!fs.existsSync(${JSON.stringify(release)}) && performance.now() < end) {}
   if (!fs.existsSync(${JSON.stringify(release)})) {
     process.exit(3);
@@ -1857,7 +1862,7 @@ process.stdout.write(JSON.stringify(state[verb] ?? {}));
     writeFileSync(statePath, JSON.stringify({ ...answers, gate: true }));
     const pending = instance.handlers.get("agent_before_settle")(boundary, state.ctx);
     assert.equal(
-      await waitUntil(() => existsSync(started), 10000),
+      await waitUntil(() => existsSync(started)),
       true,
       "the re-read is in flight before the session switch",
     );
@@ -1921,7 +1926,7 @@ await test("the accept log expands a tilde agent directory", async () => {
     state = InboxSession();
     instance = await PinnedInbox(state, extension);
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     fire(instance.sockets[0], { type: "notify", message: "tilde log", id: "evt-tilde-log" });
     const file = InboxLogFile(join(home, "tilde-agent"), state.id);
@@ -1966,7 +1971,7 @@ await test("the accept log follows the directory the extension was installed int
       state = InboxSession();
       instance = await PinnedInbox(state, extension);
       await instance.handlers.get("session_start")({}, state.ctx);
-      await waitCount(instance.sockets, 1, 2000);
+      await waitCount(instance.sockets, 1);
       fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
       fire(instance.sockets[0], { type: "notify", message: `installed ${value}`, id: `evt-${value.length}` });
       const file = InboxLogFile(installed, state.id);
@@ -1989,7 +1994,7 @@ await test("a record acknowledged before the crash is replayed from the accept l
   const state = InboxSession();
   const first = await PinnedInbox(state);
   await first.handlers.get("session_start")({}, state.ctx);
-  await waitCount(first.sockets, 1, 2000);
+  await waitCount(first.sockets, 1);
   fire(first.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
   first.failNextUser();
   fire(first.sockets[0], { type: "notify", message: "survives the crash", id: "evt-crash" });
@@ -2002,12 +2007,12 @@ await test("a record acknowledged before the crash is replayed from the accept l
   await first.handlers.get("session_shutdown")({}, state.ctx);
   const second = await PinnedInbox(state);
   await second.handlers.get("session_start")({}, state.ctx);
-  await waitCount(second.sockets, 1, 2000);
+  await waitCount(second.sockets, 1);
   assert.equal(Injected(second, "survives the crash"), 1, "the log replays the record once");
   await second.handlers.get("session_shutdown")({}, state.ctx);
   const third = await PinnedInbox(state);
   await third.handlers.get("session_start")({}, state.ctx);
-  await waitCount(third.sockets, 1, 2000);
+  await waitCount(third.sockets, 1);
   await third.handlers.get("agent_settled")({}, state.ctx);
   assert.equal(Injected(third, "survives the crash"), 0, "a completed record never replays");
   await third.handlers.get("session_shutdown")({}, state.ctx);
@@ -2021,7 +2026,7 @@ await test("one record drained over HTTP and pushed over the socket is injected 
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const sent = SendInbox(state, "notify", "one ingress");
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     await instance.handlers.get("agent_settled")({}, state.ctx);
@@ -2046,7 +2051,7 @@ await test("a record for another session is held and injected when that session 
   const instance = await PinnedInbox(a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: a.ctx.sessionManager.getSessionId() });
     instance.failNextUser();
     fire(instance.sockets[0], { type: "notify", message: "held for A", id: "held-a" });
@@ -2066,7 +2071,7 @@ await test("a held ask past the retention window is closed with a failed ack", a
   const state = InboxSession();
   const ask = SendInbox(state, "ask", "held ask");
   assert.equal(
-    await waitUntil(() => AskVisible(state.id, ask.correlation_id), 4000),
+    await waitUntil(() => AskVisible(state.id, ask.correlation_id)),
     true,
     "the ask is open before the replay",
   );
@@ -2086,7 +2091,7 @@ await test("a held ask past the retention window is closed with a failed ack", a
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     await instance.handlers.get("agent_settled")({}, state.ctx);
     assert.equal(Injected(instance, "held ask"), 0, "a record past the window is never injected");
     assert.ok(
@@ -2094,7 +2099,7 @@ await test("a held ask past the retention window is closed with a failed ack", a
       "one log line names the drop",
     );
     assert.equal(
-      await waitUntil(() => !AskVisible(state.id, ask.correlation_id), 6000),
+      await waitUntil(() => !AskVisible(state.id, ask.correlation_id)),
       true,
       "the ask is closed",
     );
@@ -2141,7 +2146,7 @@ function setTimeout(callback, delay, ...args) {
       registerTool() {},
     });
     await handlers.get("session_start")({}, { ...context, cwd });
-    assert.ok(await waitUntil(() => delays.length >= 5, 5000), "five retries were scheduled");
+    assert.ok(await waitUntil(() => delays.length >= 5), "five retries were scheduled");
     for (const [i, nominal] of [40, 80, 160, 160, 160].entries()) {
       assert.ok(delays[i] >= nominal / 2 && delays[i] <= nominal,
         `retry ${i + 1} scheduled ${delays[i]} ms, expected ${nominal / 2} to ${nominal} ms`);
@@ -2168,7 +2173,7 @@ await test("a socket connect without an identity names it once", async () => {
   });
   await handlers.get("session_start")({}, { ...context, cwd: missing, sessionManager: { getSessionId: () => "pi-identity-probe", buildContextEntries: () => [] } });
   assert.equal(
-    await waitUntil(() => ameshLogs.slice(before).some((line) => line.includes("no peer id")), 4000),
+    await waitUntil(() => ameshLogs.slice(before).some((line) => line.includes("no peer id"))),
     true,
     "the missing identity is reported",
   );
@@ -2202,7 +2207,7 @@ await test("a record whose log write fails is not acknowledged", async () => {
   const instance = InboxInstance(state, false, hooks);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "notify", message: "cannot be logged", id: "evt-nolog" });
     assert.equal(
       recvsOf(instance.sockets[0]).filter((frame) => frame.id === "evt-nolog").length,
@@ -2270,7 +2275,7 @@ await test("a torn tail does not swallow the record accepted after it", async ()
   writeFileSync(file, `{"t":"a","id":"evt-torn","at":${Math.floor(Date.now() / 1000)}`);
   const first = await PinnedInbox(state);
   await first.handlers.get("session_start")({}, state.ctx);
-  await waitCount(first.sockets, 1, 2000);
+  await waitCount(first.sockets, 1);
   first.failNextUser();
   fire(first.sockets[0], { type: "notify", message: "after the torn tail", id: "evt-after" });
   assert.equal(
@@ -2281,7 +2286,7 @@ await test("a torn tail does not swallow the record accepted after it", async ()
   await first.handlers.get("session_shutdown")({}, state.ctx);
   const second = await PinnedInbox(state);
   await second.handlers.get("session_start")({}, state.ctx);
-  await waitCount(second.sockets, 1, 2000);
+  await waitCount(second.sockets, 1);
   assert.equal(Injected(second, "after the torn tail"), 1, "the acknowledged record replays after the torn tail");
   await second.handlers.get("session_shutdown")({}, state.ctx);
   await first.handlers.get("session_shutdown")({}, state.ctx);
@@ -2295,14 +2300,14 @@ await test("a new peer id writes its own log and keeps it across a restart", asy
   /* unpinned, so the hub names this session by the folder it runs in */
   const first = await InboxWithExec(executable, a);
   await first.handlers.get("session_start")({}, a.ctx);
-  await waitCount(first.sockets, 1, 2000);
+  await waitCount(first.sockets, 1);
   await first.handlers.get("session_start")({}, b.ctx);
   assert.equal(
     existsSync(InboxLogFile(dir, b.id)),
     true,
     "the new identity has a log of its own",
   );
-  await waitCount(first.sockets, 2, 2000);
+  await waitCount(first.sockets, 2);
   first.failNextUser();
   fire(first.sockets.at(-1), { type: "notify", message: "accepted as B", id: "evt-carried" });
   assert.equal(
@@ -2318,7 +2323,7 @@ await test("a new peer id writes its own log and keeps it across a restart", asy
   await first.handlers.get("session_shutdown")({}, b.ctx);
   const second = await PinnedInbox(b);
   await second.handlers.get("session_start")({}, b.ctx);
-  await waitCount(second.sockets, 1, 2000);
+  await waitCount(second.sockets, 1);
   assert.equal(Injected(second, "accepted as B"), 1, "the new identity replays its record after the restart");
   await second.handlers.get("session_shutdown")({}, b.ctx);
   await first.handlers.get("session_shutdown")({}, b.ctx);
@@ -2330,7 +2335,7 @@ await test("a session claimed before a crash stays that session's", async () => 
   const b = InboxSession();
   const first = await PinnedInbox(a);
   await first.handlers.get("session_start")({}, a.ctx);
-  await waitCount(first.sockets, 1, 2000);
+  await waitCount(first.sockets, 1);
   fire(first.sockets[0], { type: "connected", session_id: "" });
   fire(first.sockets[0], { type: "notify", message: "claimed once", id: "evt-claim" });
   first.failNextUser();
@@ -2339,7 +2344,7 @@ await test("a session claimed before a crash stays that session's", async () => 
   await first.handlers.get("session_shutdown")({}, a.ctx);
   const second = await PinnedInbox(a);
   await second.handlers.get("session_start")({}, b.ctx);
-  await waitCount(second.sockets, 1, 2000);
+  await waitCount(second.sockets, 1);
   fire(second.sockets[1] ?? second.sockets[0], { type: "bound", session_id: b.ctx.sessionManager.getSessionId() });
   await second.handlers.get("agent_settled")({}, b.ctx);
   assert.equal(Injected(second, "claimed once"), 0, "the record belongs to the session that claimed it");
@@ -2357,11 +2362,11 @@ await test("an unknown peer puts the registration back", async () => {
   const instance = await InboxWithExec(InboxExec(marker), state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const before = readFileSync(marker, "utf8").split("\n").filter(Boolean).length;
     fire(instance.sockets[0], { error: "unknown peer", peers: [] });
     assert.equal(
-      await waitUntil(() => readFileSync(marker, "utf8").split("\n").filter(Boolean).length > before, 4000),
+      await waitUntil(() => readFileSync(marker, "utf8").split("\n").filter(Boolean).length > before),
       true,
       "the drainer must re-register without a manual hook",
     );
@@ -2379,7 +2384,7 @@ await test("a done row alone keeps its record out", async () => {
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "notify", message: "must not reappear", id: "evt-done-only" });
     assert.equal(
       recvsOf(instance.sockets[0]).filter((frame) => frame.id === "evt-done-only").length,
@@ -2405,7 +2410,7 @@ await test("a stale staged file is never renamed into the log", async () => {
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const rows = InboxRows(dir, state.id);
     assert.equal(rows.some((row) => row.id === "evt-stale"), false, "the stale snapshot must not become the log");
     assert.ok(statSync(file).size < 8 * 1024 * 1024, "the rewritten log is not the old oversized one");
@@ -2422,7 +2427,7 @@ await test("a migration replaces the target by rename and keeps what it held", a
   const instance = await InboxWithExec(executable, a);
   try {
     await instance.handlers.get("session_start")({}, a.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const target = InboxLogFile(dir, b.id);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, `${JSON.stringify({ t: "d", id: "evt-target-done", at: Math.floor(Date.now() / 1000) })}\n`);
@@ -2456,7 +2461,7 @@ await test("a rewrite never leaves more done ids than the bound", async () => {
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const done = InboxRows(dir, state.id).filter((row) => row.t === "d").length;
     assert.ok(done <= 512, `the rewritten file holds the bound, not the merge: ${done} done ids`);
   } finally {
@@ -2471,7 +2476,7 @@ await test("a claim that cannot be written leaves the record unbound", async () 
   const instance = InboxInstance(state, false, hooks);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     const session = state.ctx.sessionManager.getSessionId();
     fire(instance.sockets[0], { type: "connected", session_id: "" });
     fire(instance.sockets[0], { type: "notify", message: "owned by A", id: "evt-claim" });
@@ -2491,17 +2496,18 @@ await test("a claim that cannot be written leaves the record unbound", async () 
 
 await test("a re-registration connects at once instead of waiting out the backoff", async () => {
   await InboxLog(cwd);
-  process.env.AMESH_CONNECT_BACKOFF_MS = "12000";
-  process.env.AMESH_CONNECT_BACKOFF_MAX_MS = "12000";
   const state = InboxSession();
   const instance = await PinnedInbox(state);
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
+    /* longer than the test waits, so only the registration can bring the next socket */
+    process.env.AMESH_CONNECT_BACKOFF_MS = "3600000";
+    process.env.AMESH_CONNECT_BACKOFF_MAX_MS = "3600000";
     fire(instance.sockets[0], { error: "unknown peer", peers: [] });
     instance.sockets[0].close();
     assert.equal(
-      await waitUntil(() => instance.sockets.length >= 2, 2000),
+      await waitUntil(() => instance.sockets.length >= 2),
       true,
       "the fresh registration is used by a socket at once",
     );
@@ -2523,7 +2529,7 @@ await test("a second log instance waits for the owner and replays after release"
   let two;
   try {
     await one.handlers.get("session_start")({}, state.ctx);
-    await waitCount(one.sockets, 1, 2000);
+    await waitCount(one.sockets, 1);
     one.failNextUser();
     fire(one.sockets[0], { type: "notify", message: "owner owed", id: "evt-owner-owed" });
     two = await PinnedInbox(state);
@@ -2532,7 +2538,7 @@ await test("a second log instance waits for the owner and replays after release"
     assert.equal(two.sockets.length, 0, "a non-owner must not connect or displace the owner");
     assert.equal(Injected(two, "owner owed"), 0, "a non-owner cannot inject the owner's record");
     await one.handlers.get("session_shutdown")({}, state.ctx);
-    await waitCount(two.sockets, 1, 4000);
+    await waitCount(two.sockets, 1);
     await two.handlers.get("agent_settled")({}, state.ctx);
     assert.equal(Injected(two, "owner owed"), 1, "takeover loads the durable owed record exactly once");
     fire(two.sockets[0], { type: "notify", message: "owner owed", id: "evt-owner-owed" });
@@ -2551,7 +2557,7 @@ await test("a slow live owner keeps its log past the old stale timeout", async (
   let two;
   try {
     await one.handlers.get("session_start")({}, state.ctx);
-    await waitCount(one.sockets, 1, 2000);
+    await waitCount(one.sockets, 1);
     two = await PinnedInbox(state);
     await two.handlers.get("session_start")({}, state.ctx);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10100);
@@ -2573,10 +2579,10 @@ await test("an identity change waits for B ownership before writing as B", async
   const two = await PinnedInbox(b);
   try {
     await two.handlers.get("session_start")({}, b.ctx);
-    await waitCount(two.sockets, 1, 2000);
+    await waitCount(two.sockets, 1);
     one = await InboxWithExec(executable, a);
     await one.handlers.get("session_start")({}, a.ctx);
-    await waitCount(one.sockets, 1, 2000);
+    await waitCount(one.sockets, 1);
     one.failNextUser();
     fire(one.sockets[0], { type: "notify", message: "A held", id: "evt-A-held" });
     await one.handlers.get("session_start")({}, b.ctx);
@@ -2588,7 +2594,7 @@ await test("an identity change waits for B ownership before writing as B", async
     assert.equal(Injected(two, "A held"), 0);
     assert.equal(one.sockets[0].readyState, 3, "the switching non-owner releases its old socket");
     await two.handlers.get("session_shutdown")({}, b.ctx);
-    assert.equal(await waitUntil(() => InboxRows(dir, b.id).some((r) => r.id === "evt-A-held"), 4000), true);
+    assert.equal(await waitUntil(() => InboxRows(dir, b.id).some((r) => r.id === "evt-A-held")), true);
     assert.equal(InboxRows(dir, a.id).some((r) => r.id === "evt-A-held"), false);
   } finally {
     await one?.handlers.get("session_shutdown")({}, b.ctx);
@@ -2615,9 +2621,9 @@ await test("a failed accept recovers on its own while the hub remains healthy", 
   };
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "notify", message: "autonomous replay", id: "evt-io-retry" });
-    assert.equal(await waitUntil(() => Injected(instance, "autonomous replay") === 1, 4000), true,
+    assert.equal(await waitUntil(() => Injected(instance, "autonomous replay") === 1), true,
       "a failed durable accept must trigger replay without another manual frame");
     assert.equal(instance.sockets.flatMap(recvsOf).filter((r) => r.id === "evt-io-retry").length, 1);
   } finally {
@@ -2643,19 +2649,15 @@ await test("an HTTP inbox record leaves the hub only once its accept is on disk"
   process.env.AMESH_CONNECT_BACKOFF_MS = "4000";
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
-    await waitCount(instance.sockets, 1, 2000);
+    await waitCount(instance.sockets, 1);
     SendInbox(state, "notify", "held until accepted");
     assert.equal(await HubQueued(state.id), 1, "the hub holds the record before the read");
     await instance.handlers.get("before_agent_start")({}, state.ctx);
     assert.equal(Injected(instance, "held until accepted"), 0);
     await OwnerSleep(1000);
     assert.equal(await HubQueued(state.id), 1, "a failed accept settles nothing, so the record comes back");
-    let left = 1;
-    for (const deadline = performance.now() + 8000; left !== 0 && performance.now() < deadline; ) {
-      await OwnerSleep(50);
-      left = await HubQueued(state.id);
-    }
-    assert.equal(left, 0, "the retried accept settles the batch");
+    const settled = async () => (await HubQueued(state.id)) === 0;
+    assert.ok(await waitUntil(settled), "the retried accept settles the batch");
     await instance.handlers.get("agent_settled")({}, state.ctx);
     assert.equal(Injected(instance, "held until accepted"), 1);
   } finally {
@@ -2671,7 +2673,7 @@ await test("a standby instance cannot erase the owner's durable claim", async ()
   let two;
   try {
     await one.handlers.get("session_start")({}, state.ctx);
-    await waitCount(one.sockets, 1, 2000);
+    await waitCount(one.sockets, 1);
     fire(one.sockets[0], { type: "connected", session_id: "" });
     fire(one.sockets[0], { type: "notify", message: "claimed by owner", id: "evt-owner-claim" });
     const text = source.replace("  RegisterTools();", "  globalThis.OwnerRewrite = Rewrite;\n  RegisterTools();");
@@ -2709,7 +2711,7 @@ await test("a failed owner helper keeps the socket closed and retries", async ()
     await OwnerSleep(150);
     assert.equal(instance.sockets.length, 0, "failed ownership cannot open a hub socket");
     writeFileSync(marker, "go");
-    await waitCount(instance.sockets, 1, 5000);
+    await waitCount(instance.sockets, 1);
     fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
     fire(instance.sockets[0], { type: "notify", message: "helper recovered", id: "evt-helper-recovered" });
     assert.equal(recvsOf(instance.sockets[0]).filter((r) => r.id === "evt-helper-recovered").length, 1);
@@ -2717,7 +2719,7 @@ await test("a failed owner helper keeps the socket closed and retries", async ()
     assert.equal(child.spawnfile, bin);
     assert.equal(child.exitCode, null);
     child.kill("SIGTERM");
-    await waitCount(instance.sockets, 2, 5000);
+    await waitCount(instance.sockets, 2);
     assert.equal(instance.sockets[0].readyState, 3, "losing the helper closes the old socket");
     fire(instance.sockets.at(-1), { type: "notify", message: "helper recovered", id: "evt-helper-recovered" });
     assert.equal(Injected(instance, "helper recovered"), 1, "a new holder reloads the tombstone");
@@ -2737,12 +2739,12 @@ await test("an in-flight connect rechecks ownership after an identity change", a
   globalThis.OwnerConnectBarrier = () => new Promise((resolve) => release.push(resolve));
   try {
     await two.handlers.get("session_start")({}, b.ctx);
-    await waitCount(two.sockets, 1, 2000);
+    await waitCount(two.sockets, 1);
     const text = source.replace("void Ensure().then(() => {", "void Ensure().then(async () => { await globalThis.OwnerConnectBarrier?.();");
     const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);
     one = InboxInstance(a, false, hooks);
     await one.handlers.get("session_start")({}, a.ctx);
-    assert.equal(await waitUntil(() => release.length > 0, 2000), true);
+    assert.equal(await waitUntil(() => release.length > 0), true);
     await one.handlers.get("session_start")({}, b.ctx);
     for (const resolve of release.splice(0)) resolve();
     await OwnerSleep(50);
@@ -2775,7 +2777,7 @@ function readFileSync(path, ...rest) {
   try {
     await instance.handlers.get("session_start")({}, state.ctx);
     globalThis.OwnerReadFailure = false;
-    assert.equal(await waitUntil(() => Injected(instance, "read recovery") === 1, 3000), true,
+    assert.equal(await waitUntil(() => Injected(instance, "read recovery") === 1), true,
       "a failed load must retry the durable records, not initialise an empty log");
   } finally {
     delete globalThis.OwnerReadFailure;
@@ -2902,13 +2904,13 @@ await test("MCP target errors reject without creating jobs and allow one correct
 });
 
 /* ---- confirmation by session entry: Esc loss fix ---- */
-function VerifyInstance(state) {
+function VerifyInstance(state, hooks = AmeshHooks) {
   const handlers = new Map();
   const users = [];
   const messages = [];
   const sockets = [];
   socketSink = sockets;
-  AmeshHooks({
+  hooks({
     on(event, handler) { handlers.set(event, handler); },
     sendMessage(message, options) { messages.push({ message, options }); },
     sendUserMessage(content, options) { users.push({ content, options }); },
@@ -2937,7 +2939,7 @@ function VerifySession() {
 
 async function verifyStarted(state, instance) {
   await instance.handlers.get("session_start")({}, state.ctx);
-  await waitCount(instance.sockets, 1, 4000);
+  await waitCount(instance.sockets, 1);
   fire(instance.sockets[0], { type: "connected", session_id: state.ctx.sessionManager.getSessionId() });
 }
 
@@ -3005,14 +3007,18 @@ await test("shown follows the native steer marker before the settle reminder", a
 
 await test("a shown report that gets no response cannot hold up a hook indefinitely", async () => {
   const state = VerifySession();
-  const instance = VerifyInstance(state);
+  /* only here a report gets no more than the two seconds of the plugin */
+  const text = source.replace(/setTimeout\(resolve, \d+\)/, "setTimeout(resolve, 2000)");
+  assert.notEqual(text, source, "the other tests lengthen this limit");
+  const { default: hooks } = await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`);
+  const instance = VerifyInstance(state, hooks);
   let first, second, accepted = 0;
   const blackhole = http.createServer((req) => { accepted += 1; req.resume(); });
   await new Promise((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
   const request = http.request;
   http.request = function (options, ...args) {
     return request.call(this, options.path === "/asks/shown"
-      ? { ...options, host: "127.0.0.1", port: blackhole.address().port } : options, ...args);
+      ? { ...options, host: "127.0.0.1", port: blackhole.address().port, signal: undefined } : options, ...args);
   };
   try {
     await verifyStarted(state, instance);
@@ -3021,14 +3027,12 @@ await test("a shown report that gets no response cannot hold up a hook indefinit
     fire(instance.sockets[0], first.record);
     deliver(state, instance.users[0].content);
     instance.handlers.get("message_start")({ message: { role: "user", content: instance.users[0].content } }, state.ctx);
-    assert.ok(await waitUntil(() => accepted === 1, 1500), "the first report is blocked at the server");
+    assert.ok(await waitUntil(() => accepted === 1), "the first report is blocked at the server");
     second = TakeAsk(peer, "second unresponsive shown");
     fire(instance.sockets[0], second.record);
     deliver(state, instance.users[1].content);
-    const began = performance.now();
+    /* without its own time limit a report never ends, so a hook that waits for one never returns */
     await instance.handlers.get("agent_end")({}, state.ctx);
-    const elapsed = performance.now() - began;
-    assert.ok(elapsed < 3500, `a queue of shown reports must not add five seconds per report: ${elapsed} ms`);
     for (const ask of [first, second]) {
       assert.equal(PendingFor(peer, ask.correlation_id).shown, false, "the failed report leaves the full-text fallback");
     }

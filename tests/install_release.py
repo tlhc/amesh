@@ -22,7 +22,7 @@ import urllib.request
 from unittest.mock import patch
 
 import upgrade_state
-from upgrade_state import (UpgradeState, historical_repo, previous_platform_release, restore_backup, schema,
+from upgrade_state import (STUCK, UpgradeState, historical_repo, previous_platform_release, restore_backup, schema,
                            verify_historical_archive, version_key)
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -190,7 +190,8 @@ class InstallReleaseTests(unittest.TestCase):
         self.env = {key: val for key, val in os.environ.items()
                     if not key.startswith(("AMESH_", "OPENCODE_", "XDG_", "PI_", "CODEX_", "CLAUDE_"))}
         self.env.update(HOME=str(self.home), CARGO_HOME=str(self.home / ".cargo"),
-                        TMPDIR=str(self.scratch), AMESH_STATE=str(self.home / "custom.db"))
+                        TMPDIR=str(self.scratch), AMESH_STATE=str(self.home / "custom.db"), AMESH_GIT_SECS="60",
+                        AMESH_REQUEST_SECS="60")
         self.env["PATH"] = os.pathsep.join(item for item in os.environ["PATH"].split(os.pathsep)
                                            if not (Path(item) / "amesh").exists())
         tools = self.root / "tools"
@@ -286,7 +287,7 @@ class InstallReleaseTests(unittest.TestCase):
     def run_installer(self, *args):
         return subprocess.run(["sh", self.install, *args], env=self.env, text=True,
                               capture_output=True, stdin=subprocess.DEVNULL, start_new_session=True,
-                              timeout=65)
+                              timeout=STUCK)
 
     def register_cargo(self, root=None, version=None):
         root = root or self.cargo
@@ -425,7 +426,7 @@ class InstallReleaseTests(unittest.TestCase):
             [sys.executable, "-c",
              "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
              "/bin/sh", str(self.install), "--cleanup"],
-            env=self.env, input="\n", text=True, capture_output=True, timeout=15)
+            env=self.env, input="\n", text=True, capture_output=True, timeout=STUCK)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("[y/N]", result.stdout)
         self.assertEqual(self.server.requests, [])
@@ -580,7 +581,7 @@ class InstallReleaseTests(unittest.TestCase):
         download = self.root / "previous"
         download.mkdir()
         subprocess.run(["gh", "release", "download", tag, "--repo", repo, "--dir", download,
-                        "--pattern", bundle + ".tar.gz", "--pattern", "SHA256SUMS"], check=True, timeout=90)
+                        "--pattern", bundle + ".tar.gz", "--pattern", "SHA256SUMS"], check=True, timeout=STUCK)
         archive = download / (bundle + ".tar.gz")
         verify_historical_archive(archive, download / "SHA256SUMS")
         self.target.parent.mkdir(parents=True)
@@ -594,7 +595,7 @@ class InstallReleaseTests(unittest.TestCase):
 
         def cli(*args):
             result = subprocess.run([self.target, *args], env=self.env, cwd=self.home,
-                                    capture_output=True, text=True, timeout=15)
+                                    capture_output=True, text=True, timeout=STUCK)
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout
 
@@ -607,18 +608,18 @@ class InstallReleaseTests(unittest.TestCase):
         def stop():
             if daemon.poll() is None:
                 daemon.terminate()
-                daemon.wait(timeout=10)
+                daemon.wait(timeout=STUCK)
             log.close()
 
         self.addCleanup(stop)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def health():
-            with opener.open(f"http://{self.env['AMESH_BIND']}/health", timeout=1) as answer:
+            with opener.open(f"http://{self.env['AMESH_BIND']}/health", timeout=STUCK) as answer:
                 return json.load(answer)
 
         def wait_healthy(process, version):
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STUCK
             while True:
                 try:
                     answer = health()
@@ -639,7 +640,7 @@ class InstallReleaseTests(unittest.TestCase):
         sample.seed()
 
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         sample.capture_timer(state)
         if legacy_tag:
             with closing(sqlite3.connect(state)) as database:
@@ -669,14 +670,14 @@ class InstallReleaseTests(unittest.TestCase):
             fresh_env = dict(self.env, AMESH_STATE=str(fresh_state), AMESH_BIND=fresh_bind)
             fresh = subprocess.Popen([BINARY, "serve"], env=fresh_env, cwd=self.home, stdout=log, stderr=log)
             try:
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + STUCK
                 while not fresh_state.exists():
                     self.assertIsNone(fresh.poll(), "fresh reference hub exited")
                     self.assertLess(time.monotonic(), deadline, "fresh reference hub did not start")
                     time.sleep(0.1)
                 while True:
                     try:
-                        with opener.open(f"http://{fresh_bind}/health", timeout=1):
+                        with opener.open(f"http://{fresh_bind}/health", timeout=STUCK):
                             break
                     except OSError:
                         self.assertIsNone(fresh.poll(), "fresh reference hub exited")
@@ -685,7 +686,7 @@ class InstallReleaseTests(unittest.TestCase):
             finally:
                 if fresh.poll() is None:
                     fresh.terminate()
-                fresh.wait(timeout=10)
+                fresh.wait(timeout=STUCK)
             migrated_schema = schema(state)
             for table, expected_columns in schema(fresh_state).items():
                 self.assertEqual(migrated_schema.get(table), expected_columns, f"legacy schema {table}")
@@ -712,19 +713,19 @@ class InstallReleaseTests(unittest.TestCase):
         self.assertTrue(upgraded == fresh, "the upgraded Pi extension must match a fresh setup by the new binary")
 
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
         wait_healthy(daemon, tag[1:])
         sample.check(old_binary, drain=False)
         written = sample.cli("peer", "notify", "worker", "old version writes after upgrade", "--from-peer", "sender")
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
         wait_healthy(daemon, tag[1:])
         saved = sample.request("/asks/pending?peer_id=worker")
         self.assertEqual([row["id"] for row in saved["inbox"]], [written["id"]], "old hub's write persisted")
         daemon.terminate()
-        daemon.wait(timeout=10)
+        daemon.wait(timeout=STUCK)
         print("old hub read and wrote upgraded state", flush=True)
         restore_backup(self, backup, state)
         daemon = subprocess.Popen([old_binary, "serve"], env=self.env, cwd=self.home, stdout=log, stderr=log)
@@ -740,7 +741,7 @@ class InstallReleaseTests(unittest.TestCase):
         def stop():
             if daemon.poll() is None:
                 daemon.terminate()
-                daemon.wait(timeout=10)
+                daemon.wait(timeout=STUCK)
             daemon.stderr.close()
         self.addCleanup(stop)
         for _ in range(80):
