@@ -2378,7 +2378,12 @@ fn router(app: App) -> Router {
             "/jobs/{id}",
             get(show_job).patch(update_job).delete(delete_job),
         )
-        .route("/jobs/{id}/cancel", post(cancel_job))
+        /* reads the body it has no use for: one that comes after the answer meets a closed
+        connection, and Windows then drops the answer too */
+        .route(
+            "/jobs/{id}/cancel",
+            post(|app, headers, id, _: axum::body::Bytes| cancel_job(app, headers, id)),
+        )
         .route("/jobs/{id}/history", get(show_job_history))
         .route("/gc", post(gc_state))
         .route("/snapshot", get(snapshot))

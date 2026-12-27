@@ -100,13 +100,25 @@ fn test_app() -> (Router, TempState) {
 }
 
 async fn json_req(app: Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (read, mut was_read) = tokio::sync::oneshot::channel();
+    let body = body.to_string();
+    let body = futures_util::stream::once(async move {
+        let _ = read.send(());
+        Ok::<_, std::convert::Infallible>(body)
+    });
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
+        .body(Body::from_stream(body))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
+    /* amesh sends a body with every request but GET and DELETE; one that comes after the answer
+    meets a closed connection, and Windows then drops the answer too */
+    assert!(
+        matches!(method, "GET" | "DELETE") || was_read.try_recv().is_ok(),
+        "{method} {uri} was answered before its body was read"
+    );
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
