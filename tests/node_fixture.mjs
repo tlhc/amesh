@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { chmodSync, copyFileSync, writeFileSync } from "node:fs";
 
@@ -11,6 +12,9 @@ export const STUCK = Number(process.env.AMESH_TEST_STUCK_MS) || HANG;
 
 /* a port nobody listens on. Not 1: fetch and WebSocket refuse that one by themselves */
 export const CLOSED = 2;
+
+/* a connection that never opens, as to a hub whose machine is off: what an http.Agent creates */
+export const NeverOpens = () => Object.assign(new Socket(), { connecting: true });
 
 export async function Until(predicate, message) {
   const deadline = performance.now() + STUCK;

@@ -1294,6 +1294,26 @@ fn an_activity_report_gets_a_one_second_budget() {
     assert_eq!(request_timeout("/peers", None), Duration::from_secs(5));
 }
 
+/* the second request is out of time before it starts, so nothing of it was sent */
+#[test]
+fn only_a_request_that_reached_a_socket_has_an_unknown_outcome() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = server.local_addr().unwrap();
+    /* hangs up on the first request instead of answering it */
+    thread::spawn(move || while !received_http_request(&mut server.accept().unwrap().0) {});
+    let failed = |limit| send(bind, "GET", "/peers", None, None, limit, limit).unwrap_err();
+    let lost = failed(STUCK);
+    assert!(
+        matches!(lost.downcast_ref(), Some(HubError::Incomplete(_))),
+        "{lost}"
+    );
+    let unsent = failed(Duration::ZERO);
+    assert!(
+        matches!(unsent.downcast_ref(), Some(HubError::Unreachable(_))),
+        "{unsent}"
+    );
+}
+
 #[test]
 fn only_a_health_answer_is_cut_off_at_its_cap() {
     /* answers one request with the JSON padded with spaces to the given length */

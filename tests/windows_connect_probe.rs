@@ -7,6 +7,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use ureq::unversioned::resolver::DefaultResolver;
+
 /* only a hang lasts this long, so the limit never measures the machine */
 const STUCK: Duration = Duration::from_secs(120);
 
@@ -16,6 +18,14 @@ fn config() -> ureq::config::Config {
         .timeout_global(Some(STUCK))
         .timeout_connect(Some(STUCK))
         .build()
+}
+
+fn patched_agent() -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config(),
+        tcp::LoopbackConnector::default(),
+        DefaultResolver::default(),
+    )
 }
 
 /* without the patch every refusal takes about two seconds, so one quick refusal is proof;
@@ -60,7 +70,7 @@ fn closed_loopback_connect_diagnostic() {
     assert!(refused_quickly("patched TCP", || {
         tcp::tcp_connect_timeout(&addr, STUCK).unwrap_err().kind()
     }));
-    let agent = tcp::http_agent(config());
+    let agent = patched_agent();
     let url = format!("http://{addr}/health");
     assert!(refused_quickly("patched ureq", || {
         match agent.get(&url).call().unwrap_err() {
@@ -112,7 +122,7 @@ fn loopback_http_reuses_the_socket_and_preserves_read_timeout() {
             }
         }
     });
-    let agent = tcp::http_agent(config());
+    let agent = patched_agent();
     let url = format!("http://{addr}/health");
     for _ in 0..2 {
         let mut response = agent.get(&url).call().unwrap();

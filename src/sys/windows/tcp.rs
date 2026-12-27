@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
     time::Duration as UreqDuration, ConnectionDetails, Connector, DefaultConnector, Transport,
 };
@@ -71,7 +70,7 @@ pub(crate) fn tcp_connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::R
 }
 
 #[derive(Debug, Default)]
-struct LoopbackConnector(DefaultConnector);
+pub(crate) struct LoopbackConnector(DefaultConnector);
 
 impl Connector for LoopbackConnector {
     type Out = Box<dyn Transport>;
@@ -130,12 +129,4 @@ impl Connector for LoopbackConnector {
             chained,
         )
     }
-}
-
-pub(crate) fn http_agent(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(
-        config,
-        LoopbackConnector::default(),
-        DefaultResolver::default(),
-    )
 }

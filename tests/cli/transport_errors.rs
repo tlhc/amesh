@@ -281,6 +281,36 @@ fn refused_connect_keeps_connect_diagnostic() {
     assert!(!error.contains("outcome unknown"), "{error}");
 }
 
+/* as when the hub's machine is off: the queue here has one place and nobody empties it, so the next
+connection never opens. The request was not sent, whichever of the two limits ends the wait */
+#[cfg(unix)]
+#[test]
+fn a_connection_that_never_opens_is_not_an_unknown_outcome() {
+    use std::os::fd::AsRawFd;
+    let sandbox = Sandbox::new();
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(unsafe { libc::listen(hub.as_raw_fd(), 1) }, 0);
+    let bind = hub.local_addr().unwrap();
+    let mut queue = Vec::new();
+    while let Ok(waiting) = TcpStream::connect_timeout(&bind, QUIET) {
+        queue.push(waiting);
+    }
+    for limit in ["", "1"] {
+        let output = sandbox.run_text(
+            &["peer", "ack", "ask-1", "--message", "answer"],
+            "",
+            &[
+                ("AMESH_BIND", &bind.to_string()),
+                ("AMESH_REQUEST_SECS", limit),
+            ],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(error.contains("amesh daemon unreachable"), "{error}");
+        assert!(!error.contains("outcome unknown"), "{error}");
+    }
+}
+
 #[test]
 fn hook_transport_loss_stays_successful() {
     let sandbox = Sandbox::new();

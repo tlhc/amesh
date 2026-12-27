@@ -624,10 +624,12 @@ export default function AmeshHooks(pi) {
           !/:\d+$/.test(bind) || port > 65535) {
         throw new Error(`invalid AMESH_BIND: ${bind}`);
       }
+      /* until the connection opens nothing has been sent, whatever the error is */
+      let connected = false;
       const failed = (error) => {
-        const reason = error.code === "ECONNREFUSED" || error.code === "ENETUNREACH"
-          ? "amesh daemon unreachable"
-          : "amesh hub response incomplete; outcome unknown";
+        const reason = connected
+          ? "amesh hub response incomplete; outcome unknown"
+          : "amesh daemon unreachable";
         reject(new Error(`${reason} at ${bind}: ${error.message}`));
       };
       const req = http.request({
@@ -656,9 +658,13 @@ export default function AmeshHooks(pi) {
       });
       req.on("error", failed);
       req.on("socket", (socket) => {
-        if (!socket.connecting) return;
+        connected = !socket.connecting;
+        if (connected) return;
         const timer = setTimeout(() => req.destroy(new Error("connection timed out")), 2000);
-        socket.once("connect", () => clearTimeout(timer));
+        socket.once("connect", () => {
+          connected = true;
+          clearTimeout(timer);
+        });
         req.once("close", () => clearTimeout(timer));
       });
       req.end(JSON.stringify(body));

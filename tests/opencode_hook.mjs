@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CLOSED, Lengthen, Patience, STUCK, Until } from "./node_fixture.mjs";
+import { CLOSED, Lengthen, NeverOpens, Patience, STUCK, Until } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -72,7 +72,7 @@ http.request = (options, callback) => {
   const fault = isActivity ? activityFault : undefined;
   if (fault) activityFault = undefined;
   const request = originalRequest(
-    fault ? { ...options, port: fault.port } : options,
+    fault ? { ...options, port: fault.port, agent: fault.agent ?? options.agent } : options,
     callback,
   );
   if (!isActivity) return request;
@@ -633,10 +633,10 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       await Until(() =>
         activityRequests.filter(r => r.body?.session_id === "opencode:ses_fault").length >= 2 &&
         activityBusy === 0, "both opening reports settled");
-      const before = activityRequests.length;
       /* real loopback boundaries: a dead port refuses, a silent server never answers
       (the one-second budget must abandon it), a cutting server loses the response
-      after the request landed */
+      after the request landed, and a kept connection after it has carried one report.
+      Only the connection that never opens is made up */
       const silent = net.createServer((socket) => socket.resume());
       silent.listen(0, "127.0.0.1");
       await once(silent, "listening");
@@ -645,9 +645,33 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       });
       cutting.listen(0, "127.0.0.1");
       await once(cutting, "listening");
+      let answered = 0;
+      const kept = http.createServer(async (request, response) => {
+        await once(request.resume(), "end");
+        if (answered++) response.destroy();
+        else response.end("{}");
+      });
+      kept.keepAliveTimeout = 0;
+      kept.listen(0, "127.0.0.1");
+      await once(kept, "listening");
+      const unopened = new http.Agent();
+      unopened.createConnection = NeverOpens;
       try {
+        const sent = activityRequests.length;
+        activityFault = { port: kept.address().port };
+        Emit({
+          type: "session.execution.started",
+          data: { sessionID: "ses_fault" },
+        });
+        await Until(
+          () => activityRequests.length > sent && activityBusy === 0,
+          "the kept connection carries a report",
+        );
+        const before = activityRequests.length;
         const cases = [
+          { port: kept.address().port, match: "outcome unknown" },
           { port: CLOSED, match: "amesh daemon unreachable" },
+          { port: CLOSED, agent: unopened, match: "amesh daemon unreachable", silent: true },
           { port: silent.address().port, match: "outcome unknown", silent: true },
           { port: cutting.address().port, match: "outcome unknown" },
         ];
@@ -671,6 +695,11 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
             "failure " + index + " is not retried",
           );
         }
+        assert.equal(
+          activityRequests[before].localPort,
+          activityRequests[sent].localPort,
+          "the report was lost on the kept connection",
+        );
         activityFault = undefined;
         Emit({
           type: "permission.replied",
@@ -697,6 +726,7 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         activityFault = undefined;
         silent.close();
         cutting.close();
+        kept.close();
         window.close();
         await window.ended;
       }

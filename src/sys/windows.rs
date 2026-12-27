@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 mod tcp;
-pub(crate) use tcp::{http_agent, tcp_connect_timeout};
+pub(crate) use tcp::{tcp_connect_timeout, LoopbackConnector as HttpConnector};
 
 /* the user's profile directory: USERPROFILE, else the one Windows keeps for the account */
 pub(crate) fn home_dir() -> Option<PathBuf> {

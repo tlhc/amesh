@@ -1,11 +1,14 @@
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
-use std::io::{self, Read};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{AsSendBody, RequestExt};
 
 use super::{bind_addr, Result, HUB_CONNECT_FAILED, HUB_RESPONSE_INCOMPLETE, HUB_WAIT_CAP_SECS};
@@ -57,15 +60,62 @@ pub(super) fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
     )
 }
 
+thread_local! {
+    /* whether anything of this thread's request has gone to a socket: whatever fails before that, a
+    refusal or a limit that ran out, nothing was sent */
+    static SENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/* the connector and every connection it opens, so that a kept one marks its next request as well */
+#[derive(Debug)]
+struct Marking<T>(T);
+
+impl<C: Connector> Connector for Marking<C> {
+    type Out = Marking<C::Out>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(self.0.connect(details, chained)?.map(Marking))
+    }
+}
+
+impl<T: Transport> Transport for Marking<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        SENT.set(true);
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        crate::sys::http_agent(
+        ureq::Agent::with_parts(
             ureq::Agent::config_builder()
                 .proxy(None)
                 .max_redirects(0)
                 .http_status_as_error(false)
                 .build(),
+            Marking(crate::sys::HttpConnector::default()),
+            DefaultResolver::default(),
         )
     })
 }
@@ -133,6 +183,7 @@ pub(super) fn send(
         None => empty.as_body(),
     };
     let context = |err: &dyn Error| format!("at {bind}: {method} {path}: {err}");
+    SENT.set(false);
     let mut response = builder
         .body(payload)?
         .with_agent(agent())
@@ -140,21 +191,12 @@ pub(super) fn send(
         .timeout_global(Some(timeout))
         .timeout_connect(Some(connect))
         .run()
-        .map_err(|err| match &err {
-            ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+        .map_err(|err| {
+            if SENT.get() {
+                HubError::Incomplete(context(&err))
+            } else {
                 HubError::Unreachable(context(&err))
             }
-            ureq::Error::Io(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                ) =>
-            {
-                HubError::Unreachable(context(&err))
-            }
-            _ => HubError::Incomplete(context(&err)),
         })?;
     let code = response.status().as_u16();
     let cap = if path == "/health" {

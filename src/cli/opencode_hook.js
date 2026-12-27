@@ -235,11 +235,12 @@ export default {
           reject(new Error(`invalid AMESH_BIND: ${env.AMESH_BIND}`));
           return;
         }
+        /* until the connection opens nothing has been sent, whatever the error is */
+        let connected = false;
         const failed = (error) => {
-          const diagnosis =
-            error.code === "ECONNREFUSED" || error.code === "ENETUNREACH"
-              ? "amesh daemon unreachable"
-              : "amesh hub response incomplete; outcome unknown";
+          const diagnosis = connected
+            ? "amesh hub response incomplete; outcome unknown"
+            : "amesh daemon unreachable";
           reject(
             new Error(`${diagnosis} at ${bind}: ${error.message}`, { cause: error }),
           );
@@ -292,6 +293,10 @@ export default {
           },
         );
         request.on("error", failed);
+        request.on("socket", (socket) => {
+          connected = !socket.connecting;
+          if (!connected) socket.once("connect", () => (connected = true));
+        });
         request.end(payload);
       });
     }

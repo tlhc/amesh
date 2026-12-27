@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { Lengthen, Patience, STUCK, WriteExecutable } from "./node_fixture.mjs";
+import { CLOSED, Lengthen, NeverOpens, Patience, STUCK, WriteExecutable } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -488,17 +488,19 @@ await test("every pi tool exposes the hub catalogue with Pi's caller and address
   }
 });
 await test("notify and work use the hub directly", async (t) => {
-  const { createServer } = await import("node:http");
-  const requests = [];
+  const { Agent, createServer } = await import("node:http");
+  const requests = [], ports = [];
   const server = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
     const body = JSON.parse(text);
     requests.push([req.url, req.headers.authorization, body]);
+    ports.push(req.socket.remotePort);
     if (body.message === "lost") return res.destroy();
     if (body.message === "denied") res.writeHead(403);
     res.end(JSON.stringify(body.message === "denied" ? { error: "cross-circle denied" } : { ok: true, id: "n1" }));
   });
+  server.keepAliveTimeout = 0;
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const bind = process.env.AMESH_BIND;
   t.after(() => {
@@ -522,9 +524,21 @@ await test("notify and work use the hub directly", async (t) => {
       { from_peer: pin || process.env.AMESH_PEER_ID || "amesh-cli", to_peer: "worker", message: "--ok", cross_circle: true }]);
   });
   await t.test("notify surfaces rejection and never repeats an uncertain write", async () => {
+    const before = ports.length;
     await assert.rejects(notify("denied"), /cross-circle denied/);
     await assert.rejects(notify("lost"), /outcome unknown/);
-    assert.equal(requests.filter(([, , body]) => body.message === "lost").length, 1);
+    await assert.rejects(notify("lost"), /outcome unknown/);
+    /* the first was lost on the connection that was open already, the second on one of its own */
+    const used = ports.slice(before);
+    assert.deepEqual(used, [used[0], used[0], used[2]]);
+  });
+  await t.test("notify says so when no connection opened, so nothing was sent", async (t) => {
+    const reachable = process.env.AMESH_BIND;
+    t.after(() => { process.env.AMESH_BIND = reachable; });
+    process.env.AMESH_BIND = `127.0.0.1:${CLOSED}`;
+    await assert.rejects(notify("nowhere"), /amesh daemon unreachable/);
+    t.mock.method(Agent.prototype, "createConnection", NeverOpens);
+    await assert.rejects(notify("nowhere"), /amesh daemon unreachable/);
   });
   await t.test("work reports the active session directly", async () => {
     await hooks.get("agent_start")({}, context);

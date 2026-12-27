@@ -17,9 +17,7 @@ pub(crate) fn tcp_connect_timeout(
     std::net::TcpStream::connect_timeout(addr, timeout)
 }
 
-pub(crate) fn http_agent(config: ureq::config::Config) -> ureq::Agent {
-    config.into()
-}
+pub(crate) type HttpConnector = ureq::unversioned::transport::DefaultConnector;
 
 /* the user's home directory, as the environment names it */
 pub(crate) fn home_dir() -> Option<PathBuf> {
