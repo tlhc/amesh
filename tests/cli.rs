@@ -9473,8 +9473,8 @@ fn codex_mcp_that_cannot_register_its_thread_never_answers_as_another_row() {
     assert!(
         reply["error"]["message"]
             .as_str()
-            .is_some_and(|text| text.contains("has not bound this Codex session")),
-        "{reply}"
+            .is_some_and(|text| text.contains("POST /peers: HTTP 400") && text.contains("circle")),
+        "the call says why its session has no name: {reply}"
     );
 }
 
@@ -9568,8 +9568,8 @@ fn codex_pinned_mcp_refuses_a_named_thread_it_cannot_register() {
     assert!(
         reply["error"]["message"]
             .as_str()
-            .is_some_and(|text| text.contains("has not bound this Codex session")),
-        "the pin must not speak for a row it could not register: {reply}"
+            .is_some_and(|text| text.contains("POST /peers: HTTP 409")),
+        "the pin must not speak for a row it could not register, and says why: {reply}"
     );
 }
 
@@ -14527,7 +14527,7 @@ fn git_timeout_keeps_codex_mcp_unbound() {
     assert!(response["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("not bound"));
+        .contains("not bound this Codex session to its thread: git"));
     let peers = sandbox.json(&["peer", "list"], None);
     let row = peers
         .as_array()

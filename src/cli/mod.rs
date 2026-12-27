@@ -751,18 +751,15 @@ fn bind_codex_peer(
     cwd: &Path,
     claimed: Option<&str>,
     thread: Option<&str>,
-) -> Option<String> {
-    let mut slot = identity.lock().ok()?;
+) -> Result<()> {
+    let mut slot = identity.lock().map_err(|error| error.to_string())?;
     if slot.is_none() {
-        *slot = match announce_runtime_peer(Backend::Codex, cwd, claimed, thread) {
-            Ok(peer) => peer,
-            Err(error) => {
-                eprintln!("amesh: {error}");
-                None
-            }
-        };
+        let body = runtime_registration(Backend::Codex, cwd, claimed, thread)?
+            .ok_or("its directory cannot be resolved")?;
+        let registered = request("POST", "/peers", Some(body))?;
+        *slot = registered["peer_id"].as_str().map(str::to_string);
     }
-    slot.clone()
+    Ok(())
 }
 
 /* before there is a name, a tool call that names its thread in _meta binds it, the probe
@@ -773,7 +770,7 @@ too, so it can never match here. A call that names no thread comes from a Codex 
 stamp _meta: once no probe is pending it registers without one, unless the name is pinned,
 where it speaks for the pin without registering or draining. Until a name exists, any other
 tool call is refused rather than forwarded under a guessed one, and a failed registration
-stays unbound for the next call to retry */
+is named and stays unbound for the next call to retry */
 fn codex_bind_step(
     message: &Value,
     identity: &Mutex<Option<String>>,
@@ -793,15 +790,13 @@ fn codex_bind_step(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .or_else(codex_thread_env);
-    match thread.as_deref() {
-        Some(thread) => {
-            bind_codex_peer(identity, cwd, claimed, Some(thread));
-        }
+    let bound = match thread.as_deref() {
+        Some(thread) => bind_codex_peer(identity, cwd, claimed, Some(thread)),
         None if claimed.is_none() && !is_probe && !probing.load(Ordering::Relaxed) => {
-            bind_codex_peer(identity, cwd, None, None);
+            bind_codex_peer(identity, cwd, None, None)
         }
-        None => {}
-    }
+        None => Ok(()),
+    };
     if is_probe {
         return (probe == nonce || current_peer(identity).is_none()).then(|| {
             json!({"jsonrpc": "2.0", "id": message["id"],
@@ -810,11 +805,12 @@ fn codex_bind_step(
     }
     let pinned_without_thread = claimed.is_some() && thread.is_none();
     (current_peer(identity).is_none() && !pinned_without_thread).then(|| {
-        rpc_error(
-            message["id"].clone(),
-            -32000,
-            "amesh has not bound this Codex session to its thread yet; retry shortly",
-        )
+        let why = match bound {
+            Ok(()) => " yet; retry shortly".into(),
+            Err(error) => format!(": {error}"),
+        };
+        let refusal = format!("amesh has not bound this Codex session to its thread{why}");
+        rpc_error(message["id"].clone(), -32000, &refusal)
     })
 }
 
@@ -831,7 +827,9 @@ fn bind_codex_thread(
     probing: &AtomicBool,
 ) -> Option<String> {
     if let Some(thread) = codex_thread_env() {
-        bind_codex_peer(identity, cwd, claimed, Some(&thread));
+        if let Err(error) = bind_codex_peer(identity, cwd, claimed, Some(&thread)) {
+            eprintln!("amesh mcp: {error}");
+        }
     }
     let window = env_secs("AMESH_CODEX_BIND_SECS", CODEX_BIND_SECS);
     let deadline = Instant::now() + Duration::from_secs(window);
@@ -847,7 +845,9 @@ fn bind_codex_thread(
         };
         match runtime.block_on(probe) {
             Ok(Ok(thread)) => {
-                bind_codex_peer(identity, cwd, claimed, Some(&thread));
+                if let Err(error) = bind_codex_peer(identity, cwd, claimed, Some(&thread)) {
+                    last = error.to_string();
+                }
             }
             Ok(Err(error)) => last = error.to_string(),
             Err(_) => last = "probe timed out".into(),
@@ -4667,10 +4667,12 @@ async fn hook_ws_once(
     let mut greeted = false;
     /* sessions are bound by the MCP and the hooks; a drainer only carries the name, so one
     respawned under a thread that lost it cannot take the row back */
-    if let Some(body) = registration {
-        let _ = request("POST", "/peers", Some(body.clone()));
-    } else {
-        let _ = announce_runtime_peer(target.backend(), &cwd, Some(peer_id), None)?;
+    let body = match registration {
+        Some(body) => Some(body.clone()),
+        None => runtime_registration(target.backend(), &cwd, Some(peer_id), None)?,
+    };
+    if let Some(body) = body {
+        let _ = request("POST", "/peers", Some(body));
     }
     let bind = std::env::var("AMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8378".into());
     let url = format!("ws://{bind}/ws");
@@ -5013,12 +5015,12 @@ fn codex_thread_env() -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
-fn announce_runtime_peer(
+fn runtime_registration(
     backend: Backend,
     cwd: &Path,
     claimed: Option<&str>,
     thread: Option<&str>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<Value>> {
     let Ok(path) = crate::sys::canonical(cwd) else {
         return Ok(None);
     };
@@ -5046,9 +5048,7 @@ fn announce_runtime_peer(
         body["peer_id"] = json!(peer_id);
         body["name"] = json!(peer_id);
     }
-    Ok(request("POST", "/peers", Some(body))
-        .ok()
-        .and_then(|registered| registered["peer_id"].as_str().map(str::to_string)))
+    Ok(Some(body))
 }
 
 fn hook_ws_dir() -> Option<PathBuf> {
