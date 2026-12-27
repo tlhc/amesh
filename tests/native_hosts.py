@@ -180,7 +180,7 @@ def end(process):
         else:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # EPERM is macOS's answer when only a zombie is left
                 process.kill()
     try:
         process.wait(timeout=10)

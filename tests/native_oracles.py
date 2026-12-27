@@ -1,5 +1,7 @@
 """Counterexamples to the native-host checks, without running hosts."""
 import json
+import signal
+import subprocess
 import types
 import unittest
 from unittest.mock import patch
@@ -56,6 +58,15 @@ class ScenarioLaneTests(unittest.TestCase):
         self.assertEqual(hosts.select_scenarios(["pi", "claude"]), ["pi", "claude"])
         with self.assertRaises(ValueError):
             hosts.select_scenarios(["--lane=unknown"])
+
+
+@unittest.skipIf(hosts.windows, "taskkill ends a host there")
+class EndTests(unittest.TestCase):
+    def test_a_host_is_ended_when_its_group_refuses_the_signal(self):
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, start_new_session=True) as process:
+            with patch.object(hosts.os, "killpg", side_effect=PermissionError):
+                hosts.end(process)
+            self.assertEqual(process.returncode, -signal.SIGKILL)
 
 
 class OracleTests(unittest.TestCase):
