@@ -33,6 +33,11 @@ const STUCK: Duration = Duration::from_secs(120);
 never report one */
 const QUIET: Duration = Duration::from_secs(2);
 
+/* takes the body a stand-in for the hub has no use for. amesh sends a body in a write of its own:
+a stand-in that answers before it has come closes the connection on it, and Windows then drops the
+answer amesh had not read yet */
+type WholeRequest = axum::body::Bytes;
+
 /* limits of a few seconds written out on the spot failed on slow runners again and again. What
 must happen is waited for with STUCK; a window in which nothing may come is QUIET or has a name.
 This is a search for the usual forms, not a proof that there is no other one */
@@ -4878,13 +4883,15 @@ fn cli_peer_wait_gives_up_at_the_deadline_and_on_hub_errors() {
         let app = Router::new()
             .route(
                 "/asks/{id}/wait",
-                post(|State(served): State<Arc<AtomicUsize>>| async move {
-                    served.fetch_add(1, Ordering::SeqCst);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error": "unknown ask"})),
-                    )
-                }),
+                post(
+                    |State(served): State<Arc<AtomicUsize>>, _: WholeRequest| async move {
+                        served.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "unknown ask"})),
+                        )
+                    },
+                ),
             )
             .with_state(served.clone());
         let listener = tokio::net::TcpListener::bind(&sandbox.bind).await.unwrap();
@@ -8928,7 +8935,7 @@ fn hook_receipt_probe(kind: &str, inbox: &str) -> (Vec<Value>, usize) {
         let app = Router::new()
             .route(
                 "/peers",
-                post(move || async move { axum::Json(json!({"peer_id":worker})) }).get(
+                post(move |_: WholeRequest| async move { axum::Json(json!({"peer_id":worker})) }).get(
                     move || async move {
                         axum::Json(json!([{"peer_id":worker,"session_id":"fixture-thread"}]))
                     },
@@ -9190,7 +9197,7 @@ fn hook_dedupe_probe(
         let app = Router::new()
             .route(
                 "/peers",
-                post(move || async move { axum::Json(json!({"peer_id":worker})) }),
+                post(move |_: WholeRequest| async move { axum::Json(json!({"peer_id":worker})) }),
             )
             .route(
                 "/ws",
@@ -10062,7 +10069,9 @@ fn fake_hub(
                 let rows = rows.clone();
                 async move { axum::Json(rows) }
             })
-            .post(move || async move { axum::Json(json!({"ok": true, "peer_id": peer})) }),
+            .post(move |_: WholeRequest| async move {
+                axum::Json(json!({"ok": true, "peer_id": peer}))
+            }),
         )
         .route(
             "/ws",
@@ -10234,7 +10243,7 @@ fn drainer_alive_after_one_hook(event: &str, socket: &str, prior: PriorDrainer) 
             )
             .route(
                 "/asks/blocked/wait",
-                axum::routing::post(move || {
+                axum::routing::post(move |_: WholeRequest| {
                     let blocked_tx = blocked_tx.clone();
                     async move {
                         let _ = blocked_tx.send(());
@@ -12579,8 +12588,9 @@ fn beat_counting_hub(
         )
         .route(
             "/peers",
-            get(|| async { axum::Json(json!([])) })
-                .post(move || async move { axum::Json(json!({"ok": true, "peer_id": peer})) }),
+            get(|| async { axum::Json(json!([])) }).post(move |_: WholeRequest| async move {
+                axum::Json(json!({"ok": true, "peer_id": peer}))
+            }),
         )
         .route(
             "/ws",

@@ -402,8 +402,9 @@ fn bind_session_rejects_lost_registration_response() {
 fn wait_recovers_after_truncated_response() {
     let sandbox = Sandbox::new();
     let hub = LostResponse::start(ResponseLoss::TruncatedThenReply);
+    /* within the cap of one slice, so that no later slice can stand in for the retry */
     let output = sandbox.run_text(
-        &["peer", "wait", "ask-1", "--timeout-seconds", "8"],
+        &["peer", "wait", "ask-1", "--timeout-seconds", "45"],
         "",
         &[("AMESH_BIND", &hub.bind)],
     );
@@ -645,7 +646,7 @@ impl HeldWaitHub {
                     let peers = peers.clone();
                     async move { Json(peers) }
                 })
-                .post(move || {
+                .post(move |_: WholeRequest| {
                     let registered = registered.clone();
                     let seen = seen.clone();
                     async move {

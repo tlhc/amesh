@@ -1080,11 +1080,11 @@ fn replay_with_ask_state(
         let app = Router::new()
             .route(
                 "/peers",
-                post(move || async move { axum::Json(json!({"peer_id":worker})) }),
+                post(move |_: WholeRequest| async move { axum::Json(json!({"peer_id":worker})) }),
             )
             .route(
                 "/asks/ask-contract/wait",
-                post(move || {
+                post(move |_: WholeRequest| {
                     let asked = asked.fetch_add(1, Ordering::SeqCst);
                     async move { axum::Json(json!({"open": answers[asked.min(answers.len() - 1)]})) }
                 }),

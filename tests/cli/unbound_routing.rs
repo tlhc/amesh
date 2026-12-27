@@ -40,7 +40,7 @@ fn hook_ws_waits_for_identity_then_flushes_fifo_and_restarts_with_new_binding() 
         let state = (binding.clone(), generation, receipt_tx);
         let hub = Router::new()
             .route("/health", get(|| async { axum::Json(json!({"ok":true,"name":"amesh"})) }))
-            .route("/peers", post(move || async move { axum::Json(json!({"peer_id":worker})) })
+            .route("/peers", post(move |_: WholeRequest| async move { axum::Json(json!({"peer_id":worker})) })
                 .get(move |State((binding, _, _)): State<RouteState>| async move {
                     axum::Json(json!([{"peer_id":worker,"session_id":binding.lock().unwrap().clone()}]))
                 }))
