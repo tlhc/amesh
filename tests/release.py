@@ -512,14 +512,18 @@ class ReleaseTests(unittest.TestCase):
     def test_refresh_changes_only_the_existing_published_release_body(self):
         sha = "b" * 40
         first = {"id": 7, "tag_name": "v0.1.1", "draft": False, "prerelease": False, "body": "Old notes"}
-        with patch.object(release, "releases", return_value=[first]), \
-             patch.object(release, "tag_target", return_value=sha), \
-             patch.object(release, "release_body", return_value="New notes") as body, \
-             patch.object(release, "latest_release", return_value="v0.1.0"), \
-             patch.object(release, "api", return_value=first) as api:
-            release.backfill("v0.1.1")
-        body.assert_called_once_with([first], "v0.1.1", sha, latest="v0.1.0", require_summary=True, windows=False)
-        api.assert_called_with("releases/7", "PATCH", body="New notes")
+        for before, latest, make_latest in (("v0.1.0", "v0.1.0", "false"), ("v0.1.1", "v0.1.1", "true"),
+                                            ("v0.1.1", "v0.1.2", "false")):
+            with self.subTest(before=before, latest=latest), \
+                 patch.object(release, "releases", return_value=[first]), \
+                 patch.object(release, "tag_target", return_value=sha), \
+                 patch.object(release, "release_body", return_value="New notes") as body, \
+                 patch.object(release, "latest_release", side_effect=[before, latest]), \
+                 patch.object(release, "api", return_value=first) as api:
+                release.backfill("v0.1.1")
+                body.assert_called_once_with([first], "v0.1.1", sha, latest=before, require_summary=True,
+                                             windows=False)
+                api.assert_called_with("releases/7", "PATCH", body="New notes", make_latest=make_latest)
 
     def test_release_notes_offer_the_windows_installer_only_when_the_release_has_it(self):
         sha = "b" * 40
@@ -829,7 +833,7 @@ class ReleaseTests(unittest.TestCase):
             release.backfill("v0.1.12-rc.1")
         body.assert_called_once_with([entry], "v0.1.12-rc.1", sha, latest="v0.1.11", require_summary=True,
                                      windows=False)
-        api.assert_called_with("releases/7", "PATCH", body="New notes")
+        api.assert_called_with("releases/7", "PATCH", body="New notes", make_latest="false")
 
 
 CI_START = "2026-12-09T05:00:00Z"

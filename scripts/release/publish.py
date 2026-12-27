@@ -428,7 +428,8 @@ def backfill(tag):
     body = release_body(entries, tag, sha, latest=latest_release(), require_summary=True, windows=windows)
     if api(path)["body"] != entry["body"]:
         raise ValueError(f"Release body changed during generation for {tag}")
-    api(path, "PATCH", body=body)
+    # GitHub's reference lists "true" as the default here, and new notes must not move Latest.
+    api(path, "PATCH", body=body, make_latest="true" if tag == latest_release() else "false")
 
 
 def main(args):
