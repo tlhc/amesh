@@ -17,7 +17,7 @@ it started, after checking the listening process is this run's own copy, release
 threads, and only then removes the directory. Exit status 0 when every check holds.
 
 The stand-in is the only Windows API here: CreateNamedPipeW, ConnectNamedPipe, ReadFile,
-DisconnectNamedPipe, CreateFileW, PeekNamedPipe and CloseHandle. Nothing about amesh's internals is assumed
+DisconnectNamedPipe, CreateFileW and CloseHandle. Nothing about amesh's internals is assumed
 beyond the contract in the job text.
 """
 import ctypes
@@ -233,19 +233,17 @@ if windows:
                              ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
     k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-    k32.PeekNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
-                                  ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
-                                  ctypes.c_void_p]
 
 
 def last_error():
     return ctypes.get_last_error()
 
 
-def create_instance(name, instances=1, in_buffer=64 * 1024, access=PIPE_ACCESS_DUPLEX):
+def create_instance(name, in_buffer=64 * 1024, access=PIPE_ACCESS_DUPLEX):
+    """one of the two instances a name may have: the next one is made before the last one goes"""
     handle = k32.CreateNamedPipeW(name, access,
                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                  instances, 0, in_buffer, 0, None)
+                                  2, 0, in_buffer, 0, None)
     if handle == INVALID_HANDLE:
         return None
     return handle
@@ -254,16 +252,8 @@ def create_instance(name, instances=1, in_buffer=64 * 1024, access=PIPE_ACCESS_D
 def accept(handle):
     if k32.ConnectNamedPipe(handle, None):
         return True
-    return last_error() == ERROR_PIPE_CONNECTED
-
-
-def peek_available(handle):
-    """bytes already in the pipe, without consuming them: a write that fills the buffer has
-    completed, one that cannot fit is still pending"""
-    available = ctypes.c_uint32(0)
-    if k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
-        return available.value
-    return None
+    # a client that wrote and went before this call has still been here, and left what it wrote
+    return last_error() in (ERROR_PIPE_CONNECTED, ERROR_NO_DATA)
 
 
 def read_until_closed(handle):
@@ -290,10 +280,9 @@ class StandIn:
     """the host's end of one pipe name: accept a connection, read what amesh wrote, keep it"""
 
     def __init__(self, name, read_delay=0.0, drop=None, connections=4, handle=None,
-                 instances=2, access=PIPE_ACCESS_DUPLEX):
+                 access=PIPE_ACCESS_DUPLEX):
         self.name = name
         self.handle = handle
-        self.instances = instances
         self.access = access
         self.read_delay = read_delay
         self.drop = drop or (lambda frames: None)  # returns a reason to drop, or None
@@ -322,7 +311,7 @@ class StandIn:
                 handle = following
                 following = None
                 while handle is None and not self.closed.is_set():
-                    handle = create_instance(self.name, self.instances, access=self.access)
+                    handle = create_instance(self.name, access=self.access)
                     if handle is None:
                         time.sleep(0.05)
                 if handle is None:
@@ -345,7 +334,7 @@ class StandIn:
                 # gap would make it yield instead of writing the next record. A host keeps
                 # pending instances listening; so does this stand-in.
                 if index + 1 < self.connections:
-                    following = create_instance(self.name, self.instances, access=self.access)
+                    following = create_instance(self.name, access=self.access)
                 k32.DisconnectNamedPipe(handle)
                 k32.CloseHandle(handle)
                 frames = []
@@ -389,7 +378,7 @@ class StandIn:
 
 def hold_instance(name):
     """one instance, connected to this script, so a second connect gets ERROR_PIPE_BUSY"""
-    server = create_instance(name, instances=1)
+    server = create_instance(name)
     if server is None:
         return None, None
     client = k32.CreateFileW(name, 0x40000000, 0, None, 3, 0, None)  # GENERIC_WRITE: this side never reads
@@ -454,6 +443,12 @@ def stop_drainer(process):
     if process.poll() is None:
         process.kill()
     process.wait()
+
+
+def said(err_path):
+    """what a drainer has written to its stderr so far"""
+    with open(err_path, "rb") as f:
+        return f.read().decode(errors="replace")
 
 
 def drainer_log_text(peer):
@@ -524,7 +519,8 @@ try:
     side.stop()
     stop_drainer(process)
 
-    # (3) a pipe held busy: the record waits, then arrives exactly once
+    # (3) a pipe held busy: the record waits, then arrives exactly once. (5a) the gate, positive:
+    #     while it waits the drainer holds recv, so the hook inbox must not hand it out as well
     peer = "cc-busy"
     name = pipe_name()
     busy_server, busy_client = hold_instance(name)
@@ -533,27 +529,26 @@ try:
     else:
         register(peer)
         process, err_path = start_drainer(peer, name)
-        wait_until(lambda: acks(peer))
+        check("3 the drainer claims recv", wait_until(lambda: acks(peer)), "no acks in the snapshot")
         body = "hello-from-the-stand-in-c3"
         notify(peer, body)
-        time.sleep(1.5)  # several inject attempts inside the 2 s busy budget
         # a busy pipe still exists: WaitNamedPipeW has to tell busy from gone, or the drainer
-        # yields on the first record and the walk below is never reached
-        check("3 a busy inbox does not read as gone", process.poll() is None,
-              "the drainer exited while the pipe was busy")
+        # yields instead of trying again
+        check("3 a busy inbox does not read as gone",
+              wait_until(lambda: "inbox inject failed (2)" in said(err_path)), said(err_path)[-300:])
+        held = pending(peer)
+        check("5a a record the drainer still owes is not claimable while recv is held",
+              held.get("inbox") == [] and acks(peer) and queued(peer) == 1,
+              f"acks {acks(peer)}, queued {queued(peer)}, {held}"[:300])
         # the instance is freed without closing it: the name never has zero instances, so the
         # drainer's probe cannot read this handover as gone either
         k32.CloseHandle(busy_client)
         k32.DisconnectNamedPipe(busy_server)
-        side = StandIn(name, handle=busy_server, instances=1).start()
+        side = StandIn(name, handle=busy_server).start()
         got = side.wait()
         frames = side.frames()[0] if got else []
-        tail = ""
-        if not got:
-            with open(err_path, "rb") as err_file:
-                tail = " drainer stderr: " + err_file.read().decode(errors="replace")[-300:]
         check("3 the record arrives once the pipe is free", got and body in json.dumps(frames),
-              f"{len(frames)} frames, stand-in error {side.error}{tail}")
+              f"{len(frames)} frames, stand-in error {side.error}, drainer said {said(err_path)[-300:]}")
         time.sleep(3)
         holds = sum(1 for frames in side.frames() if body in json.dumps(frames))
         check("3 the record arrives exactly once", holds == 1, f"{holds} deliveries")
@@ -578,7 +573,7 @@ try:
     wait_until(lambda: acks(peer))
     body = "hello-from-the-stand-in-c4"
     notify(peer, body)
-    got = wait_until(lambda: "token" in seen)
+    got = wait_until(lambda: side.received)
     check("4 the drainer sends the token it was given", got and seen.get("token", "").startswith("wrong-token-"),
           str(seen.get("token"))[:120])
     time.sleep(3)
@@ -586,19 +581,6 @@ try:
     note(f"known limit: the stand-in dropped a wrong-token record; amesh heard nothing "
          f"(connections seen: {retries}) — the protocol has no receipt")
     check("4 a dropped wrong token is not retried (known limit)", retries == 1, f"{retries} connections")
-    side.stop()
-    stop_drainer(process)
-
-    # (5a) the gate, positive: recv claimed, so the hook inbox is empty while it is held
-    peer, name, side, process, claimed = scenario("gate-yes")
-    check("5a the drainer claims recv", claimed, "no acks in the snapshot")
-    body = "gate-positive-body"
-    notify(peer, body)
-    side.wait()
-    held = pending(peer)
-    check("5a a plain notify is not claimable while recv is held", held.get("inbox") == [],
-          str(held)[:300])
-    # the drainer is still alive here: reading pending before stopping it is the point
     side.stop()
     stop_drainer(process)
 
@@ -626,7 +608,7 @@ try:
     #     reads has to survive, and arrive once, when a reading instance appears
     peer = "cc-pend"
     name = pipe_name()
-    small = create_instance(name, instances=2, in_buffer=512)
+    small = create_instance(name, in_buffer=512)
     if small is None:
         check("6 the stand-in makes an instance with a small buffer", False,
               f"CreateNamedPipeW failed {last_error()}")
@@ -652,26 +634,19 @@ try:
         # the socket, only when the drainer acknowledges it
         check("6 the record waits in the hub's queue", wait_until(lambda: queued(peer) == 1),
               f"queued reads {queued(peer)}")
-        time.sleep(3)  # well past the 2 s budget an overlapped write is given
+        check("6 a write nobody reads is given up, not taken for done",
+              wait_until(lambda: "inbox inject failed" in said(err_path)), said(err_path)[-300:])
         check("6 the queued record is still owed after the write budget", queued(peer) == 1,
               f"queued reads {queued(peer)} while the write could not have completed")
-        available = peek_available(small)
-        written = len(body.encode())
-        note(f"fixture only, not a verdict: {available} of {written} bytes had reached the pipe, "
-             "and fewer than written means the write cannot have completed")
-        with open(err_path, "rb") as err_file:
-            drainer_err = err_file.read().decode(errors="replace")
-        note("drainer reported a failed inject: "
-             + ("yes" if "inbox inject failed" in drainer_err else "no")
-             + " (the P1 report says f917020 treats a queued write as done; if so this line is "
-             "what a fix adds, and its absence is not by itself a verdict)")
         # a reading instance exists before the pending one closes: the name never disappears,
         # so the drainer cannot read the handover as "inbox socket gone"
-        second = create_instance(name, instances=2)
+        second = create_instance(name)
+        check("6 a reading instance stands beside the pending one", second is not None,
+              f"CreateNamedPipeW failed {last_error()}")
         k32.CloseHandle(small)  # closed without reading: the pending write fails
         check("6 the record is still owed after the pipe closed", queued(peer) == 1,
               f"queued reads {queued(peer)}")
-        side = StandIn(name, handle=second, instances=2).start()
+        side = StandIn(name, handle=second).start()
         got = side.wait()
         frames = side.frames()[0] if got else []
         content = frames[-1].get("message", {}).get("content", "") if frames else ""
@@ -697,10 +672,11 @@ try:
         planted_file.write(planted)
     register(peer)
     process, err_path = start_drainer(peer, path)
-    wait_until(lambda: acks(peer), 10)  # refusing the target outright is also a pass here
+    refused = lambda: process.poll() is not None or "inbox inject failed" in said(err_path)
+    wait_until(lambda: acks(peer) or refused())  # refusing the target outright is also a pass here
     body = "regular-file-body"
     notify(peer, body)
-    time.sleep(3)  # beats in which an open or a write would have happened
+    check("7 the drainer refuses a path that is a regular file", wait_until(refused), said(err_path)[-300:])
     with open(path, "rb") as changed_file:
         after = changed_file.read()
     check("7 a path that is a regular file is left untouched", after == planted,
@@ -713,9 +689,7 @@ try:
     rows = held.get("inbox") or []
     check("7 the record is still owed after that drainer stops",
           any(body in json.dumps(row) for row in rows), str(held)[:300])
-    with open(err_path, "rb") as err_file:
-        said = err_file.read().decode(errors="replace").strip().splitlines()
-    note("drainer last line for the regular file: " + (said[-1][:200] if said else "(nothing)"))
+    note("drainer on the regular file: " + said(err_path)[-200:].strip())
 
     # (8) a write-only client on an inbound-only pipe: a fix that opens write-only reaches this
     #     pipe, while an open asking for read and write cannot, which is where the control stops
@@ -727,7 +701,7 @@ try:
         check("8 the stand-in makes an inbound-only instance", False,
               f"CreateNamedPipeW failed {last_error()}")
     else:
-        side = StandIn(name, handle=inbound, instances=1, access=PIPE_ACCESS_INBOUND).start()
+        side = StandIn(name, handle=inbound, access=PIPE_ACCESS_INBOUND).start()
         register(peer)
         process, err_path = start_drainer(peer, name)
         check("8 the drainer claims recv", wait_until(lambda: acks(peer)),
@@ -737,12 +711,9 @@ try:
         got = side.wait()
         frames = side.frames()[0] if got else []
         content = frames[-1].get("message", {}).get("content", "") if frames else ""
-        with open(err_path, "rb") as err_file:
-            said = err_file.read().decode(errors="replace").strip().splitlines()
         check("8 a write-only open reaches an inbound-only pipe",
               got and len(frames) == 2 and body in content,
-              f"{len(frames)} frames, stand-in error {side.error}, drainer said "
-              + (said[-1][:200] if said else "(nothing)"))
+              f"{len(frames)} frames, stand-in error {side.error}, drainer said {said(err_path)[-200:]}")
         side.stop()
         stop_drainer(process)
 

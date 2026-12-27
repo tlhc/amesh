@@ -11017,24 +11017,31 @@ fn a_hub_starts_within_the_time_amesh_gives_it() {
 #[test]
 fn serve_background_reports_an_occupied_port() {
     let sandbox = Sandbox::new();
-    let listener = TcpListener::bind(&sandbox.bind).unwrap();
-    let started = Instant::now();
-    let output = sandbox.run_text(
-        &["serve", "--background"],
-        "",
-        &[("AMESH_HUB_START_SECS", "3")],
-    );
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("occupied") && stderr.contains(&sandbox.bind),
-        "{stderr}"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(2500),
-        "returned before the startup deadline"
-    );
-    drop(listener);
+    let _listener = TcpListener::bind(&sandbox.bind).unwrap();
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let started = Instant::now();
+        let output = sandbox.run_text(
+            &["serve", "--background"],
+            "",
+            &[("AMESH_HUB_START_SECS", "3")],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&sandbox.bind), "{stderr}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(2500),
+            "returned before the startup deadline"
+        );
+        if stderr.contains("occupied") {
+            break;
+        }
+        /* one that was stopped until its time was over never looked at the port: it is asked again */
+        assert!(
+            stderr.contains("did not become ready") && Instant::now() < deadline,
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

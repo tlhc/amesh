@@ -80,7 +80,7 @@ pub(crate) fn request(method: &str, path: &str, body: Option<Value>) -> Result<V
         body,
         token.as_deref(),
         timeout,
-        Duration::from_secs(2),
+        Duration::from_secs(super::env_secs("AMESH_REQUEST_SECS", 2)),
     )
 }
 

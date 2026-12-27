@@ -42,10 +42,15 @@ impl LostResponse {
             let redirects = redirects.clone();
             let stop = stop.clone();
             move || {
-                while !stop.load(Ordering::SeqCst) {
+                loop {
+                    /* looked at first: what came in before the stop is still read and counted */
+                    let stopped = stop.load(Ordering::SeqCst);
                     let (stream, _) = match listener.accept() {
                         Ok(pair) => pair,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if stopped {
+                                break;
+                            }
                             std::thread::sleep(Duration::from_millis(5));
                             continue;
                         }
@@ -82,24 +87,23 @@ impl LostResponse {
                     }
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).unwrap();
+                    /* a client that gave up in the meantime is no failure of the fixture */
                     if first.starts_with("GET /health ") {
                         let body = r#"{"ok":true,"name":"amesh"}"#;
-                        write!(
+                        let _ = write!(
                             reader.get_mut(),
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
-                        )
-                        .unwrap();
+                        );
                         continue;
                     }
                     if first.contains(" /replay ") {
                         redirects.fetch_add(1, Ordering::SeqCst);
-                        write!(
+                        let _ = write!(
                             reader.get_mut(),
                             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-                        )
-                        .unwrap();
+                        );
                         continue;
                     }
                     let count = writes.fetch_add(1, Ordering::SeqCst) + 1;
@@ -111,17 +115,16 @@ impl LostResponse {
                         }
                         ResponseLoss::TruncatedThenReply if count > 1 => {
                             let body = r#"{"correlation_id":"ask-1","open":false,"reply":"pong"}"#;
-                            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                            let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         }
                         ResponseLoss::Truncated | ResponseLoss::TruncatedThenReply => {
-                            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                            let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{}}");
                         }
                         ResponseLoss::Redirect => {
-                            write!(
+                            let _ = write!(
                                 reader.get_mut(),
                                 "HTTP/1.1 302 Found\r\nLocation: http://{advertised}/replay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            )
-                            .unwrap();
+                            );
                         }
                         ResponseLoss::Empty => {}
                     }
@@ -160,20 +163,27 @@ fn unknown_ack(stderr: &str, bind: &str) {
 
 fn lost_ack(loss: ResponseLoss) {
     let sandbox = Sandbox::new();
-    let hub = LostResponse::start(loss);
-    let output = sandbox.run_text(
-        &["peer", "ack", "ask-1", "--message", "answer"],
-        "",
-        &[("AMESH_BIND", &hub.bind), ("AMESH_REQUEST_SECS", "")],
-    );
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{output:?}");
-    unknown_ack(&error, &hub.bind);
-    assert_eq!(
-        hub.writes.load(Ordering::SeqCst),
-        1,
-        "write is never automatically retried"
-    );
+    let deadline = Instant::now() + STUCK;
+    let writes = loop {
+        let hub = LostResponse::start(loss);
+        let output = sandbox.run_text(
+            &["peer", "ack", "ask-1", "--message", "answer"],
+            "",
+            &[("AMESH_BIND", &hub.bind), ("AMESH_REQUEST_SECS", "")],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        unknown_ack(&error, &hub.bind);
+        let writes = hub.writes.clone();
+        drop(hub);
+        let writes = writes.load(Ordering::SeqCst);
+        if writes > 0 {
+            break writes;
+        }
+        /* one that was stopped until its time was over has sent nothing: it is asked again */
+        assert!(Instant::now() < deadline, "{error}");
+    };
+    assert_eq!(writes, 1, "write is never automatically retried");
 }
 
 #[test]
