@@ -27,13 +27,14 @@ import json
 import os
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+
+from free_port import free_port
 
 windows = os.name == "nt"
 failures = []
@@ -46,12 +47,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""))
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 expect = "transport"

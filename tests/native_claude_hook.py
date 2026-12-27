@@ -8,7 +8,6 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ import time
 import unittest
 
 from fake_model import FakeModel, Text, strings
+from free_port import free_port
 
 
 AMESH, CLAUDE, EXPECTED_VERSION = map(str, sys.argv[1:4])
@@ -34,9 +34,7 @@ class ClaudeHookAcceptance(unittest.TestCase):
             exe = root / "amesh tools" / "amesh"
             exe.parent.mkdir()
             shutil.copy2(AMESH, exe)
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 0))
-                port = probe.getsockname()[1]
+            port = free_port()
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("AMESH_", "CLAUDE_", "CODEX_", "ANTHROPIC_", "OPENAI_", "XDG_"))}
             env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"),

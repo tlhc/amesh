@@ -36,7 +36,6 @@ import re
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -44,6 +43,8 @@ import threading
 import time
 import tomllib
 import urllib.request
+
+from free_port import free_port
 
 windows = os.name == "nt"
 failures = []
@@ -61,12 +62,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""))
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 root = tempfile.mkdtemp(prefix="amesh-setup-")

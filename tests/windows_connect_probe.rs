@@ -37,9 +37,8 @@ fn closed_loopback_connect_diagnostic() {
         tcp::fast_loopback_supported(),
         "Windows 10 build 16299 or later is required for this acceptance check"
     );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    /* nothing listens on port 1 */
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     let started = Instant::now();
     let baseline = TcpStream::connect_timeout(&addr, STUCK).unwrap_err();
     println!(

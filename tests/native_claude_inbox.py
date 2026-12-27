@@ -24,7 +24,6 @@ import ctypes
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -32,6 +31,8 @@ import threading
 import time
 import urllib.request
 import uuid
+
+from free_port import free_port
 
 windows = os.name == "nt"
 failures = []
@@ -59,9 +60,7 @@ home = os.path.join(root, "home")
 work = os.path.join(root, "工作区")
 os.makedirs(home)
 os.makedirs(work)
-with socket.socket() as probe:
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
+port = free_port()
 bind = f"127.0.0.1:{port}"
 base_env = {k: v for k, v in os.environ.items() if not k.startswith("AMESH_")}
 for inherited in ("HOME", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",

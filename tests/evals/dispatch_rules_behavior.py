@@ -6,10 +6,13 @@ import json
 import os
 import pathlib
 import signal
-import socket
 import subprocess
+import sys
 import time
 import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from free_port import free_port  # noqa: E402
 
 
 def CheckReport(report):
@@ -51,9 +54,7 @@ def RunCase(binary, primerBinary, root, case):
     home.mkdir()
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('AMESH_', 'CODEX_', 'CLAUDE_CODE_'))}
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        bind = '127.0.0.1:' + str(listener.getsockname()[1])
+    bind = '127.0.0.1:' + str(free_port())
     hubEnv = dict(env, HOME=str(home), CODEX_HOME=str(home / '.codex'),
                   AMESH_BIND=bind, AMESH_STATE=str(root / 'state.db'),
                   AMESH_TOKEN='isolated-behavior', AMESH_CIRCLE='eval',

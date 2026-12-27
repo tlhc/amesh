@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Lengthen, Patience, STUCK, Until } from "./node_fixture.mjs";
+import { CLOSED, Lengthen, Patience, STUCK, Until } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -645,15 +645,9 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
       });
       cutting.listen(0, "127.0.0.1");
       await once(cutting, "listening");
-      /* a port freshly closed answers nothing: the connection is refused for real */
-      const gone = net.createServer();
-      gone.listen(0, "127.0.0.1");
-      await once(gone, "listening");
-      const dead = gone.address().port;
-      await new Promise((done) => gone.close(done));
       try {
         const cases = [
-          { port: dead, match: "amesh daemon unreachable" },
+          { port: CLOSED, match: "amesh daemon unreachable" },
           { port: silent.address().port, match: "outcome unknown", silent: true },
           { port: cutting.address().port, match: "outcome unknown" },
         ];

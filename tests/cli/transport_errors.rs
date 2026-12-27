@@ -150,13 +150,6 @@ impl Drop for LostResponse {
     }
 }
 
-fn closed_loopback() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind = listener.local_addr().unwrap().to_string();
-    drop(listener);
-    bind
-}
-
 fn unknown_ack(stderr: &str, bind: &str) {
     assert!(stderr.contains("amesh hub response incomplete"), "{stderr}");
     assert!(stderr.contains("outcome unknown"), "{stderr}");
@@ -270,12 +263,7 @@ fn completed_write_with_truncated_response_is_unknown() {
 #[test]
 fn refused_connect_keeps_connect_diagnostic() {
     let sandbox = Sandbox::new();
-    let bind = closed_loopback();
-    let output = sandbox.run_text(
-        &["peer", "ack", "ask-1", "--message", "answer"],
-        "",
-        &[("AMESH_BIND", &bind)],
-    );
+    let output = sandbox.run_text(&["peer", "ack", "ask-1", "--message", "answer"], "", &[]);
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{output:?}");
     assert!(error.contains("amesh daemon unreachable"), "{error}");

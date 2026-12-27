@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { Patience, STUCK, Until, WriteExecutable } from "./node_fixture.mjs";
+import { CLOSED, Patience, STUCK, Until, WriteExecutable } from "./node_fixture.mjs";
 import { resolve, join } from "node:path";
 import { test } from "node:test";
 
@@ -114,7 +114,7 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   const withExecutable = original.replace(
     executableLine,
     `const executable = ${JSON.stringify(executable)};`,
-  ).replace("env.AMESH_BIND || configuredBind", JSON.stringify("127.0.0.1:" + server.address().port));
+  ).replace("env.AMESH_BIND || configuredBind", JSON.stringify("127.0.0.1:" + (mode === "refused" ? CLOSED : server.address().port)));
   assert(withExecutable.includes(`const executable = ${JSON.stringify(executable)};`), "fixture must use its own executable");
   const source = shipped
     ? withExecutable
@@ -201,9 +201,8 @@ let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end"
   };
 }
 test("a refused connection uses the CLI cold-start path once", async () => {
-  const fixture = await Fixture("refused", "ok", undefined, true);
+  const fixture = await Fixture("refused", "refused", undefined, true);
   try {
-    fixture.stopServer();
     assert.equal((await fixture.invoke("amesh_whoami")).content[0].text, "fault-peer");
     assert.equal(await readFile(fixture.committed, "utf8"), "cli\n");
   } finally {

@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,8 @@ import time
 import urllib.request
 
 from winpty import Backend, PtyProcess
+
+from free_port import free_port
 
 
 EXE = Path(sys.argv[1]).resolve()
@@ -77,9 +78,7 @@ class Terminal:
 
 with tempfile.TemporaryDirectory(prefix="amesh-tui-") as tmp:
     root = Path(tmp)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        bind = f"127.0.0.1:{sock.getsockname()[1]}"
+    bind = f"127.0.0.1:{free_port()}"
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AMESH_", "PI_", "CODEX_", "CLAUDE_", "OPENCODE_", "XDG_"))}
     env.update(USERPROFILE=str(root), HOME=str(root), AMESH_STATE=str(root / "state.db"), AMESH_BIND=bind,

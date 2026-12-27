@@ -32,6 +32,7 @@ import winreg
 import zipfile
 from unittest.mock import patch
 
+from free_port import free_port
 from upgrade_state import (STUCK, UpgradeState, historical_repo, previous_platform_release, release_pages, restore_backup,
                            verify_historical_archive, version_key)
 
@@ -148,9 +149,7 @@ class PathSafetyTests(unittest.TestCase):
                         LOCALAPPDATA=str(self.local), APPDATA=str(self.root / "appdata"),
                         TEMP=str(self.root), TMP=str(self.root), OS="Windows_NT",
                         AMESH_STATE=str(self.root / "state.db"))
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.port = free_port()
         self.env["AMESH_BIND"] = f"127.0.0.1:{self.port}"
 
     def powershell(self, body, env=None):
@@ -321,9 +320,7 @@ class InstallTests(unittest.TestCase):
         self.env.pop("GH_TOKEN", None)
         # Python can inherit pwsh's module path even when it starts Windows PowerShell.
         self.env.pop("PSMODULEPATH", None)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         self.env.update(USERPROFILE=str(self.home), HOME=str(self.home), LOCALAPPDATA=str(self.local),
                         APPDATA=str(self.home / "appdata"), AMESH_STATE=str(self.state),
                         AMESH_BIND=f"127.0.0.1:{self.port}", AMESH_HUB_START_SECS="60", AMESH_GIT_SECS="60",
@@ -893,9 +890,7 @@ foreach ($invalid in $cases.invalid) {{
         self.assert_success(self.install())
         self.start_hub()
         alias = self.state_alias()
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            other_port = probe.getsockname()[1]
+        other_port = free_port()
         self.assertNotEqual(other_port, self.port)
         self.protected(env={**self.env, "AMESH_STATE": str(alias),
                             "AMESH_BIND": f"127.0.0.1:{other_port}"}, message="hub")
@@ -935,9 +930,7 @@ foreach ($invalid in $cases.invalid) {{
         lan = next((address for address in addresses if not address.startswith("127.")), None)
         if not lan:
             self.skipTest("runner has no non-loopback IPv4 address")
-        with socket.socket() as probe:
-            probe.bind((lan, 0))
-            port = probe.getsockname()[1]
+        port = free_port(lan)
         env = {**self.env, "AMESH_BIND": f"{lan}:{port}", "AMESH_TOKEN": "test-lan-token"}
         hub = subprocess.Popen([self.target, "serve"], env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -3,10 +3,9 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { STUCK, Until } from "./node_fixture.mjs";
+import { CLOSED, STUCK, Until } from "./node_fixture.mjs";
 
 const self = fileURLToPath(import.meta.url);
 const root = join(dirname(self), "..");
@@ -19,16 +18,6 @@ function tempHome(prefix) {
   const home = mkdtempSync(join(tmpdir(), prefix));
   process.on("exit", () => rmSync(home, { recursive: true, force: true }));
   return home;
-}
-
-function freePort() {
-  return new Promise((resolve) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const port = server.address().port;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 function renderHook(executable) {
@@ -74,7 +63,7 @@ async function runA() {
   process.env.HOME = home;
   process.env.PI_CODING_AGENT_DIR = join(home, "agent");
   process.env.AMESH_STATE = join(home, "state.db");
-  process.env.AMESH_BIND = `127.0.0.1:${await freePort()}`;
+  process.env.AMESH_BIND = `127.0.0.1:${CLOSED}`;
   const handlers = new Map();
   const calls = [];
   (await loadHook("/nonexistent/amesh-ensure-probe"))(mockPi(handlers, calls));
@@ -93,7 +82,7 @@ async function runB() {
   process.env.HOME = home;
   process.env.PI_CODING_AGENT_DIR = join(home, "agent");
   process.env.AMESH_STATE = join(home, "state.db");
-  process.env.AMESH_BIND = `127.0.0.1:${await freePort()}`;
+  process.env.AMESH_BIND = `127.0.0.1:${CLOSED}`;
   let attempts = 0;
   globalThis.WebSocket = class {
     constructor() {

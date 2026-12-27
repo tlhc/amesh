@@ -196,16 +196,24 @@ async function ReapStrays() {
     clean = killed ? 0 : clean + 1;
   }
 }
+/* free_port.py says why the system is not asked for one, and why these numbers */
+let number = process.pid * 97;
+async function FreePort() {
+  for (const end = number + 9000; number < end;) {
+    const port = 11000 + (number++ % 9000);
+    const probe = createServer().listen(port, "127.0.0.1");
+    if (!(await once(probe, "listening").catch(() => null))) continue;
+    await new Promise((done) => probe.close(done));
+    return port;
+  }
+  throw new Error("no free port");
+}
 async function RunCase([name, from, to, expected]) {
   assert(source.includes(from), name + " mutation anchor");
   const dir = join(root, name);
   await mkdir(dir);
   const config = join(dir, "config");
-  const port = createServer();
-  port.listen(0, "127.0.0.1");
-  await once(port, "listening");
-  const bind = `127.0.0.1:${port.address().port}`;
-  await new Promise((done) => port.close(done));
+  const bind = `127.0.0.1:${await FreePort()}`;
   const env = {
     ...process.env,
     HOME: dir,

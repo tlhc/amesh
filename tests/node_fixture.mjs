@@ -9,6 +9,9 @@ import { chmodSync, copyFileSync, writeFileSync } from "node:fs";
 const HANG = 120000;
 export const STUCK = Number(process.env.AMESH_TEST_STUCK_MS) || HANG;
 
+/* a port nobody listens on. Not 1: fetch and WebSocket refuse that one by themselves */
+export const CLOSED = 2;
+
 export async function Until(predicate, message) {
   const deadline = performance.now() + STUCK;
   while (!(await predicate())) {

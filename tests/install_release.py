@@ -9,7 +9,6 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +20,7 @@ import unittest
 import urllib.request
 from unittest.mock import patch
 
+from free_port import free_port
 import upgrade_state
 from upgrade_state import (STUCK, UpgradeState, historical_repo, previous_platform_release, restore_backup, schema,
                            verify_historical_archive, version_key)
@@ -204,9 +204,7 @@ class InstallReleaseTests(unittest.TestCase):
         (tools / "cargo").symlink_to(cargo)
         (tools / "rustc").symlink_to(rustc)
         self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.env["AMESH_BIND"] = f"127.0.0.1:{sock.getsockname()[1]}"
+        self.env["AMESH_BIND"] = f"127.0.0.1:{free_port()}"
         self.env.pop("CARGO_INSTALL_ROOT", None)
         self.env.pop("CARGO_TARGET_DIR", None)
 
@@ -664,9 +662,7 @@ class InstallReleaseTests(unittest.TestCase):
                 columns = {row[1] for row in database.execute("PRAGMA table_info(jobs)")}
             self.assertIn("remote_assignee", columns, "the old jobs schema must be migrated")
             fresh_state = self.root / "fresh.db"
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                fresh_bind = f"127.0.0.1:{sock.getsockname()[1]}"
+            fresh_bind = f"127.0.0.1:{free_port()}"
             fresh_env = dict(self.env, AMESH_STATE=str(fresh_state), AMESH_BIND=fresh_bind)
             fresh = subprocess.Popen([BINARY, "serve"], env=fresh_env, cwd=self.home, stdout=log, stderr=log)
             try:

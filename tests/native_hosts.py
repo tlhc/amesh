@@ -56,6 +56,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fake_model import ROUTES, Failure, FakeModel, Text, Tool, latest_input, offered_tools, strings, tool_outputs  # noqa: E402
+from free_port import free_port  # noqa: E402
 
 windows = os.name == "nt"
 failures = []
@@ -74,12 +75,6 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""), flush=True)
     if not ok:
         failures.append(name)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 SCENARIOS = ["claude", "codex", "codex-live", "pi", "opencode", "s3",
