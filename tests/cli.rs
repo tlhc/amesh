@@ -1354,6 +1354,7 @@ fn isolate_session_env<'a>(command: &'a mut Command, root: &Path) -> &'a mut Com
         .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
         .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_PID")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OPENCODE_CONFIG_DIR")
@@ -13250,6 +13251,79 @@ fn codex_drainer_reports_a_turn_that_ended_without_a_stop() {
         (Some("idle"), Some("codex-check")),
         "{seen}"
     );
+}
+
+/* Claude runs no Stop either for a turn that Esc or an API error ends, but it keeps the state of
+each session in a file: shell is idle with a background command still running. A file about another
+session says nothing of this one */
+#[test]
+fn claude_drainer_reports_a_turn_that_ended_without_a_stop() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let profile = sandbox.root.join("cc");
+    fs::create_dir_all(profile.join("sessions")).unwrap();
+    let running = [
+        ("1", "1", "busy"),
+        ("2", "3", "idle"),
+        ("3", "3", "idle"),
+        ("4", "4", "shell"),
+    ]
+    .map(|(own, named, status)| {
+        let peer = sandbox.id(own);
+        let session = ["--backend", "claude-code", "--peer-id", peer];
+        let prompt = sandbox.run(
+            &[&["hook", "prompt"], &session[..]].concat(),
+            Some(json!({"session_id": own, "cwd": sandbox.root})),
+        );
+        assert!(prompt.status.success(), "{prompt:?}");
+        let socket = inbox_name(sandbox.root.join(own));
+        let listener = ClaudeListener::bind(&socket).unwrap();
+        let record = json!({"sessionId": named, "status": status});
+        fs::write(
+            profile.join(format!("sessions/{own}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+        let drainer = KillChild(Some(
+            sandbox
+                .command()
+                .args(["hook", "ws"])
+                .args(session)
+                .env("CLAUDE_CODE_MESSAGING_SOCKET", &socket)
+                .env("CLAUDE_PID", own)
+                .env("CLAUDE_CONFIG_DIR", &profile)
+                .env("AMESH_WS_BEAT_SECS", "1")
+                .spawn()
+                .unwrap(),
+        ));
+        (peer, listener, drainer)
+    });
+    let rows = || {
+        running
+            .each_ref()
+            .map(|(peer, ..)| snapshot_row(&sandbox, peer))
+    };
+    let seen = || {
+        rows().map(|row| {
+            [&row["activity"]["state"], &row["activity"]["source"]]
+                .map(|text| text.as_str().unwrap().to_owned())
+        })
+    };
+    let ended = ["idle", "claude-code-check"];
+    let deadline = Instant::now() + STUCK;
+    while seen()[2..] != [ended, ended] && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    /* a beat looks at the file and then pings, so the first two look again meanwhile */
+    let pinged = || rows().map(|row| row["last_seen"].as_u64().unwrap());
+    let before = pinged();
+    let deadline = Instant::now() + STUCK;
+    while (0..2).any(|at| pinged()[at] < before[at] + 3) {
+        assert!(Instant::now() < deadline, "every drainer must keep beating");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let working = ["work", "claude-code-prompt"];
+    assert_eq!(seen(), [working, working, ended, ended]);
 }
 
 #[test]

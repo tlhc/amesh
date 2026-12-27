@@ -853,9 +853,9 @@ def claude_session():
     """eight rounds in one Claude Code session over stream-json: whoami after loading the tool
     through ToolSearch, one ask while Claude is idle, one while a closing text is held, one while
     a tool call is held, and one the model puts off to the next round, which the Stop hook's
-    reminder names without its text"""
+    reminder names without its text; then a ninth that is interrupted"""
     home, env = profile_env("claude")
-    script = Script(whoami_rounds={1, 6}, holds={4, 6})
+    script = Script(whoami_rounds={1, 6}, holds={4, 6, 9})
     host = start_claude("claude", home, env, script, "l2-claude")
     if not host:
         return
@@ -951,6 +951,22 @@ def claude_session():
     check("claude: each ask reached the model as the prompt of a UserPromptSubmit", not unprompted,
           f"{unprompted}; prompts {[prompt[:60] for prompt in prompts]}")
     check_asks("claude", model, script, asks, "l2-claude", env, 8, compaction=compaction)
+    # an interrupted turn runs no Stop hook: its end reaches the hub from what Claude keeps of the
+    # session, a file of its own whose form no one promises
+    holding, release = script.holds[9]
+    send_user(process, "round 9")
+    held = holding.wait(STUCK)
+    process.stdin.write((json.dumps({"type": "control_request", "request_id": "interrupt",
+                                     "request": {"subtype": "interrupt"}}) + "\n").encode())
+    process.stdin.flush()
+    deadline, activity = time.monotonic() + STUCK, {}
+    while activity.get("state") != "idle" and time.monotonic() < deadline:
+        time.sleep(0.5)
+        activity = next((row.get("activity") or {} for row in snapshot(env).get("roster") or []
+                         if row.get("peer_id") == "l2-claude"), {})
+    release.set()
+    check("claude: an interrupted turn ends for the hub as well", held and activity.get("state") == "idle",
+          json.dumps(activity))
     quit_claude(process)
     model.stop()
     stop_hub(env)

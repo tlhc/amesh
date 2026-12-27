@@ -64,7 +64,7 @@ port = free_port()
 bind = f"127.0.0.1:{port}"
 base_env = {k: v for k, v in os.environ.items() if not k.startswith("AMESH_")}
 for inherited in ("HOME", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
-                  "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR", "CODEX_THREAD_ID"):
+                  "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CONFIG_DIR", "CODEX_THREAD_ID"):
     base_env.pop(inherited, None)
 base_env["USERPROFILE"] = home
 base_env["AMESH_BIND"] = bind

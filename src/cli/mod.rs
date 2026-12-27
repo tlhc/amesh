@@ -4885,6 +4885,9 @@ async fn hook_ws_once(
                         }
                         idle_since = Instant::now();
                     }
+                    if claude_turn_is_over(owner.as_deref()) {
+                        report_turn_over(peer_id, owner.as_deref(), "claude-code-check");
+                    }
                 }
                 last_ping = hook_ping(unloaded_thread.as_deref(), owner.as_deref(), delivery);
                 if ws.send(Message::Text(last_ping.to_string().into())).await.is_err() {
@@ -4964,17 +4967,37 @@ fn hook_ping(unloaded: Option<&str>, owner: Option<&str>, delivery: &CodexDelive
     })
 }
 
-/* Codex runs no Stop hook for a turn that fails or is interrupted, so the drainer reads its
-thread on every beat and reports an idle one as a check; the hub lets a check yield to a
-turn that reported work within its grace. A thread that cannot be read reports nothing */
+/* neither Codex nor Claude runs its Stop hook for a turn that fails or is interrupted, so the
+drainer looks at the session on every beat and reports an idle one as a check; the hub lets a
+check yield to a turn that reported work within its grace. A session that cannot be read
+reports nothing */
 async fn check_turn(sink: &mut AppSink, peer_id: &str, owner: Option<&str>) {
     let read = sink.read().await;
     if !read.as_ref().is_ok_and(crate::bridge::turn_is_over) {
         return;
     }
     sink.active_turn = None;
-    let mut body =
-        json!({"peer_id": peer_id, "state": "idle", "source": "codex-check", "check": true});
+    report_turn_over(peer_id, owner, "codex-check");
+}
+
+/* Claude keeps the state of a running session in a file named by the process id it gives its
+hooks, and so this drainer. The name can have gone to a session of another process since. shell is
+idle with a background command still running */
+fn claude_turn_is_over(owner: Option<&str>) -> bool {
+    let session = || {
+        let pid: u32 = std::env::var("CLAUDE_PID").ok()?.parse().ok()?;
+        let profile = crate::sys::path_env("CLAUDE_CONFIG_DIR")
+            .or_else(|| Some(crate::sys::home_dir()?.join(".claude")))?;
+        remembered(&profile.join(format!("sessions/{pid}.json")))
+    };
+    session().is_some_and(|session| {
+        session["sessionId"].as_str() == owner
+            && matches!(session["status"].as_str(), Some("idle" | "shell"))
+    })
+}
+
+fn report_turn_over(peer_id: &str, owner: Option<&str>, source: &str) {
+    let mut body = json!({"peer_id": peer_id, "state": "idle", "source": source, "check": true});
     if let Some(session) = owner.filter(|session| !session.is_empty()) {
         body["session_id"] = json!(session);
     }
