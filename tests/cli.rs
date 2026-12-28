@@ -288,7 +288,7 @@ fn all_runtimes_with_invalid_pi(action: &str) {
     let sandbox = Sandbox::new();
     let old = sandbox
         .root
-        .join("old")
+        .join("earlier")
         .join(sandbox.amesh().file_name().unwrap());
     fs::create_dir(old.parent().unwrap()).unwrap();
     stage_executable(&sandbox.amesh(), &old).unwrap();
@@ -325,7 +325,7 @@ fn all_runtimes_with_invalid_pi(action: &str) {
     assert_eq!(fs::read(extension).unwrap(), pi);
     assert!(!sandbox.root.join("relative-agent").exists());
     let settings = fs::read_to_string(hooks).unwrap();
-    assert!(!settings.contains("old"), "{settings}");
+    assert!(!settings.contains("earlier"), "{settings}");
     assert_eq!(
         settings.contains("--backend=claude-code"),
         action != "uninstall",
@@ -13080,6 +13080,157 @@ fn hooks_report_what_the_runtime_is_doing() {
     assert_eq!(pi_state().as_deref(), Some("idle"));
 }
 
+/* a used-up quota or a lost login ends a Claude turn with StopFailure instead of Stop and ends
+the next one too, so the session waits, for the reason Claude gave, until a prompt or a new start */
+#[test]
+fn a_claude_turn_ended_by_its_quota_or_login_waits_with_the_reason() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let claude = sandbox.id("claude-out");
+    let other = sandbox.id("claude-other");
+    let hook_in = |env: &[(&str, &str)], peer: &str, event: &str, extra: Value| {
+        let mut body = json!({"session_id": "S1", "cwd": sandbox.root});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let hook = ["hook", event, "--peer-id", peer];
+        let output = sandbox.run_text(&hook, &body.to_string(), env);
+        assert!(output.status.success(), "{event}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    let process = [("CLAUDE_PID", "1")];
+    let hook = |event: &str, extra: Value| hook_in(&process, claude, event, extra);
+    let seen = || {
+        let activity = activity_of(&sandbox, claude);
+        ["state", "reason"].map(|key| activity[key].as_str().unwrap_or_default().to_owned())
+    };
+    hook("prompt", json!({}));
+    let limit = "You've hit your 5-hour limit \u{b7} resets 9:36pm";
+    let quota = json!({"error": "rate_limit", "last_assistant_message": limit});
+    let mut agents = quota.clone();
+    agents["agent_id"] = json!("a1");
+    hook("failure", agents);
+    assert_eq!(seen(), ["work", ""], "a subagent's error ends no turn");
+    sandbox.json(&["peer", "notify", claude, "keep-this"], None);
+    assert_eq!(hook("failure", quota), "", "Claude reads nothing here");
+    assert_eq!(seen(), ["wait", limit]);
+    let pending = sandbox.json(&["peer", "asks", "--peer-id", claude], None);
+    assert!(
+        pending["inbox"].to_string().contains("keep-this"),
+        "so the hook takes no message either: {pending}"
+    );
+    hook("tool", json!({}));
+    assert_eq!(seen(), ["wait", limit], "a late tool");
+    let connect = ["peer", "register", "--peer-id", claude];
+    sandbox.json(
+        &[&connect[..], &["--backend", "claude-code"]].concat(),
+        None,
+    );
+    assert_eq!(seen(), ["wait", limit], "its drainer registers too");
+    let minute = json!({"notification_type": "idle_prompt"});
+    hook("notification", minute.clone());
+    assert_eq!(seen(), ["wait", limit], "a minute at the prompt");
+    hook("prompt", json!({}));
+    assert_eq!(seen(), ["work", ""]);
+    let unheard = [("CLAUDE_PID", "1"), ("AMESH_BIND", "127.0.0.1:2")];
+    let login = json!({"error": "authentication_failed"});
+    hook_in(&unheard, claude, "failure", login.clone());
+    assert_eq!(seen(), ["work", ""], "the hub did not hear it");
+    hook("notification", minute.clone());
+    assert_eq!(seen(), ["wait", "authentication_failed"]);
+    hook("session", json!({"source": "compact"}));
+    assert_eq!(seen(), ["idle", ""], "a new start may have a new login");
+    hook("failure", login);
+    let process = [("CLAUDE_PID", "3")];
+    let hook = |event: &str, extra: Value| hook_in(&process, claude, event, extra);
+    let resumed = json!({"source": "resume"});
+    hook("session", resumed.clone());
+    assert_eq!(seen(), ["", ""], "and so may a new process");
+    /* another Claude process runs the session too, under a name the hub saw last: the failure is
+    not its own, and its start does not end it */
+    let hook_other =
+        |event: &str, extra: Value| hook_in(&[("CLAUDE_PID", "2")], other, event, extra);
+    let last_seen = |peer: &str| snapshot_row(&sandbox, peer)["last_seen"].as_u64();
+    let deadline = Instant::now() + STUCK;
+    while last_seen(other) <= last_seen(claude) {
+        assert!(Instant::now() < deadline, "the other name is seen last");
+        hook_other("prompt", json!({}));
+    }
+    hook("failure", json!({"error": "billing_error"}));
+    hook_other("session", resumed);
+    assert_eq!(seen(), ["wait", "billing_error"], "another name starts");
+    hook("notification", minute.clone());
+    assert_eq!(seen(), ["wait", "billing_error"]);
+    assert_eq!(activity_of(&sandbox, other)["state"], "work");
+    hook_other("notification", minute);
+    assert_eq!(activity_of(&sandbox, other)["state"], "idle");
+}
+
+/* several names can run one session, and the hub picks one of them for a report that names none, so
+a drainer says the last report again under its own */
+#[test]
+fn a_claude_drainer_repeats_a_report_under_its_own_name() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    let sandbox = Sandbox::new();
+    let peer = sandbox.id("claude-act");
+    let session = ["--backend", "claude-code", "--peer-id", peer];
+    let (said, heard) = std::sync::mpsc::channel();
+    let hub = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"ok": true, "name": "amesh"})) }),
+        )
+        .route(
+            "/peers",
+            post(move |_: WholeRequest| async move { Json(json!({"peer_id": peer})) }),
+        )
+        .route(
+            "/activity",
+            post(move |Json(body): Json<Value>| async move {
+                said.send(body).unwrap();
+                Json(json!({"ok": true}))
+            }),
+        )
+        .route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async {
+                ws.on_upgrade(|mut socket| async move {
+                    let connected = json!({"type": "connected", "session_id": "S1"});
+                    let _ = socket
+                        .send(Message::Text(connected.to_string().into()))
+                        .await;
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }),
+        );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind(&sandbox.bind))
+        .unwrap();
+    rt.spawn(async move { axum::serve(listener, hub).await.unwrap() });
+    let hook = [&["hook", "tool"], &session[..]].concat();
+    let hook = sandbox.run_text(&hook, r#"{"session_id": "S1"}"#, &[]);
+    assert!(hook.status.success(), "{hook:?}");
+    heard.recv_timeout(STUCK).expect("the hook reports");
+    let socket = claude_socket_path(&sandbox);
+    let _inbox = ClaudeListener::bind(&socket).unwrap();
+    let _drainer = KillChild(Some(
+        sandbox
+            .command()
+            .args(["hook", "ws"])
+            .args(session)
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", &socket)
+            .spawn()
+            .unwrap(),
+    ));
+    let again = heard.recv_timeout(STUCK).expect("the drainer reports");
+    let report = json!({"state": "work", "source": "claude-code-tool", "peer_id": peer,
+        "session_id": "S1", "check": true});
+    assert_eq!(again, report);
+}
+
 /* setup names each place it wrote the way a user types it: a canonical path on Windows carries
 the verbatim prefix, which no shell or Explorer shows */
 #[test]
@@ -13134,11 +13285,26 @@ fn setup_installs_activity_hooks_for_claude_only() {
             .unwrap()
             .ends_with(" hook tool --backend=claude-code"));
     }
+    let failure = &claude["hooks"]["StopFailure"][0];
+    for error in ["rate_limit", "authentication_failed", "billing_error"] {
+        assert!(
+            failure["matcher"]
+                .as_str()
+                .unwrap()
+                .split('|')
+                .any(|name| name == error),
+            "{error}: {failure}"
+        );
+    }
+    assert!(
+        !failure.to_string().contains("server_error"),
+        "an error the next turn need not meet again is no wait: {failure}"
+    );
     let codex: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".codex/hooks.json")).unwrap()).unwrap();
-    assert!(
-        codex["hooks"].get("PostToolUse").is_none() && codex["hooks"].get("Notification").is_none()
-    );
+    for event in ["PostToolUse", "Notification", "StopFailure"] {
+        assert!(codex["hooks"].get(event).is_none(), "{event}");
+    }
     let uninstall = sandbox.run(&["uninstall", "--home", root, "--apply", "true"], None);
     assert!(
         uninstall.status.success(),
@@ -13148,12 +13314,14 @@ fn setup_installs_activity_hooks_for_claude_only() {
     let claude: Value =
         serde_json::from_slice(&fs::read(sandbox.root.join(".claude/settings.json")).unwrap())
             .unwrap();
-    assert!(
-        claude["hooks"]
-            .get("PostToolUse")
-            .is_none_or(|groups| groups.as_array().unwrap().is_empty()),
-        "{claude}"
-    );
+    for event in ["PostToolUse", "StopFailure"] {
+        assert!(
+            claude["hooks"]
+                .get(event)
+                .is_none_or(|groups| groups.as_array().unwrap().is_empty()),
+            "{claude}"
+        );
+    }
 }
 
 #[test]
@@ -13255,7 +13423,10 @@ fn codex_drainer_reports_a_turn_that_ended_without_a_stop() {
 
 /* Claude runs no Stop either for a turn that Esc or an API error ends, but it keeps the state of
 each session in a file: shell is idle with a background command still running. A file about another
-session says nothing of this one */
+session says nothing of this one, and the last session's quota is used up: the hub hears that again
+instead of an idle, here for the first time, because the hook did not reach it. Another process runs
+that session under another name: it is idle, for the failure is not its own. The seventh was
+compacted after such a failure, which ends it */
 #[test]
 fn claude_drainer_reports_a_turn_that_ended_without_a_stop() {
     let mut sandbox = Sandbox::new();
@@ -13267,15 +13438,29 @@ fn claude_drainer_reports_a_turn_that_ended_without_a_stop() {
         ("2", "3", "idle"),
         ("3", "3", "idle"),
         ("4", "4", "shell"),
+        ("6", "5", "idle"),
+        ("5", "5", "idle"),
+        ("7", "7", "idle"),
     ]
     .map(|(own, named, status)| {
         let peer = sandbox.id(own);
         let session = ["--backend", "claude-code", "--peer-id", peer];
-        let prompt = sandbox.run(
-            &[&["hook", "prompt"], &session[..]].concat(),
-            Some(json!({"session_id": own, "cwd": sandbox.root})),
-        );
-        assert!(prompt.status.success(), "{prompt:?}");
+        let id = if own == "6" { named } else { own };
+        let hook = |event: &str, bind: &str| {
+            let body = json!({"session_id": id, "cwd": sandbox.root, "error": "rate_limit"});
+            let hook = [&["hook", event], &session[..]].concat();
+            let env = [("CLAUDE_PID", own), ("AMESH_BIND", bind)];
+            let output = sandbox.run_text(&hook, &body.to_string(), &env);
+            assert!(output.status.success(), "{event}: {output:?}");
+        };
+        hook("prompt", &sandbox.bind);
+        if matches!(own, "5" | "7") {
+            hook("failure", "127.0.0.1:2");
+            hook("tool", "127.0.0.1:2");
+        }
+        if own == "7" {
+            hook("session", &sandbox.bind);
+        }
         let socket = inbox_name(sandbox.root.join(own));
         let listener = ClaudeListener::bind(&socket).unwrap();
         let record = json!({"sessionId": named, "status": status});
@@ -13310,8 +13495,10 @@ fn claude_drainer_reports_a_turn_that_ended_without_a_stop() {
         })
     };
     let ended = ["idle", "claude-code-check"];
+    let failed = ["wait", "claude-code-failure"];
+    let working = ["work", "claude-code-prompt"];
     let deadline = Instant::now() + STUCK;
-    while seen()[2..] != [ended, ended] && Instant::now() < deadline {
+    while seen()[2..] != [ended, ended, ended, failed, ended] && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
     /* a beat looks at the file and then pings, so the first two look again meanwhile */
@@ -13322,8 +13509,8 @@ fn claude_drainer_reports_a_turn_that_ended_without_a_stop() {
         assert!(Instant::now() < deadline, "every drainer must keep beating");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let working = ["work", "claude-code-prompt"];
-    assert_eq!(seen(), [working, working, ended, ended]);
+    let after = [working, working, ended, ended, ended, failed, ended];
+    assert_eq!(seen(), after);
 }
 
 #[test]

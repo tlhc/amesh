@@ -159,26 +159,30 @@ pub(super) fn is_amesh(handler: &Value, subcommand: &str, backend: Backend) -> b
     amesh_program(handler, subcommand, backend).is_some()
 }
 
-/* The handler an owned hook becomes when it moves to this executable, its other fields kept:
-a shell line stays a shell line, and the program-and-words form stays where Claude Code takes
-it (crate::sys::CLAUDE_HOOK_USES_ARGS) and becomes the shell line elsewhere. None when it is
-not amesh's hook for this event as `owned` names it, or is that handler already */
+/* The handler an owned hook becomes when it moves to this executable, and to another event when
+`to` is not its own subcommand, its other fields kept: a shell line stays a shell line, and the
+program-and-words form stays where Claude Code takes it (crate::sys::CLAUDE_HOOK_USES_ARGS) and
+becomes the shell line elsewhere. None when it is not amesh's hook for this event as `owned`
+names it, or is that handler already */
 pub(super) fn moved(
     handler: &Value,
     subcommand: &str,
+    to: &str,
     backend: Backend,
     owned: impl Fn(&str) -> bool,
     executable: &str,
 ) -> Result<Option<Value>> {
-    let Some((program, words)) = parts(handler, backend) else {
+    let Some((program, mut words)) = parts(handler, backend) else {
         return Ok(None);
     };
     if !owned(&program) || !fits(&words, subcommand, backend) {
         return Ok(None);
     }
+    words[1] = to.to_owned();
     let mut next = handler.clone();
     if handler.get("args").is_some() && crate::sys::CLAUDE_HOOK_USES_ARGS {
         next["command"] = json!(executable);
+        next["args"] = json!(words);
     } else {
         next["command"] = json!(line(executable, &words)?);
         if let Some(fields) = next.as_object_mut() {

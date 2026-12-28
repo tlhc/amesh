@@ -179,6 +179,9 @@ pub(super) fn update_hooks(
         serde_json::from_str(&source)?
     };
     if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
+        if backend == Backend::ClaudeCode {
+            hooks_changed |= add_failure_hook(hooks, executable, owned)?;
+        }
         for &(event, subcommand) in AMESH_HOOK_EVENTS {
             let label = match codex_label(event) {
                 Some(label) => label,
@@ -212,8 +215,9 @@ pub(super) fn update_hooks(
                 let mut moved = vec![false; group["hooks"].as_array().map_or(0, Vec::len)];
                 if let Some(handlers) = group["hooks"].as_array_mut() {
                     for (handler_index, handler) in handlers.iter_mut().enumerate() {
-                        let Some(next) =
-                            hook_line::moved(handler, subcommand, backend, owned, executable)?
+                        let Some(next) = hook_line::moved(
+                            handler, subcommand, subcommand, backend, owned, executable,
+                        )?
                         else {
                             continue;
                         };
@@ -279,4 +283,37 @@ pub(super) fn update_hooks(
         files.push((path.to_path_buf(), serde_json::to_vec_pretty(&settings)?));
     }
     write_together(&files)
+}
+
+/* a Claude profile an earlier amesh set up learns the hook for a failed turn from its stop hook */
+fn add_failure_hook(
+    hooks: &mut serde_json::Map<String, Value>,
+    executable: &str,
+    owned: &impl Fn(&str) -> bool,
+) -> Result<bool> {
+    let backend = Backend::ClaudeCode;
+    let handlers = |event: &str| -> Vec<Value> {
+        let groups = hooks.get(event).and_then(Value::as_array);
+        let handlers = groups
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group["hooks"].as_array());
+        handlers.flatten().cloned().collect()
+    };
+    let known = |handler: &Value| hook_line::is_amesh(handler, "failure", backend);
+    if handlers("StopFailure").iter().any(known) {
+        return Ok(false);
+    }
+    for stop in handlers("Stop") {
+        if let Some(failure) =
+            hook_line::moved(&stop, "stop", "failure", backend, owned, executable)?
+        {
+            let groups = hooks.entry("StopFailure").or_insert_with(|| json!([]));
+            if let Some(groups) = groups.as_array_mut() {
+                groups.push(json!({"matcher": CLAUDE_FAILURES, "hooks": [failure]}));
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

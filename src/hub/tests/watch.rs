@@ -105,6 +105,55 @@ fn a_watch_pushes_stalled_once_and_nudges_the_recipient() {
     );
 }
 
+/* the next turn of a Claude whose quota or login ended this one fails too: the asker hears why at
+once, and no nudge starts that turn */
+#[test]
+fn a_failed_turn_tells_the_asker_why_and_nudges_nobody() {
+    let (mut hub, _state, mut boss, mut worker, t0) = watched_hub("watch-failed");
+    register_watch(&mut hub, "ask-1", None, None, t0).unwrap();
+    let report = |hub: &mut Hub, state: &str, source: &str, since: u64| {
+        let activity = Activity {
+            state: state.into(),
+            since,
+            observed_at: since,
+            source: source.into(),
+            reason: Some("limit reached, resets 9pm".into()),
+        };
+        hub.activity.insert("worker".into(), activity);
+    };
+    report(&mut hub, "wait", "claude-permission", t0 + 1);
+    advance_asks(&mut hub, t0 + 2);
+    assert!(pushed(&mut boss).is_empty(), "a permission prompt");
+    report(&mut hub, "wait", "claude-code-failure", t0 + 3);
+    advance_asks(&mut hub, t0 + 4);
+    advance_asks(&mut hub, t0 + 5);
+    let told = pushed(&mut boss);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["event"], "waiting");
+    let message = told[0]["message"].as_str().unwrap();
+    assert!(message.contains("limit reached, resets 9pm"), "{message}");
+    assert!(pushed(&mut worker).is_empty());
+    report(&mut hub, "idle", "claude-code-stop", t0 + 40);
+    advance_asks(&mut hub, t0 + 41);
+    assert_eq!(pushed(&mut boss)[0]["event"], "stalled", "a later stall");
+    assert_eq!(pushed(&mut worker).len(), 1);
+}
+
+/* an ask starts a turn that may go well, so a failure from before it says nothing at first */
+#[test]
+fn a_failure_from_before_the_ask_is_told_once_no_turn_started() {
+    let (mut hub, _state, mut boss, _worker, t0) = watched_hub("watch-failed-before");
+    let activity = hub.activity.get_mut("worker").unwrap();
+    activity.state = "wait".into();
+    activity.source = "claude-code-failure".into();
+    assert_eq!(seed_sent(&hub, &hub.asks["ask-1"], t0), "");
+    register_watch(&mut hub, "ask-1", None, None, t0).unwrap();
+    advance_asks(&mut hub, t0 + 9);
+    assert!(pushed(&mut boss).is_empty());
+    advance_asks(&mut hub, t0 + 10);
+    assert_eq!(pushed(&mut boss)[0]["event"], "waiting");
+}
+
 #[test]
 fn an_away_asker_keeps_its_events_pending() {
     let (mut hub, _state, _boss, mut worker, t0) = watched_hub("watch-away-asker");

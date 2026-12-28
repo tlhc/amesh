@@ -45,7 +45,10 @@ const AMESH_HOOK_EVENTS: &[(&str, &str)] = &[
     ("Stop", "stop"),
     ("Notification", "notification"),
     ("PostToolUse", "tool"),
+    ("StopFailure", "failure"),
 ];
+/* the errors that end a Claude turn and the next one too, until the user acts or a limit resets */
+const CLAUDE_FAILURES: &str = "rate_limit|authentication_failed|oauth_org_not_allowed|account_on_hold|billing_error|model_not_found|cloud_credential_error";
 pub(crate) const LOG_CAP: u64 = 1_000_000;
 
 const HELP: &str = "amesh [serve|status|doctor|gc|setup|uninstall|peer|jobs|schedule|tui|hook|mcp]
@@ -3257,7 +3260,9 @@ fn install_hooks(
         DocumentMut::new()
     };
     for &(event, subcommand) in AMESH_HOOK_EVENTS {
-        if matches!(event, "Notification" | "PostToolUse") && backend != Backend::ClaudeCode {
+        if matches!(event, "Notification" | "PostToolUse" | "StopFailure")
+            && backend != Backend::ClaudeCode
+        {
             continue;
         }
         let groups = hooks
@@ -3274,6 +3279,8 @@ fn install_hooks(
             Some("permission_prompt|idle_prompt")
         } else if event == "PostToolUse" {
             Some("*")
+        } else if event == "StopFailure" {
+            Some(CLAUDE_FAILURES)
         } else if backend == Backend::Codex && event == "SessionStart" {
             Some(CODEX_SESSION_START_MATCHER)
         } else {
@@ -4757,7 +4764,7 @@ async fn hook_ws_once(
                     retry.owned_by(owner.as_deref(), Instant::now());
                     beat.reset_immediately();
                     if matches!(target, DrainTarget::ClaudeInbox(_)) {
-                        tell_activity_again(owner.as_deref());
+                        tell_activity_again(peer_id, owner.as_deref());
                     }
                     continue;
                 }
@@ -4888,7 +4895,11 @@ async fn hook_ws_once(
                         idle_since = Instant::now();
                     }
                     if claude_turn_is_over(owner.as_deref()) {
-                        report_turn_over(peer_id, owner.as_deref(), "claude-code-check");
+                        if owner.as_deref().and_then(failed_turn).is_some() {
+                            tell_activity_again(peer_id, owner.as_deref());
+                        } else {
+                            report_turn_over(peer_id, owner.as_deref(), "claude-code-check");
+                        }
                     }
                 }
                 last_ping = hook_ping(unloaded_thread.as_deref(), owner.as_deref(), delivery);
@@ -4982,12 +4993,16 @@ async fn check_turn(sink: &mut AppSink, peer_id: &str, owner: Option<&str>) {
     report_turn_over(peer_id, owner, "codex-check");
 }
 
-/* Claude keeps the state of a running session in a file named by the process id it gives its
-hooks, and so this drainer. The name can have gone to a session of another process since. shell is
-idle with a background command still running */
+/* the process id Claude gives its hooks, and so the drainer one of them starts */
+fn claude_pid() -> Option<u32> {
+    std::env::var("CLAUDE_PID").ok()?.parse().ok()
+}
+
+/* Claude keeps the state of a running session in a file named by its process id. The name can have
+gone to a session of another process since. shell is idle with a background command still running */
 fn claude_turn_is_over(owner: Option<&str>) -> bool {
     let session = || {
-        let pid: u32 = std::env::var("CLAUDE_PID").ok()?.parse().ok()?;
+        let pid = claude_pid()?;
         let profile = crate::sys::path_env("CLAUDE_CONFIG_DIR")
             .or_else(|| Some(crate::sys::home_dir()?.join(".claude")))?;
         remembered(&profile.join(format!("sessions/{pid}.json")))
@@ -5322,9 +5337,9 @@ fn report_activity(session: &str, state: &str, backend: Backend, what: &str, end
     );
 }
 
-/* the hub keeps activity in memory only, so a Claude session's hooks leave their last report
-here for its drainer to tell a hub that restarted or lost the socket; it goes a week after the
-last report */
+/* the hub keeps activity in memory only, so the hooks of a session leave their last report here
+for its drainer to tell a hub that restarted or lost the socket; it goes a week after the last
+report. Two Claude processes can run one session under two names, so each has a record of its own */
 const ACTIVITY_KEEP: Duration = Duration::from_secs(7 * 86400);
 /* hooks of one session can run at once, a late tool beside the stop: each holds this lock to
 read, decide and write */
@@ -5338,7 +5353,8 @@ fn activity_memory(session: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(hook_ws_dir()?.join(format!("hook-activity-{session}.json")))
+    let process = claude_pid().map_or_else(String::new, |pid| format!("-{pid}"));
+    Some(hook_ws_dir()?.join(format!("hook-activity-{session}{process}.json")))
 }
 
 /* a record only: a file that holds anything else reports nothing */
@@ -5354,8 +5370,14 @@ fn remember_activity(session: &str, activity: &Value, ends_wait: bool) {
     }
 }
 
-/* a finished tool can land after the stop that ended its turn: as on the hub, it ends a wait,
-never an idle. The record is replaced whole and kept private */
+/* the last report left here, if it is a failed turn: Claude looks idle after one, which must not
+take its place */
+fn failed_turn(session: &str) -> Option<Value> {
+    remembered(&activity_memory(session)?).filter(|last| last["source"] == crate::hub::FAILED_TURN)
+}
+
+/* a finished tool can land after the stop or the failure that ended its turn: as on the hub, it
+ends the wait at a prompt only. The record is replaced whole and kept private */
 fn remember_at(path: &Path, activity: &Value, ends_wait: bool) {
     let lock = OpenOptions::new()
         .create(true)
@@ -5366,7 +5388,8 @@ fn remember_at(path: &Path, activity: &Value, ends_wait: bool) {
     let Some(_held) = lock.ok().filter(|file| file.lock().is_ok()) else {
         return;
     };
-    if ends_wait && remembered(path).is_some_and(|old| old["state"] == "idle") {
+    let ended = |old: Value| old["state"] == "idle" || old["source"] == crate::hub::FAILED_TURN;
+    if ends_wait && remembered(path).is_some_and(ended) {
         return;
     }
     let _ = write_atomic(path, activity.to_string().as_bytes());
@@ -5374,15 +5397,16 @@ fn remember_at(path: &Path, activity: &Value, ends_wait: bool) {
 
 /* the session's last report goes to the hub again as a check, which gives way to anything the
 hub heard in the last seconds; read and sent off the drainer's task */
-fn tell_activity_again(session: Option<&str>) {
+fn tell_activity_again(peer_id: &str, session: Option<&str>) {
     let Some(session) = session.filter(|session| !session.is_empty()) else {
         return;
     };
-    let session = session.to_string();
+    let (peer_id, session) = (peer_id.to_string(), session.to_string());
     drop(tokio::task::spawn_blocking(move || {
         let Some(mut body) = activity_memory(&session).and_then(|path| remembered(&path)) else {
             return false;
         };
+        body["peer_id"] = json!(peer_id);
         body["session_id"] = json!(session);
         body["check"] = json!(true);
         request("POST", "/activity", Some(body)).is_ok()
@@ -5505,6 +5529,7 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         Some("stop" | "Stop") => "Stop",
         Some("notification" | "Notification") => "Notification",
         Some("tool" | "PostToolUse") => "PostToolUse",
+        Some("failure" | "StopFailure") => "StopFailure",
         Some("idle") => "Idle",
         Some("work") => "Work",
         Some("wait") => "Wait",
@@ -5575,6 +5600,21 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         return Ok(());
     }
     let session = session.ok_or("hook requires session_id")?;
+    /* Claude reads nothing this hook prints, so it takes no messages: it only reports, and not a
+    subagent's error, after which the turn goes on */
+    if event == "StopFailure" {
+        if payload["agent_id"].is_null() {
+            let said = payload["last_assistant_message"].as_str();
+            let reason = said.or(payload["error"].as_str());
+            let mut wait =
+                json!({"state": "wait", "source": crate::hub::FAILED_TURN, "reason": reason});
+            remember_activity(session, &wait, false);
+            wait["peer_id"] = json!(claimed_peer_id(&args));
+            wait["session_id"] = json!(session);
+            let _ = request("POST", "/activity", Some(wait));
+        }
+        return Ok(());
+    }
     if backend == Backend::Pi && event == "SessionStart" && payload["source"] == "tree" {
         return hook_tree(session, &payload);
     }
@@ -5598,8 +5638,12 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     };
     let path = crate::sys::unprefixed(path);
     let path = crate::sys::path_text(&path, "cwd")?;
-    let mut body =
-        json!({"path": path, "backend": backend.as_str(), "circle": circle, "session_id": session});
+    let claude = backend == Backend::ClaudeCode;
+    /* pi and OpenCode run the session hook at a reconnect too, which starts no session */
+    let mut body = json!({
+        "path": path, "backend": backend.as_str(), "circle": circle, "session_id": session,
+        "session_start": claude && event == "SessionStart"
+    });
     /* pi's stop is agent_end, which can still have steers queued: pi reports idle when the
     agent settles instead */
     let activity = match (event, payload["notification_type"].as_str()) {
@@ -5609,8 +5653,14 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         ("Notification", Some("permission_prompt")) => Some(
             json!({"state": "wait", "source": "claude-permission", "reason": payload["message"].as_str().unwrap_or("permission")}),
         ),
-        ("Notification", Some("idle_prompt")) => {
-            Some(json!({"state": "idle", "source": "claude-idle"}))
+        /* a failed turn is told again, for the hub may have missed it */
+        ("Notification", Some("idle_prompt")) => Some(
+            failed_turn(session)
+                .unwrap_or_else(|| json!({"state": "idle", "source": "claude-idle"})),
+        ),
+        /* the hub ends a failed turn at a session's start: so does the record of this process */
+        ("SessionStart", _) if claude && failed_turn(session).is_some() => {
+            Some(json!({"state": "idle", "source": "claude-code-session"}))
         }
         _ => None,
     };
@@ -5628,7 +5678,6 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     if !pi_prompt {
         ensure_daemon();
     }
-    let claude = backend == Backend::ClaudeCode;
     /* every event registers the session, so any of them can move the name */
     if let Some(id) = claimed_peer_id(&args).filter(|id| claude && crate::hub::valid_peer_id(id)) {
         if !retire_foreign_claude_drainer(&id)? {

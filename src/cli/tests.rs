@@ -1851,6 +1851,51 @@ fn claude_args_upgrade_moved_unpinned() {
     upgrade_claude_args_hook(false, false);
 }
 
+/* a profile set up before the hook for a failed turn gets it with an upgrade, for the peer its
+stop hook names and beside a hook of the user's; one without amesh's stop hook does not */
+#[test]
+fn an_upgrade_adds_claudes_failure_hook_once() {
+    let dir = std::env::temp_dir().join(format!("amesh-hook-failure-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    let upgraded = |mut settings: Value, own: Value| {
+        settings["hooks"]["StopFailure"] = own;
+        fs::write(&path, settings.to_string()).unwrap();
+        for _ in 0..2 {
+            let owned = |program: &str| program.ends_with(" dir/amesh");
+            setup_update::update_hooks(&path, None, Backend::ClaudeCode, "/new dir/amesh", &owned)
+                .unwrap();
+        }
+        read()["hooks"]["StopFailure"].clone()
+    };
+    install_hooks(
+        &path,
+        Backend::ClaudeCode,
+        "/new dir/amesh",
+        Some("pinned-id"),
+    )
+    .unwrap();
+    let fresh = read()["hooks"]["StopFailure"][0].clone();
+    fs::remove_file(&path).unwrap();
+    install_hooks(
+        &path,
+        Backend::ClaudeCode,
+        "/old dir/amesh",
+        Some("pinned-id"),
+    )
+    .unwrap();
+    let mut old = read();
+    let own = json!({"hooks": [{"type": "command", "command": "say failed"}]});
+    let added = upgraded(old.clone(), json!([own]));
+    old["hooks"]["Stop"] = json!([]);
+    let left = upgraded(old, json!([own]));
+    let _ = fs::remove_dir_all(&dir);
+    assert!(fresh["hooks"][0].is_object(), "{fresh}");
+    assert_eq!(added, json!([own, fresh]));
+    assert_eq!(left, json!([own]));
+}
+
 /* Codex takes one line and hands it to the session's shell. On Windows a path that
 cannot be bare uses PowerShell's call operator. Pinned word for word, since Codex trusts
 a hook by a hash of this line */
@@ -2006,6 +2051,7 @@ fn a_legacy_cmd_codex_hook_moves_to_the_new_shell_form() {
     let moved = hook_line::moved(
         &handler,
         "session",
+        "session",
         Backend::Codex,
         |path| path == old,
         r"C:\bin\amesh.exe",
@@ -2029,9 +2075,16 @@ fn powershell_codex_hook_round_trips_through_ownership_and_move() {
         hook_line::amesh_program(&handler, "session", Backend::Codex).as_deref(),
         Some(old)
     );
-    let moved = hook_line::moved(&handler, "session", Backend::Codex, |path| path == old, new)
-        .unwrap()
-        .unwrap();
+    let moved = hook_line::moved(
+        &handler,
+        "session",
+        "session",
+        Backend::Codex,
+        |path| path == old,
+        new,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         hook_line::amesh_program(&moved, "session", Backend::Codex).as_deref(),
         Some(new)
@@ -2067,6 +2120,7 @@ fn a_short_codex_program_still_names_the_old_executable_when_moved() {
         );
         let moved = hook_line::moved(
             &handler,
+            "session",
             "session",
             Backend::Codex,
             |path| crate::sys::canonical(path).is_ok_and(|path| path == old_path),

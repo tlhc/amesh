@@ -330,7 +330,7 @@ class Script:
     (one whose text says defer at the next round), an ack handed back is noted, and a tool's
     output leads to the next step or to the closing text. A round listed in holds keeps its first answer until the run
     releases it, so the host stays busy in a model call meanwhile. Requests without tools are a
-    host's side calls (a title, say) and get a plain answer."""
+    host's side calls (a title, say) and get a plain answer. Once failure is set, it answers all."""
 
     def __init__(self, whoami_rounds=(), holds=(), asks_out=None):
         self.whoami_rounds = set(whoami_rounds)
@@ -353,6 +353,7 @@ class Script:
         self.restored = []
         self.rebuilt = False
         self.inbox_restore = False
+        self.failure = None
 
     def begin_compaction(self):
         """the host summarizes its history next: its requests until end_compaction get a summary
@@ -403,6 +404,8 @@ class Script:
         return fresh
 
     def __call__(self, path, body):
+        if self.failure:
+            return self.failure
         tools = offered_tools(body)
         latest = latest_input(path, body)
         new_text = "\n".join(strings(latest))
@@ -853,7 +856,7 @@ def claude_session():
     """eight rounds in one Claude Code session over stream-json: whoami after loading the tool
     through ToolSearch, one ask while Claude is idle, one while a closing text is held, one while
     a tool call is held, and one the model puts off to the next round, which the Stop hook's
-    reminder names without its text; then a ninth that is interrupted"""
+    reminder names without its text; then a ninth that is interrupted and a tenth the API refuses"""
     home, env = profile_env("claude")
     script = Script(whoami_rounds={1, 6}, holds={4, 6, 9})
     host = start_claude("claude", home, env, script, "l2-claude")
@@ -959,14 +962,30 @@ def claude_session():
     process.stdin.write((json.dumps({"type": "control_request", "request_id": "interrupt",
                                      "request": {"subtype": "interrupt"}}) + "\n").encode())
     process.stdin.flush()
-    deadline, activity = time.monotonic() + STUCK, {}
-    while activity.get("state") != "idle" and time.monotonic() < deadline:
-        time.sleep(0.5)
-        activity = next((row.get("activity") or {} for row in snapshot(env).get("roster") or []
-                         if row.get("peer_id") == "l2-claude"), {})
+
+    def activity_until(reached):
+        deadline, activity = time.monotonic() + STUCK, {}
+        while not reached(activity) and time.monotonic() < deadline:
+            time.sleep(0.5)
+            activity = next((row.get("activity") or {} for row in snapshot(env).get("roster") or []
+                             if row.get("peer_id") == "l2-claude"), {})
+        return activity
+
+    activity = activity_until(lambda activity: activity.get("state") == "idle")
     release.set()
     check("claude: an interrupted turn ends for the hub as well", held and activity.get("state") == "idle",
           json.dumps(activity))
+    # an account without credit runs StopFailure instead and leaves that same file at idle: the hub
+    # shows a wait with Claude's words for it, and still does once the drainer has reported again.
+    # Claude repeats a call whose login is refused for minutes in this mode, and this one not at all
+    script.failure = Failure(400, {"type": "error", "error": {
+        "type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}})
+    send_user(process, "round 10")
+    first = activity_until(lambda activity: activity.get("state") == "wait")
+    later = activity_until(lambda activity: activity.get("observed_at", 0) > first.get("observed_at", 0))
+    check("claude: a turn that an account without credit ends leaves the session waiting, with the reason",
+          later.get("state") == "wait" and later.get("source") == "claude-code-failure" and bool(later.get("reason")),
+          json.dumps([first, later]))
     quit_claude(process)
     model.stop()
     stop_hub(env)

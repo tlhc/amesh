@@ -2029,6 +2029,8 @@ struct RegisterReq {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    session_start: bool,
+    #[serde(default)]
     activity: Option<ActivityReport>,
 }
 
@@ -2044,7 +2046,7 @@ struct ActivityReport {
     #[serde(default)]
     check: bool,
     /* a finished tool, reported without Claude waiting for it, so it can arrive after the
-    stop that ended its turn: it ends a wait, never an idle */
+    stop or the failure that ended its turn: it ends the wait at a prompt only */
     #[serde(default)]
     ends_wait: bool,
 }
@@ -2464,6 +2466,8 @@ const ACTIVITY_STATES: [&str; 3] = ["work", "idle", "wait"];
 /* a check yields to another state reported this recently: a turn that has just reported
 work may not have started when its thread is read */
 const CHECK_GRACE_SECS: u64 = 15;
+/* the source of a Claude session's wait after its quota, its login or the like ended a turn */
+pub(crate) const FAILED_TURN: &str = "claude-code-failure";
 
 fn check_activity(report: &ActivityReport) -> Result<(), (StatusCode, Json<Value>)> {
     if ACTIVITY_STATES.contains(&report.state.as_str()) {
@@ -2483,8 +2487,8 @@ fn set_activity(hub: &mut Hub, peer_id: &str, report: &ActivityReport, now: u64)
     if report.check && hub.activity.get(peer_id).is_some_and(fresh) {
         return;
     }
-    let idle = |old: &Activity| old.state == "idle";
-    if report.ends_wait && hub.activity.get(peer_id).is_some_and(idle) {
+    let ended = |old: &Activity| old.state == "idle" || old.source == FAILED_TURN;
+    if report.ends_wait && hub.activity.get(peer_id).is_some_and(ended) {
         return;
     }
     let clean = |text: Option<&str>, max: usize| {
@@ -2896,8 +2900,10 @@ async fn register_peer(
         row.last_seen = now_unix();
     }
     /* only once the registration is on disk: a failed one rolls the peer back to its old
-    session, and activity kept in memory would outlive the rollback */
-    if replaced {
+    session, and activity kept in memory would outlive the rollback. Claude's failed turn
+    ends with the next start of its session, which may have a new login or a new limit */
+    let failed = |last: &Activity| last.source == FAILED_TURN;
+    if replaced || (req.session_start && hub.activity.get(&peer_id).is_some_and(failed)) {
         hub.activity.remove(&peer_id);
     }
     if let Some(report) = &req.activity {
@@ -4116,6 +4122,23 @@ fn watch_state(hub: &Hub, ask: &Ask, now: u64) -> Option<(&'static str, String)>
                 format!("{to} {why}; nudged once, the ack can still arrive"),
             ))
         }
+        /* an ask starts a turn that may go well, so a failure from before it has to outlast the
+        ten seconds an idle recipient gets */
+        Progress::Wait { since, reason }
+            if hub
+                .activity
+                .get(to)
+                .is_some_and(|last| last.source == FAILED_TURN)
+                && ask
+                    .opened_at
+                    .is_none_or(|at| since > at || now.saturating_sub(at) >= 10) =>
+        {
+            let reason = reason.as_deref().unwrap_or("its turn failed");
+            Some((
+                "waiting",
+                format!("{to} cannot go on: {reason}; the ask stays open"),
+            ))
+        }
         Progress::Offline => Some(("offline", format!("{to} is offline"))),
         Progress::Gone => Some((
             "gone",
@@ -4179,9 +4202,10 @@ fn deadline_state(hub: &Hub, ask: &Ask, now: u64) -> String {
 }
 
 /* Watched asks move here, once a second. Each actionable state of an open ask reaches its
-asker once: idle without an ack (the recipient is nudged once as well), offline, gone, and
-the deadline, which also ends the watch and is pushed instead of them, carrying the state it
-finds so a re-armed watch starts from it. A closed ask takes its watch with it. */
+asker once: idle without an ack (the recipient is nudged once as well), a turn its quota or
+login ended, offline, gone, and the deadline, which also ends the watch and is pushed instead
+of them, carrying the state it finds so a re-armed watch starts from it. A closed ask takes its
+watch with it. */
 fn advance_asks(hub: &mut Hub, now: u64) {
     let mut ids: Vec<String> = hub
         .asks
@@ -6887,7 +6911,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then keep working without polling and end the turn only when waiting is all that remains. amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
+                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), cannot go on because of its quota or login, goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then keep working without polling and end the turn only when waiting is all that remains. amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
                 json!({
                     "correlation_id": {"type": "string"},
                     "deadline_seconds": {"type": "integer"}

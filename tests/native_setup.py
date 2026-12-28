@@ -152,7 +152,7 @@ def paths(base):
 
 files = paths(home)
 CLAUDE_EVENTS = {"SessionStart": "session", "UserPromptSubmit": "prompt", "Stop": "stop",
-                 "Notification": "notification", "PostToolUse": "tool"}
+                 "Notification": "notification", "PostToolUse": "tool", "StopFailure": "failure"}
 CODEX_EVENTS = {"SessionStart": "session", "UserPromptSubmit": "prompt", "Stop": "stop"}
 
 
@@ -246,6 +246,8 @@ def naming(program):
 # source too, so a compaction makes the hook restore what the summary dropped
 MATCHERS = {("claude", "Notification"): "permission_prompt|idle_prompt",
             ("claude", "PostToolUse"): "*",
+            ("claude", "StopFailure"): "rate_limit|authentication_failed|oauth_org_not_allowed|account_on_hold|"
+                                       "billing_error|model_not_found|cloud_credential_error",
             ("codex", "SessionStart"): "startup|resume|clear|compact"}
 
 
