@@ -84,8 +84,8 @@ const cases = [
   ],
   [
     "beat-state",
-    "Repeat();\n            }, 10000);",
-    "}, 10000);",
+    'socket.send(JSON.stringify({ type: "ping" }));',
+    'return socket.send(JSON.stringify({ type: "ping" }));',
     "a beat says the last state again",
   ],
   [
