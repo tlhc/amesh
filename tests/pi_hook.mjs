@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { CLOSED, Lengthen, NeverOpens, Patience, STUCK, WriteExecutable } from "./node_fixture.mjs";
+import { Beats, CLOSED, Lengthen, NeverOpens, Patience, STUCK, WriteExecutable } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -25,6 +25,7 @@ const daemonOnly = process.env.AMESH_PI_DAEMON_ONLY === "1";
 let test = nodeTest;
 
 Patience();
+const Beat = Beats();
 
 const sockets = [];
 const isolatedSockets = [];
@@ -1591,6 +1592,52 @@ await test("every connect reports activity again, so an ask to an idle pi reads 
     await instance.handlers.get("session_shutdown")({}, ctx);
     globalThis.WebSocket = fake;
     if (ask) execFileSync(executable, ["peer", "ack", ask.correlation_id]);
+  }
+});
+
+await test("every beat says pi's state again, so a lost report is made good", async (t) => {
+  const state = InboxSession();
+  let idle = false;
+  let waiting = false;
+  const ctx = { ...state.ctx, isIdle: () => idle, hasPendingMessages: () => waiting };
+  const session = state.ctx.sessionManager.getSessionId();
+  const said = [];
+  const { request } = http;
+  t.mock.method(http, "request", (options, done) => {
+    const sent = request(options, done);
+    const { end } = sent;
+    sent.end = (text) => {
+      if (options.path === "/activity") said.push(JSON.parse(text));
+      return end.call(sent, text);
+    };
+    return sent;
+  });
+  const beat = () => {
+    said.length = 0;
+    Beat();
+    return said.filter((body) => body.session_id === session);
+  };
+  const check = (state) => [{ session_id: session, state, source: "pi-check", check: true }];
+  const instance = InboxInstance(state);
+  try {
+    await instance.handlers.get("session_start")({}, ctx);
+    await waitCount(instance.sockets, 1);
+    assert.deepEqual(beat(), check("work"));
+    idle = waiting = true;
+    assert.deepEqual(beat(), check("work"), "a prompt is waiting to run");
+    waiting = false;
+    assert.deepEqual(beat(), check("idle"));
+    instance.sockets[0].readyState = 2;
+    await instance.handlers.get("session_start")({}, ctx);
+    await waitCount(instance.sockets, 2);
+    assert.deepEqual(beat(), check("idle"), "a socket that is still closing leaves no beat behind");
+    await instance.handlers.get("agent_settled")({}, ctx);
+    assert.deepEqual(beat(), [], "the idle check under way speaks for itself");
+    ctx.isIdle = () => { throw new Error("a stale context throws"); };
+    assert.deepEqual(beat(), []);
+  } finally {
+    ctx.isIdle = () => true;
+    await instance.handlers.get("session_shutdown")({}, ctx);
   }
 });
 

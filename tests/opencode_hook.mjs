@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CLOSED, Lengthen, NeverOpens, Patience, STUCK, Until } from "./node_fixture.mjs";
+import { Beats, CLOSED, Lengthen, NeverOpens, Patience, STUCK, Until } from "./node_fixture.mjs";
 
 if (!process.env.AMESH_STATE || !process.env.AMESH_BIND) {
   console.error(
@@ -22,6 +22,7 @@ const wsFrames = JSON.parse(await readFile(new URL("./ws_frames.json", import.me
 const commands = [];
 const Shipped = AbortSignal.timeout;
 Patience();
+const Beat = Beats();
 const originalExecFile = childProcess.execFile;
 let onRegistration, onClose, onLookup;
 let running = 0;
@@ -36,8 +37,10 @@ childProcess.execFile = (...args) => {
   if (onRegistration && args[1][0] === "hook" && args[1][1] === "session") {
     const end = child.stdin.end;
     child.stdin.end = function (input, ...rest) {
-      if (typeof input === "string") onRegistration?.(JSON.parse(input).session_id);
-      return end.call(this, input, ...rest);
+      const held = typeof input === "string" && onRegistration?.(JSON.parse(input).session_id);
+      if (!held?.then) return end.call(this, input, ...rest);
+      held.then(() => end.call(this, input, ...rest));
+      return this;
     };
   }
   let settled = false;
@@ -54,6 +57,8 @@ childProcess.execFile = (...args) => {
 watches that layer the way it watched spawned children: bodies, headers and the socket
 each report used, plus fault injection for the failure boundaries */
 const activityRequests = [];
+const Said = (id) =>
+  activityRequests.map(({ body }) => body).filter((body) => body?.session_id === `opencode:${id}`);
 let activityBusy = 0;
 /* a fault redirects one /activity request to a real loopback boundary: a port nothing
 answers, a server that never replies, or one that cuts the connection; the request
@@ -729,6 +734,77 @@ await test("OpenCode plugin contracts against an isolated hub", async (t) => {
         kept.close();
         window.close();
         await window.ended;
+      }
+    });
+    await t.test("a beat says the last state again", async () => {
+      const window = await OpenWindow("ses_beat");
+      const said = () => Said("ses_beat");
+      await Until(() => said().length === 2 && activityBusy === 0, "both opening reports settled");
+      activityFault = { port: CLOSED };
+      Emit({ type: "session.execution.started", data: { sessionID: "ses_beat" } });
+      await Until(() => said().length === 3 && activityBusy === 0, "the report is lost");
+      Beat();
+      await Until(() => said().length === 4 && activityBusy === 0, "the beat reports");
+      assert.deepEqual(said()[3], {
+        session_id: "opencode:ses_beat",
+        state: "work",
+        source: "opencode-event",
+        reason: "session.execution.started",
+        check: true,
+      });
+      window.close();
+      await window.ended;
+    });
+    /* OpenCode answers no request that was interrupted */
+    await t.test("what a child asked ends with the child's run", async () => {
+      const window = await OpenWindow("ses_asker");
+      const said = () => Said("ses_asker");
+      await Until(() => said().length === 2 && activityBusy === 0, "both opening reports settled");
+      sessions.set("ses_asked", { id: "ses_asked", parentID: "ses_asker", location });
+      for (const [type, sessionID, next] of [
+        ["session.execution.interrupted", "ses_missing", "wait"],
+        ["session.execution.interrupted", "ses_asked", "work"],
+        ["session.deleted", "ses_asked", "work"],
+      ]) {
+        const handled = Processed(), told = said().length;
+        Emit({ type: "permission.asked", data: { sessionID: "ses_asked", id: "per_child", action: "edit" } });
+        Emit({ type, data: { sessionID } });
+        await Until(() => Processed() >= handled + 2, "the request and the end are handled");
+        await hooks.get("prompt")({ sessionID: "ses_asker" });
+        await Until(() => said().length === told + 2, "the request and the next prompt are told");
+        assert.equal(said().at(-1).state, next, `${type} of ${sessionID}`);
+      }
+      window.close();
+      await window.ended;
+    });
+    await t.test("what a turn says before its prompt has joined is not undone", async () => {
+      const turns = [
+        ["ses_cold_wait", "permission.asked", "wait", "wait"],
+        ["ses_cold_idle", "session.execution.succeeded", "idle", "work"],
+      ];
+      const registered = Promise.withResolvers();
+      onRegistration = () => registered.promise;
+      try {
+        const handled = Processed();
+        for (const [id, type] of turns) {
+          sessions.set(id, { id, location });
+          await hooks.get("prompt")({ sessionID: id });
+          Emit({ type, data: { sessionID: id, id: "per_cold", action: "edit" } });
+        }
+        await Until(() => Processed() >= handled + turns.length, "both events came first");
+        registered.resolve();
+        for (const [id, , state, next] of turns) {
+          await Until(() => Said(id).some((body) => body.check) && activityBusy === 0, "the connection reports");
+          assert.deepEqual(new Set(Said(id).map((body) => body.state)), new Set([state]));
+          const count = Said(id).length;
+          await hooks.get("prompt")({ sessionID: id });
+          await Until(() => Said(id).length > count, "the next prompt reports");
+          assert.equal(Said(id).at(-1).state, next, "a prompt answers no permission");
+        }
+      } finally {
+        onRegistration = undefined;
+        registered.resolve();
+        for (const [id] of turns) Emit({ type: "session.deleted", data: { sessionID: id } });
       }
     });
     await t.test("foreign and missing session events are silent", async () => {

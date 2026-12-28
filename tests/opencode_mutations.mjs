@@ -83,6 +83,12 @@ const cases = [
     "reconnect reports last idle state",
   ],
   [
+    "beat-state",
+    "Repeat();\n            }, 10000);",
+    "}, 10000);",
+    "a beat says the last state again",
+  ],
+  [
     "generation",
     "root.generation === generation",
     "true",

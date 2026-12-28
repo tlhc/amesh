@@ -161,7 +161,7 @@ export default {
           generation: 0,
           queue: [],
           bytes: 0,
-          permissions: new Set(),
+          permissions: new Map(),
           activity: Promise.resolve(),
           attempts: 0,
         };
@@ -463,11 +463,16 @@ export default {
             connected = true;
             clearTimeout(handshake);
             if (!root.failing) root.attempts = 0;
-            if (root.last)
-              void Activity(root, root.last.state, root.last.reason, true);
+            /* a slow hub can lose a report or apply it late, so every beat says the state again */
+            const Repeat = () => {
+              if (root.last)
+                void Activity(root, root.last.state, root.last.reason, true);
+            };
+            Repeat();
             root.beat = setInterval(() => {
-              if (Valid(root, generation) && socket.readyState === 1)
-                socket.send(JSON.stringify({ type: "ping" }));
+              if (!Valid(root, generation) || socket.readyState !== 1) return;
+              socket.send(JSON.stringify({ type: "ping" }));
+              Repeat();
             }, 10000);
             root.beat.unref?.();
             return;
@@ -541,7 +546,10 @@ export default {
         if (root.stop.signal.aborted || stop.signal.aborted) return;
         root.peerID = registered.peer_id;
         root.primer = registered.context;
-        if (initial) await Activity(root, "work", "local use");
+        if (initial) {
+          root.last ??= { state: "work", reason: "local use" };
+          await Activity(root, root.last.state, root.last.reason);
+        }
         Connect(root);
       })();
       try {
@@ -565,6 +573,15 @@ export default {
       }
       const sessionID = event.data?.sessionID;
       if (!sessionID) return;
+      /* an interrupted request gets no reply: what a session asked ends with its run */
+      if (
+        event.type === "session.deleted" ||
+        (event.type.startsWith("session.execution.") &&
+          event.type !== "session.execution.started")
+      )
+        for (const { permissions } of roots.values())
+          for (const [id, asker] of permissions)
+            if (asker === sessionID) permissions.delete(id);
       if (event.type === "session.deleted" || event.type === "session.moved") {
         const root = roots.get(sessionID);
         if (root) Terminate(root, event.type);
@@ -605,7 +622,7 @@ export default {
       const root = roots.get(info.id);
       if (!root || root.stop.signal.aborted) return;
       if (event.type === "permission.asked") {
-        root.permissions.add(event.data.id);
+        root.permissions.set(event.data.id, sessionID);
         void Activity(root, "wait", event.data.action);
       } else if (event.type === "permission.replied") {
         root.permissions.delete(event.data.requestID);
@@ -798,8 +815,11 @@ export default {
             if (info.parentID) return;
             const root = Root(await Resolve(input.sessionID), openedAt);
             if (root.stop.signal.aborted) return;
+            /* a prompt answers no permission, and what the turn says while it registers is newer */
+            if (!root.permissions.size)
+              root.last = { state: "work", reason: "prompt" };
             void Join(root, true)
-              .then(() => Activity(root, "work", "prompt"))
+              .then(() => Activity(root, root.last.state, root.last.reason))
               .catch(Log);
           } catch (error) {
             Log(error);

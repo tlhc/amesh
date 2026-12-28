@@ -130,7 +130,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 - `POST /activity` takes `{"session_id", "state", "source"?, "reason"?}` and finds the peer by its session; a `peer_id` names the peer directly.
   - A report from a session that is not the peer's current one gets 409; an unknown peer 404; any other state 400.
   - A repeated state keeps its `since`; `reason` and `source` are cut to 120 and 32 characters and lose control characters.
-  - `"check": true` marks a runtime's own look at its state; it yields to another state reported in the last 15 seconds, since a turn that has just reported work may not have started yet.
+  - `"check": true` marks a runtime's own look at its state; it yields to another state reported in the last 15 seconds, since a turn that has just reported work may not have started yet. The pi extension and the OpenCode plugin send their state this way every 10 seconds, so a report that a slow hub lost is made good.
 - `POST /peers` may carry `"activity": {"state", "source"?, "reason"?}`, applied with the registration.
 - Activity is cleared when a registration replaces the peer's session, when its socket closes, and when the peer is pruned; a failed Claude turn also when its session starts again (`"session_start": true` in the registration, sent by Claude's `SessionStart` hook). A registration's activity applies only once the registration is on disk.
 - The hooks report:

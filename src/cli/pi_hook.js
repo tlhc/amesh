@@ -1533,9 +1533,11 @@ export default function AmeshHooks(pi) {
       retry = setTimeout(() => Connect(id), Backoff());
       retry.unref?.();
     });
+    clearInterval(beat);
     beat = setInterval(() => {
       if (socket?.readyState === 1) {
         socket.send(JSON.stringify({ type: "ping" }));
+        Repeat().catch(() => {});
       }
     }, 10000);
     beat.unref?.();
@@ -1588,6 +1590,18 @@ export default function AmeshHooks(pi) {
       );
     }, tries > 0 ? 1000 : 10000);
   };
+
+  /* a slow hub can lose a report or apply it late, so every beat says pi's state again; an idle
+  check under way speaks for itself */
+  async function Repeat() {
+    const idle = lastCtx.isIdle() && !lastCtx.hasPendingMessages?.();
+    if (idle && idleCheck) {
+      return;
+    }
+    await PostHub("/activity", {
+      session_id: localSession, state: idle ? "idle" : "work", source: "pi-check", check: true,
+    }, 1000);
+  }
 
   async function SessionStart(_event, ctx) {
     UseSession(ctx);

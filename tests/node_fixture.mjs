@@ -40,6 +40,18 @@ export function Patience() {
     return timeout.call(AbortSignal, HANG);
   };
 }
+/* a plugin's beat runs when a test calls what this returns: one of its own, landing between two
+   counts, would fail a test on a slow machine */
+export function Beats() {
+  const beats = new Set();
+  globalThis.setInterval = (run, ms) => {
+    Known(ms, [10000]);
+    beats.add(run);
+    return run;
+  };
+  globalThis.clearInterval = (run) => beats.delete(run);
+  return () => beats.forEach((run) => run());
+}
 /* a longer limit would hide one that is too short for the work. The run ends here, because the
    plugin takes what is thrown at it for a failed call */
 function Known(ms, limits) {
