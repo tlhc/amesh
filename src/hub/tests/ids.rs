@@ -109,6 +109,7 @@ async fn pre_upgrade_ids_keep_registering() {
                 description: String::new(),
                 session_id: "old-session".into(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
         persist(&mut hub).unwrap();
@@ -154,6 +155,7 @@ async fn pre_upgrade_ids_keep_registering() {
             description: String::new(),
             session_id: "named-session".into(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     let (st, body) = json_req(
@@ -216,6 +218,7 @@ async fn legacy_ids_with_control_characters_never_reach_a_primer() {
         description: String::new(),
         session_id: session.into(),
         last_seen: now_unix(),
+        model: String::new(),
     };
     {
         let mut hub = Hub::open(&path).unwrap();
@@ -399,6 +402,7 @@ async fn circles_with_control_characters_never_reach_a_primer() {
                 description: String::new(),
                 session_id: "legacy-session".into(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
         persist(&mut hub).unwrap();
@@ -425,6 +429,7 @@ async fn circles_with_control_characters_never_reach_a_primer() {
             description: String::new(),
             session_id: "ghost-session".into(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     let (st, body) = json_req(

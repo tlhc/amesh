@@ -642,6 +642,14 @@ await test("knowledge tools round-trip against the daemon", async () => {
 });
 await handlers.get("before_agent_start")({}, context);
 assert.equal(messages.length, 1);
+await test("a prompt tells the hub which model pi runs now", async () => {
+  await handlers.get("before_agent_start")({}, { ...context, model: { provider: "p", id: "vendor/m-1" } });
+  const response = await fetch(`http://${process.env.AMESH_BIND}/peers`, {
+    headers: { authorization: `Bearer ${process.env.AMESH_TOKEN}` },
+  });
+  const row = (await response.json()).find((peer) => peer.peer_id === peerId);
+  assert.equal(row.model, "vendor/m-1");
+});
 const promptAsk = JSON.parse(execFileSync(executable, ["peer", "ask", peerId, "pi-event-check", "--watch", "false"], { encoding: "utf8" }));
 await test("prompt Inbox waits for settled and pending asks are not redelivered", async () => {
   await handlers.get("before_agent_start")({}, context);

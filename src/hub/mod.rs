@@ -145,6 +145,9 @@ struct Peer {
     session_id: String,
     #[serde(default)]
     last_seen: u64,
+    /* as its host last named it; empty until then */
+    #[serde(default)]
+    model: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -518,6 +521,10 @@ fn open_db(path: &Path, now: u64) -> Result<Connection, String> {
         [],
     );
     let _ = db.execute(
+        "ALTER TABLE peers ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = db.execute(
         "ALTER TABLE recv_peers ADD COLUMN pruned_at INTEGER NOT NULL DEFAULT 0",
         [],
     );
@@ -693,8 +700,8 @@ fn delete_row(
 
 fn upsert_peer(tx: &rusqlite::Transaction<'_>, p: &Peer) -> Result<(), String> {
     tx.prepare_cached(
-        "INSERT INTO peers(peer_id,name,path,backend,circle,status,description,session_id,last_seen) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (name,path,backend,circle,status,description,session_id,last_seen) = (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen) WHERE (name,path,backend,circle,status,description,session_id,last_seen) IS NOT (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen)",
-    ).map_err(|e| e.to_string())?.execute(params![p.peer_id, p.name, p.path, p.backend, p.circle, p.status, p.description, p.session_id, p.last_seen as i64],
+        "INSERT INTO peers(peer_id,name,path,backend,circle,status,description,session_id,last_seen,model) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(peer_id) DO UPDATE SET (name,path,backend,circle,status,description,session_id,last_seen,model) = (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen,excluded.model) WHERE (name,path,backend,circle,status,description,session_id,last_seen,model) IS NOT (excluded.name,excluded.path,excluded.backend,excluded.circle,excluded.status,excluded.description,excluded.session_id,excluded.last_seen,excluded.model)",
+    ).map_err(|e| e.to_string())?.execute(params![p.peer_id, p.name, p.path, p.backend, p.circle, p.status, p.description, p.session_id, p.last_seen as i64, p.model],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -1014,7 +1021,7 @@ fn assert_written(hub: &mut Hub) {
 fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
     let mut disk = DiskState::default();
     let mut stmt = db
-        .prepare("SELECT peer_id,name,path,backend,circle,status,description,session_id,last_seen FROM peers")
+        .prepare("SELECT peer_id,name,path,backend,circle,status,description,session_id,last_seen,model FROM peers")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -1028,6 +1035,7 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
                 description: r.get(6)?,
                 session_id: r.get(7).unwrap_or_default(),
                 last_seen: r.get::<_, i64>(8).unwrap_or(0) as u64,
+                model: r.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -2032,6 +2040,8 @@ struct RegisterReq {
     session_start: bool,
     #[serde(default)]
     activity: Option<ActivityReport>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2766,6 +2776,15 @@ async fn register_peer(
         .filter(|value| !value.is_empty())
         .or_else(|| hub.peers.get(&peer_id).map(|peer| peer.session_id.clone()))
         .unwrap_or_default();
+    /* not every report names the model, so a session keeps the last one it named */
+    let model = req
+        .model
+        .filter(|name| (1..=128).contains(&name.len()) && !name.contains(char::is_control))
+        .or_else(|| {
+            let old = hub.peers.get(&peer_id)?;
+            (old.backend == backend && old.session_id == session_id).then(|| old.model.clone())
+        })
+        .unwrap_or_default();
     /* An OpenCode window can close between registration and its WebSocket handshake. */
     let status = if backend == "opencode"
         && session_id.starts_with("opencode:")
@@ -2785,6 +2804,7 @@ async fn register_peer(
         description,
         session_id,
         last_seen: now_unix(),
+        model,
     };
     /* a backlog waiting for this very session lends its name back, and only to it */
     let old = hub.peers.get(&peer_id);
@@ -6669,7 +6689,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "List peers in your circle; cross_circle without circle lists all. detail=true returns JSON with activity, running jobs, queued messages, push/recv support, last_seen, liveness and delivery; use it before assigning work",
+                "List peers in your circle; cross_circle without circle lists all. detail=true returns JSON with model, activity, running jobs, queued messages, push/recv support, last_seen, liveness and delivery; use it before assigning work",
                 json!({
                     "detail": {"type": "boolean"},
                     "circle": {"type": "string"},

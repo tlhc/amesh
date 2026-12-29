@@ -50,6 +50,7 @@ fn peer(h: &mut Hub, id: &str, name: &str, status: &str, state: &str, since: u64
             description: String::new(),
             session_id: String::new(),
             last_seen: 0,
+            model: String::new(),
         },
     );
     if !state.is_empty() {

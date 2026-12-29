@@ -774,6 +774,7 @@ export default function AmeshHooks(pi) {
     const payload = JSON.stringify({
       session_id: session,
       cwd: ctx.cwd,
+      model: ctx.model?.id,
       ...(carried.length ? { carried } : {}),
       ...extra,
     });

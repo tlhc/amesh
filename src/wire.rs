@@ -297,6 +297,7 @@ pub(crate) struct PeerView {
     pub peer_id: String,
     pub name: String,
     pub backend: String,
+    pub model: String,
     pub circle: String,
     pub status: String,
     pub last_seen: Stamp,

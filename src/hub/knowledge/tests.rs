@@ -24,6 +24,7 @@ fn peer(id: &str, circle: &str) -> Peer {
         description: String::new(),
         session_id: format!("{id}-session"),
         last_seen: NOW,
+        model: String::new(),
     }
 }
 

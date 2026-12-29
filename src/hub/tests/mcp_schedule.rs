@@ -800,6 +800,7 @@ fn job_circle_survives_restart_and_old_schema() {
                 description: String::new(),
                 session_id: String::new(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
         hub.jobs.insert(
@@ -1087,6 +1088,7 @@ async fn a_due_schedule_waits_for_an_absent_target() {
         description: String::new(),
         session_id: String::new(),
         last_seen: seen,
+        model: String::new(),
     };
     let due = now_unix() - 5;
     let state = app_for(Hub::open(&path).unwrap());

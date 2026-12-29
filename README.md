@@ -117,7 +117,7 @@ A **circle** is one git repo: `project-` plus a short hash of the git common dir
 | MCP | purpose |
 |-----|---------|
 | `amesh_whoami` | this peer |
-| `amesh_list_peers` | roster; `detail=true` adds load and delivery state |
+| `amesh_list_peers` | roster; `detail=true` adds model, load and delivery state |
 | `amesh_ask` / `amesh_ack` / `amesh_wait` | tracked question |
 | `amesh_notify_peer` / `amesh_broadcast` / `amesh_ask_many` | notify / broadcast / fan-out |
 | `amesh_events` | recent events (this circle) |

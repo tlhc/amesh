@@ -354,6 +354,7 @@ impl<'a> ReadModel<'a> {
             peer_id: peer.peer_id.clone(),
             name: peer.name.clone(),
             backend: peer.backend.clone(),
+            model: peer.model.clone(),
             circle: peer.circle.clone(),
             status: peer.status.clone(),
             last_seen: peer.last_seen,

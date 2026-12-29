@@ -725,6 +725,7 @@ fn person(id: &str, circle: &str) -> Peer {
         description: String::new(),
         session_id: format!("session-{id}"),
         last_seen: now_unix(),
+        model: String::new(),
     }
 }
 

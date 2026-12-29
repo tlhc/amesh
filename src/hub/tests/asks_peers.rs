@@ -524,6 +524,7 @@ fn a_restart_gives_persisted_peers_a_reconnect_window() {
                 description: String::new(),
                 session_id: "sess-w".into(),
                 last_seen: now_unix().saturating_sub(PEER_ONLINE_SECS * 10),
+                model: String::new(),
             },
         );
         persist(&mut hub).unwrap();
@@ -552,6 +553,7 @@ fn a_restart_ignores_inbox_keys_without_a_peer() {
             description: String::new(),
             session_id: String::new(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     hub.inbox.put(
@@ -594,6 +596,7 @@ async fn a_reply_to_a_departed_peer_leaves_no_permanent_queue() {
             description: String::new(),
             session_id: String::new(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     hub.asks.insert(
@@ -656,6 +659,7 @@ fn probe_prunes_stale_peers_before_list_or_broadcast() {
         description: String::new(),
         session_id: String::new(),
         last_seen: seen,
+        model: String::new(),
     };
     hub.peers.insert("live".into(), peer("live", now));
     hub.peers.insert(

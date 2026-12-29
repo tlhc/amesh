@@ -712,6 +712,7 @@ async fn a_dropped_link_owes_its_events_to_the_inbox_not_to_itself() {
                 description: String::new(),
                 session_id: String::new(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
         hub.conn_gen += 1;

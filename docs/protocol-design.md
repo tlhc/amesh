@@ -18,6 +18,7 @@ One-page snapshot of the hub in `src/hub/mod.rs`. CLI flags: `amesh --help`. MCP
   - `peer_id`, `name` and `circle` must be 1-128 characters of `[A-Za-z0-9._-]`; anything else is 400
   - an omitted `name` keeps the stored one, else defaults to `peer_id`
   - supported backends are `pi`, `codex`, `claude-code` (alias `claude`) and `opencode`
+  - `model` is optional; without one a session keeps the last model it named. The Claude, Codex and Pi hooks send it, OpenCode does not yet
 - `GET /peers` probes sockets, then drops peers with no live WebSocket and `last_seen` older than 30s (`PEER_ONLINE_SECS`), and may persist.
 - `GET /peers?detail=true` adds `build`, `stale`, `delivery` and `queued`. HTTP also accepts a bare `detail` or `1`, `yes`, and `on` as true, and `0`, `no`, and `off` as false. Values are case-insensitive and authentication precedes query validation. HTTP and MCP peer details and the `/snapshot` roster include `delivery_issue: "codex_thread_not_loaded"` when the active Codex drainer reports that its registered thread is unloaded.
 

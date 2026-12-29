@@ -13080,6 +13080,33 @@ fn hooks_report_what_the_runtime_is_doing() {
     assert_eq!(pi_state().as_deref(), Some("idle"));
 }
 
+/* Claude's prompt hook names no model, and a Codex subagent's names the subagent's */
+#[test]
+fn hooks_tell_the_hub_which_model_the_session_runs() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    for (event, backend, mut payload, want) in [
+        ("stop", "claude-code", json!({"model": "opus"}), "opus"),
+        ("prompt", "claude-code", json!({}), "opus"),
+        ("prompt", "codex", json!({"model": "astra"}), "astra"),
+        (
+            "prompt",
+            "codex",
+            json!({"model": "mini", "agent_id": "a1"}),
+            "astra",
+        ),
+    ] {
+        payload["session_id"] = json!(backend);
+        payload["cwd"] = json!(sandbox.root);
+        let output = sandbox.run(&["hook", event, "--backend", backend], Some(payload));
+        assert!(output.status.success(), "{output:?}");
+        let peers = sandbox.json(&["peer", "list"], None);
+        let mut rows = peers.as_array().unwrap().iter();
+        let row = rows.find(|row| row["backend"] == backend).unwrap();
+        assert_eq!(row["model"], want, "{event} of {backend}");
+    }
+}
+
 /* a used-up quota or a lost login ends a Claude turn with StopFailure instead of Stop and ends
 the next one too, so the session waits, for the reason Claude gave, until a prompt or a new start */
 #[test]

@@ -24,6 +24,7 @@ async fn the_sweep_keeps_every_known_peer_and_clears_the_rest() {
                 description: String::new(),
                 session_id: String::new(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
     }
@@ -101,6 +102,7 @@ async fn the_sweep_caps_oversized_logs_in_place() {
                 description: String::new(),
                 session_id: String::new(),
                 last_seen: now_unix(),
+                model: String::new(),
             },
         );
     }

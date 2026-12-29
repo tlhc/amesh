@@ -5642,7 +5642,9 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     /* pi and OpenCode run the session hook at a reconnect too, which starts no session */
     let mut body = json!({
         "path": path, "backend": backend.as_str(), "circle": circle, "session_id": session,
-        "session_start": claude && event == "SessionStart"
+        "session_start": claude && event == "SessionStart",
+        /* a subagent's hook names the subagent's model */
+        "model": payload["model"].as_str().filter(|_| payload["agent_id"].is_null())
     });
     /* pi's stop is agent_end, which can still have steers queued: pi reports idle when the
     agent settles instead */

@@ -163,6 +163,7 @@ fn undelivered_hub() -> (Hub, TempState) {
             description: String::new(),
             session_id: String::new(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     (hub, path)
@@ -181,6 +182,7 @@ fn recv_peer(hub: &mut Hub, id: &str) -> mpsc::UnboundedReceiver<Outbound> {
             description: String::new(),
             session_id: String::new(),
             last_seen: now_unix(),
+            model: String::new(),
         },
     );
     let (tx, rx) = mpsc::unbounded_channel();

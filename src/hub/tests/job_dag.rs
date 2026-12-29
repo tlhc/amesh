@@ -441,6 +441,46 @@ async fn peer_details_unknown_activity_and_empty_roster() {
     assert_eq!(compact.as_str().unwrap().split('\t').count(), 5);
 }
 
+/* Claude's prompt and a drainer name no model, and what another session ran says nothing about this one */
+#[tokio::test]
+async fn peer_details_keep_the_last_model_the_session_named() {
+    let f = Fixture::new();
+    for (backend, session, model, want) in [
+        ("claude-code", "s1", json!("sonnet"), "sonnet"),
+        ("claude-code", "s1", json!("opus"), "opus"),
+        ("claude-code", "s1", Value::Null, "opus"),
+        ("claude-code", "", Value::Null, "opus"),
+        ("claude-code", "s1", json!("o\u{1b}[31m"), "opus"),
+        ("claude-code", "s1", json!("x".repeat(129)), "opus"),
+        ("claude-code", "s2", Value::Null, ""),
+        ("claude-code", "s2", json!("opus"), "opus"),
+        ("codex", "", Value::Null, ""),
+    ] {
+        let (status, body) = f
+            .request(
+                "POST",
+                "/peers",
+                json!({"peer_id": "w", "backend": backend, "circle": "c1",
+                       "session_id": session, "model": model}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let again = Fixture::open(f.0.state_path.clone());
+        for (hub, when) in [(&f, "now"), (&again, "after a restart")] {
+            let (_, rows) = hub
+                .tool(
+                    "amesh_list_peers",
+                    json!({"from_peer": "w", "detail": true}),
+                )
+                .await;
+            assert_eq!(
+                rows[0]["model"], want,
+                "{backend} {session:?} {model} {when}: {rows}"
+            );
+        }
+    }
+}
+
 #[test]
 fn peer_details_schema_is_exposed() {
     let tools = mcp_tools();
