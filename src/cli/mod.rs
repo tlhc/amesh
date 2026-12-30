@@ -3156,9 +3156,8 @@ fn install_claude_mcp(path: &Path, executable: &str, peer_id: Option<&str>) -> R
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("mcpServers must be an object")?;
-    let previous = servers.get("amesh").cloned();
     let mut entry = mcp_server_entry(executable, "claude-code", peer_id);
-    if let Some(previous) = previous {
+    if let Some(previous) = servers.get("amesh") {
         if let (Some(old_env), Some(new_env)) = (
             previous.get("env").and_then(Value::as_object),
             entry.get_mut("env").and_then(Value::as_object_mut),
@@ -3168,6 +3167,10 @@ fn install_claude_mcp(path: &Path, executable: &str, peer_id: Option<&str>) -> R
                     new_env.insert(key.clone(), value.clone());
                 }
             }
+        }
+        /* open Claude sessions write this file too, and a rewrite could undo theirs */
+        if *previous == entry {
+            return Ok(());
         }
     }
     servers.insert("amesh".into(), entry);

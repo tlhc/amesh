@@ -3532,14 +3532,18 @@ fn setup_merges_hooks_and_preserves_existing_settings() {
     );
     let extension = fs::read_to_string(sandbox.root.join(".pi/agent/extensions/amesh.ts")).unwrap();
     assert!(extension.contains("alice"));
+    /* not as amesh lays it out, so a rewrite shows */
+    let compact = claude_mcp.to_string();
+    fs::write(sandbox.root.join(".claude.json"), &compact).unwrap();
     let again = sandbox.run(&["setup", "--home", root], None);
     assert!(
         again.status.success(),
         "{}",
         String::from_utf8_lossy(&again.stderr)
     );
-    let claude_mcp: Value =
-        serde_json::from_slice(&fs::read(sandbox.root.join(".claude.json")).unwrap()).unwrap();
+    let text = fs::read_to_string(sandbox.root.join(".claude.json")).unwrap();
+    assert_eq!(text, compact, "setup had nothing to change here");
+    let claude_mcp: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         claude_mcp["mcpServers"]["amesh"]["env"]["AMESH_PEER_ID"],
         "alice"
