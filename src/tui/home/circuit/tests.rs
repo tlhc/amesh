@@ -272,10 +272,33 @@ fn quiet_and_queued_have_distinct_headlines() {
     };
     let queued = screen(&mut a);
     assert!(queued[0].contains("2 queued") && !queued[1].contains("queued"));
+    assert!(a.screen(46, 33)[1].to_string().contains("┱─╯ tasks │"));
     s.jobs.clear();
     a.apply(Ok(s));
     let quiet = screen(&mut a);
     assert!(quiet[0].contains("all quiet") && quiet[2].contains("Jobs and questions"));
+}
+
+#[test]
+fn a_light_runs_along_the_headlines_tube() {
+    let top = |a: &mut App, time| {
+        a.home_view.seconds = time;
+        a.last_ok = Some(time);
+        a.screen(46, 33)[..3].to_vec()
+    };
+    for (name, lit, dark) in [("running", 2.9, 2.6), ("done", 15.3, 14.)] {
+        let mut a = home(day(name));
+        let still = top(&mut a, dark);
+        let now = top(&mut a, lit);
+        assert!(now[0] != still[0] && now[2] == still[2], "{name}");
+        a.opts.anim = false;
+        assert_eq!(top(&mut a, lit), still, "{name}");
+        a.apply(Err("offline".into()));
+        let dim = Some(a.opts.theme.dim);
+        for span in top(&mut a, lit).iter().flat_map(|l| &l.spans) {
+            assert!(span.content.trim().is_empty() || span.style.fg == dim);
+        }
+    }
 }
 
 #[test]

@@ -695,9 +695,47 @@ impl Canvas {
         for x in a.saturating_sub(6)..=(b + 6).min(self.w - 1) {
             let edge = ((x + 7 - a).min(b + 7 - x) as f64 / 9.).min(1.).powf(1.3);
             for (r, soft) in [0.35, 0.8, 1., 0.8, 0.35].into_iter().enumerate() {
-                self.glow(y + r - 1, x, hue, amount * soft * edge)
+                self.glow((y + r).wrapping_sub(1), x, hue, amount * soft * edge)
             }
         }
+    }
+
+    /* The headline counts tasks: the tube of its last letter bends around that word. */
+    fn unit(&mut self, words: &str, span: usize, run: bool) {
+        let one = words.starts_with("1 ");
+        let text = if one { "task" } else { "tasks" };
+        let theme = &self.theme;
+        let [from, to, lit] = if self.stale.is_some() {
+            [theme.dim; 3]
+        } else {
+            [self.ends.1, theme.agent(4), theme.title]
+        };
+        let (a, n) = (span - 1, text.len() + 2);
+        let z = a + n + 3;
+        if z >= self.w {
+            if span + text.len() < self.w {
+                self.put(1, span + 1, text, |_| from, false)
+            }
+            return;
+        }
+        self.aura(0, a + 2, z, to, 0.17);
+        let path = (a..a + 3)
+            .map(|x| (1, x))
+            .chain((a + 2..=z).map(|x| (0, x)))
+            .chain([(1, z)])
+            .chain((a + 3..=z).rev().map(|x| (2, x)));
+        let joint = if words.ends_with('D') { '┱' } else { '╾' };
+        let (over, under) = ("─".repeat(n), "─".repeat(n - 1));
+        let tube = format!("{joint}─╯╭{over}╮│╯{under}╶");
+        /* in step with the wires' light, or with the sweep of a screen at rest; none at t = 0 */
+        let every = if run { 90. } else { 510. };
+        for (k, ((y, x), ch)) in path.zip(tube.chars()).enumerate() {
+            let gone = (self.t * 34. - 1. - k as f64).rem_euclid(every);
+            let hue = mix(from, to, (x - a) as f64 / (z - a) as f64);
+            let fg = mix(hue, lit, 0.16 + 0.8 * (-gone / 5.).exp());
+            self.put(y, x, ch.encode_utf8(&mut [0; 4]), |_| fg, true);
+        }
+        self.put(1, a + 4, text, |_| lit, false);
     }
 }
 
@@ -1388,6 +1426,10 @@ impl App {
         let now = s.captured_at;
         let (words, mut facts, need, run) = h.summary(now, cols - 6);
         let span = c.header(&words, need, run, !h.items.is_empty());
+        /* NEEDS YOU also counts agents at a prompt and stuck messages. */
+        if !need {
+            c.unit(&words, span, run)
+        }
         let lay = Layout::new(&c, h, span);
         if c.stale.is_some() {
             c.facts("", "")

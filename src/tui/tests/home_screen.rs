@@ -71,6 +71,19 @@ fn home_frames() {
 }
 
 #[test]
+fn the_headline_says_task_when_it_fits() {
+    let mut s = scene();
+    s.jobs.retain(|j| j.title == "Run the native clients");
+    let mut a = home_app(s);
+    let bent = screen_text(&mut a, 42, 33);
+    assert!(bent[0].ends_with(" ╭──────╮") && bent[2].ends_with(" ╶─────╯"));
+    assert!(bent[1].ends_with("┏━╾─╯ task │"));
+    assert!(screen_text(&mut a, 41, 33)[1].ends_with("┏━╸ task"));
+    assert!(screen_text(&mut a, 38, 33)[1].ends_with("┏━╸ task"));
+    assert!(screen_text(&mut a, 37, 33)[1].ends_with("┏━╸"));
+}
+
+#[test]
 fn home_lists_work_once_in_priority_order() {
     use crate::wire::{AskState, Delivery, DeliveryCondition, Stuck};
     let mut s = scene();
