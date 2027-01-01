@@ -2961,6 +2961,7 @@ async fn register_peer(
 
 /* a unit test's peers have no socket: a slow machine must not prune them in the middle of it */
 const PEER_ONLINE_SECS: u64 = if cfg!(test) { 3600 } else { 30 };
+const _: () = assert!(crate::cli::WS_RETRY_SECS < PEER_ONLINE_SECS);
 
 fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
     let now = now_unix();
@@ -3000,8 +3001,8 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
         hub.peers.remove(id);
         hub.mcp_servers.remove(id);
         hub.activity.remove(id);
-        /* what a session-bound peer is still owed, a queued message or an ask it has not
-        answered, stays behind for that session, drainer or not: freed, the name would hand
+        /* what a session-bound peer is still owed, a queued message or an open ask to it or
+        from it, stays behind for that session, drainer or not: freed, the name would hand
         it to the next session that takes it. A peer with no known session has nobody to
         hand it to, so its backlog is dropped and its asks are closed below */
         let holds_backlog = hub.inbox.count(id) > 0 || has_open_ask(hub.asks.values(), id);
@@ -3070,7 +3071,7 @@ fn sender_id(hub: &Hub, from: Option<&str>) -> Option<String> {
 }
 
 fn has_open_ask<'a>(mut asks: impl Iterator<Item = &'a Ask>, peer_id: &str) -> bool {
-    asks.any(|ask| ask.open && ask.to_peer_id == peer_id)
+    asks.any(|ask| ask.open && (ask.to_peer_id == peer_id || ask.from_peer == peer_id))
 }
 
 fn probe_peers(hub: &mut Hub) -> Result<(), (StatusCode, Json<Value>)> {

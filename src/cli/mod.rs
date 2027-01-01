@@ -4464,6 +4464,10 @@ pub(crate) async fn hook_ws_loop_with(
     result
 }
 
+/* stays below the 30 s a restarted hub keeps a row without a socket (PEER_ONLINE_SECS): a drainer
+that comes later brings back the name without its session, and all that is sent to it is held */
+pub(crate) const WS_RETRY_SECS: u64 = 20;
+
 async fn drain_peer(
     peer_id: &str,
     target: &DrainTarget,
@@ -4472,7 +4476,7 @@ async fn drain_peer(
     sweep_stale_runtime_files();
     /* a hub that is down is transient, so the wait grows to the old retry knob as its cap
     and never gives up; only a refused handshake, a displaced name or a gone target ends it */
-    let cap = Duration::from_secs(env_secs("AMESH_WS_RETRY_SECS", 60).max(2));
+    let cap = Duration::from_secs(env_secs("AMESH_WS_RETRY_SECS", WS_RETRY_SECS).max(2));
     let mut backoff = Duration::from_secs(1);
     let mut queued = VecDeque::new();
     let mut depth_warned = false;
@@ -4756,6 +4760,9 @@ async fn hook_ws_once(
                     retry.owned_by(owner.as_deref(), Instant::now());
                     beat.reset_immediately();
                     if matches!(target, DrainTarget::ClaudeInbox(_)) {
+                        if owner.as_deref() == Some("") {
+                            eprintln!("amesh hook ws: no session holds the name {peer_id}; its messages wait until one registers");
+                        }
                         tell_activity_again(peer_id, owner.as_deref());
                     }
                     continue;
@@ -5737,6 +5744,12 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         );
         return Ok(());
     }
+    /* Claude drops what a Notification hook prints, so this one takes no messages: it only sees to
+    it that the drainer runs, which delivers them */
+    if event == "Notification" {
+        let _ = spawn_peer_ws(&peer_id, backend);
+        return Ok(());
+    }
     let pending = request(
         "GET",
         &format!("/asks/pending?peer_id={}", escaped(&peer_id)),
@@ -5821,7 +5834,14 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         .filter_map(|ask| ask["correlation_id"].as_str())
         .collect();
     let mut context = if event == "SessionStart" {
-        let mut text = mesh_primer(&peer_id, backend, &circle);
+        /* Claude Code gives the model only the first 2 kB of a hook text over 10,000 characters. A
+        session that resumes to waiting messages has the primer in its transcript already */
+        let waiting = !visible_inbox.is_empty() || !whole.is_empty();
+        let mut text = if claude && payload["source"] == "resume" && waiting {
+            pending_reminder(&peer_id)
+        } else {
+            mesh_primer(&peer_id, backend, &circle)
+        };
         text.push_str(&circle_roster(&peer_id, &circle));
         text
     } else if event == "Stop" {
@@ -5856,10 +5876,6 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         } else {
             report_activity(session, "idle", backend, "stop", false);
         }
-    } else if event == "Notification" {
-        if !listed.is_empty() || !visible_inbox.is_empty() {
-            println!("{}", json!({"systemMessage": context}));
-        }
     } else if event == "SessionStart" || !listed.is_empty() || !visible_inbox.is_empty() {
         println!(
             "{}",
@@ -5872,11 +5888,8 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         settle_lease(&peer_id, &pending);
     }
     /* what the model has now been shown whole: the asks the prompt carries, and the ones this
-    output printed into its context, a session's or a prompt's context or a stop's block (a
-    notification may reach only the user) */
-    if matches!(backend, Backend::ClaudeCode | Backend::Codex)
-        && matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop")
-    {
+    output printed into its context, a session's or a prompt's context or a stop's block */
+    if matches!(backend, Backend::ClaudeCode | Backend::Codex) {
         let printed = |id: &str| {
             listed
                 .iter()

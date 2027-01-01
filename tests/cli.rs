@@ -5442,9 +5442,9 @@ fn a_reminder_names_an_ask_the_session_was_already_shown() {
     );
 }
 
-/* a Claude Code session that starts with an ask owed is handed it by its SessionStart hook, once:
-the next prompt's list names the ask without its text, and the recipient's look, which does not
-wait, brings the text back */
+/* a Claude Code session that resumes with an ask owed is handed it by its SessionStart hook, once
+and in a text short enough to be read; the next prompt's list names the ask without its text, and
+the recipient's look, which does not wait, brings the text back */
 #[test]
 fn a_session_start_hands_a_backlog_over_once() {
     let mut sandbox = Sandbox::new();
@@ -5477,7 +5477,7 @@ fn a_session_start_hands_a_backlog_over_once() {
             "peer",
             "ask",
             &peer_id,
-            "the backlog question",
+            &format!("the backlog question {}", "x".repeat(6000)),
             "--from-peer",
             "s",
             "--watch",
@@ -5501,7 +5501,11 @@ fn a_session_start_hands_a_backlog_over_once() {
             .unwrap_or_default()
             .to_string()
     };
-    let started = context("session", json!({}));
+    let started = context("session", json!({"source": "resume"}));
+    assert!(
+        started.len() < 10_000,
+        "Claude Code would cut it:\n{started}"
+    );
     assert_eq!(
         started.matches("the backlog question").count(),
         1,
@@ -5805,18 +5809,21 @@ fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset()
             restored.contains("context restored"),
             "{source}: {restored}"
         );
+        assert!(restored.contains("in circle"), "{source}: {restored}");
         let next = read("prompt", "");
         assert!(
             !next.contains("alpha original") && !next.contains("beta original"),
             "{next}"
         );
     }
-    for source in ["resume", "startup"] {
+    send("waits for the fresh start");
+    for source in ["startup", "resume"] {
         let resumed = read("session", source);
         assert!(
             resumed.contains(&first) && !resumed.contains("alpha original"),
             "{source}: {resumed}"
         );
+        assert!(resumed.contains("in circle"), "{source}: {resumed}");
     }
     let unseen = send("gamma original");
     sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
@@ -5838,11 +5845,12 @@ fn a_reminder_has_one_shared_reader_instructions_and_restores_on_context_reset()
 
     send("delta original");
     sandbox.json(&["peer", "asks", "--peer-id", &peer_id], None);
-    let mixed = read("prompt", "");
+    let mixed = read("session", "resume");
     assert!(
         mixed.contains(&first) && !mixed.contains("alpha original"),
         "{mixed}"
     );
+    assert!(!mixed.contains("in circle"), "no primer: {mixed}");
     assert_eq!(mixed.matches("delta original").count(), 1, "{mixed}");
     assert_eq!(
         mixed
@@ -10119,7 +10127,8 @@ fn fake_hub(
 
 /* the first connection's frame stays queued in a Claude drainer whose inbox is down; the
 inbox listens again before the drainer reconnects. Returns what reached it by the time the
-drainer settled before and after the release */
+drainer settled before and after the release. The drainer's log says once for each connection
+that nobody owns the name, not with every frame it holds back */
 fn claude_across_a_reconnect(
     first: Vec<Value>,
     before: Vec<Value>,
@@ -10130,10 +10139,12 @@ fn claude_across_a_reconnect(
     let inbox = inbox_name(sandbox.root.join("ai.sock"));
     /* the messaging socket is there but nobody listens, so what reaches A stays queued */
     let dead = dead_inbox(&inbox);
+    let greetings = first.iter().chain(&before);
+    let unowned = greetings.filter(|frame| frame["session_id"] == "").count();
     let (_hub, release, progress) = fake_hub(&sandbox, claude_x, json!([]), first, before, after);
     let _drainer = KillChild(Some(
         sandbox
-            .command()
+            .failed_inbox_command()
             .args([
                 "hook",
                 "ws",
@@ -10162,7 +10173,10 @@ fn claude_across_a_reconnect(
         }
         delivered
     };
-    (collect(), collect())
+    let delivered = (collect(), collect());
+    let log = fs::read_to_string(sandbox.root.join("failed-inbox.log")).unwrap();
+    assert_eq!(log.matches("no session holds").count(), unowned, "{log}");
+    delivered
 }
 
 fn texts(delivered: &[String]) -> Vec<&'static str> {
@@ -12534,6 +12548,40 @@ fn claude_session_hook_without_socket_spawns_no_drainer() {
             .filter_map(|e| e.ok().map(|e| e.file_name()))
             .collect::<Vec<_>>())
     );
+}
+
+/* Claude drops what a Notification hook prints, so the hook takes no message: it brings back a
+drainer that is gone, which delivers what waits */
+#[test]
+fn claude_notification_hook_leaves_the_messages_to_the_drainer_it_starts() {
+    let mut sandbox = Sandbox::new();
+    let worker = sandbox.id("worker");
+    sandbox.start();
+    register_drain_peer(&sandbox, "claude-code");
+    sandbox.json(&["peer", "notify", worker, "keep-this"], None);
+    let socket = claude_socket_path(&sandbox);
+    let listener = live_inbox(&socket);
+    let idle =
+        json!({"session_id": "thread-1", "cwd": sandbox.root, "notification_type": "idle_prompt"});
+    let output = sandbox.run_text(
+        &["hook", "notification", "--peer-id", worker],
+        &idle.to_string(),
+        &[("CLAUDE_CODE_MESSAGING_SOCKET", socket.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "nobody reads it: {output:?}");
+    let deadline = Instant::now() + STUCK;
+    let stream = loop {
+        if let Ok((stream, _)) = listener.accept() {
+            break stream;
+        }
+        assert!(Instant::now() < deadline, "no drainer came");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream.set_nonblocking(false).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.contains("keep-this"), "{line}");
 }
 
 #[test]

@@ -4583,19 +4583,10 @@ async fn nothing_for_a_gone_asker_goes_to_a_peer_that_took_its_id_as_a_name() {
 #[tokio::test]
 async fn an_asker_away_with_its_session_kept_is_owed_its_answer() {
     for recipient_acks in [false, true] {
-        let f = team("c", &["other"]).await;
+        let f = team("c", &[]).await;
         f.peer_in_session("asker", "c", "s-asker").await;
         f.peer("worker", "c").await;
         let cid = f.open_ask("asker", "worker").await;
-        /* a queued message makes the pruned asker's backlog stay for its session */
-        let (status, _) = f
-            .request(
-                "POST",
-                "/notify",
-                json!({"from_peer": "other", "to_peer": "asker", "message": "keep"}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK);
         {
             let mut hub = f.0.inner.lock().await;
             hub.peers.get_mut("asker").unwrap().last_seen = 0;
