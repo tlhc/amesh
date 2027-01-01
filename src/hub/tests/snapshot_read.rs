@@ -481,7 +481,7 @@ async fn a_job_list_during_a_write_shows_the_state_before_it() {
         read_http(&app, "/jobs").await,
         (StatusCode::OK, json!([first]))
     );
-    let expected = json!(hub.jobs.values().cloned().collect::<Vec<_>>());
+    let expected = json!([hub.jobs["first"], hub.jobs["second"]]);
     drop(hub);
     assert_eq!(read_http(&app, "/jobs").await, (StatusCode::OK, expected));
 }

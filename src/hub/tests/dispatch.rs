@@ -744,7 +744,6 @@ fn scheduler_reminder_failed_first() {
     dependency(&mut hub, &mut job, "z", "running");
     dependency(&mut hub, &mut job, "first", "failed");
     dependency(&mut hub, &mut job, "last", "failed");
-    job.nudge_at = Some(1);
     hub.jobs.insert("j".into(), job);
     advance_jobs(&mut hub);
     assert!(hub
@@ -762,7 +761,6 @@ fn scheduler_reminder_cancelled_first() {
     dependency(&mut hub, &mut job, "z", "running");
     dependency(&mut hub, &mut job, "first", "cancelled");
     dependency(&mut hub, &mut job, "last", "failed");
-    job.nudge_at = Some(1);
     hub.jobs.insert("j".into(), job);
     advance_jobs(&mut hub);
     assert!(hub
@@ -780,7 +778,6 @@ fn scheduler_reminder_deleted_first() {
     dependency(&mut hub, &mut job, "z", "running");
     dependency(&mut hub, &mut job, "first", "deleted");
     dependency(&mut hub, &mut job, "last", "failed");
-    job.nudge_at = Some(1);
     hub.jobs.insert("j".into(), job);
     advance_jobs(&mut hub);
     assert!(hub
@@ -794,9 +791,8 @@ fn scheduler_reminder_deleted_first() {
 
 #[test]
 fn scheduler_reminder_other_circle() {
-    let (mut hub, _path, mut job) = fixture();
+    let (mut hub, _path, job) = fixture();
     hub.peers.get_mut("worker").unwrap().circle = "other".into();
-    job.nudge_at = Some(1);
     hub.jobs.insert("j".into(), job);
     advance_jobs(&mut hub);
     assert!(hub
@@ -812,7 +808,6 @@ fn scheduler_reminder_other_circle() {
 fn scheduler_reminder_unassigned() {
     let (mut hub, _path, mut job) = fixture();
     job.assigned_peer = None;
-    job.nudge_at = Some(1);
     hub.jobs.insert("j".into(), job);
     advance_jobs(&mut hub);
     assert!(hub

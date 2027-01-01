@@ -4446,6 +4446,11 @@ fn cli_routes_peer_jobs_and_schedule_to_the_daemon() {
         "worker-id",
         "a coordinator-only update needs no --state and stores the peer id"
     );
+    let moved = sandbox.run(&["jobs", "update", jid, "--assigned-peer", "worker"], None);
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("Use state=queued to change"),
+        "{moved:?}"
+    );
     assert_eq!(
         sandbox.json(
             &[

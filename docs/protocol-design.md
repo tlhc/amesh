@@ -66,6 +66,7 @@ How a host is reminded of an ask it has not answered yet. The host-side renderin
 - Optional `request_key` uses 1-128 characters from `A-Z a-z 0-9 . _ -` and requires a registered `from_peer` with a session ID. The key is scoped to that peer, session and circle. Repeat equivalent creation parameters to return the current job. Explicit defaults and backend aliases are canonicalized. Keys recorded before normalization still accept an exact retry of the original parameters. Reusing the key with other parameters or after the live job was swept returns 409 with the original `job_id`.
 - Once a second the hub:
   - settles running jobs whose ask closed: `done`, or `failed` when the ask is failed
+  - tells the creator of a queued job that cannot start (a dependency failed, was cancelled or deleted, or the assignee is gone), at once and then every `job_nudge_secs`
   - sends each queued job whose dependencies are all `done` as an ask from its creator
 - That ask quotes each dependency's `result_summary`, up to `job_upstream_chars` (default 2000), after the job's own text:
   - every line starts with `| `
@@ -73,9 +74,11 @@ How a host is reminded of an ask it has not answered yet. The host-side renderin
   - control characters are dropped
 - `PATCH /jobs/{id}`:
   - first settles a running job whose ask already closed, then applies the change
-  - moving a running job elsewhere closes its still-open ask
+  - taking a running job out of `running` closes its still-open ask; its worker is told to stop, unless the same call sends it the job again
+  - `state=queued` clears `result_summary` unless the call gives one; the closed ask keeps its reply
   - `assigned_peer` reassigns and `prompt` rewrites the next attempt; both are refused (409) while the new state is `running`. Retrying the same binding carries it forward. A new cross-circle binding requires `cross_circle: true`.
   - a dispatched job enters `running` only by being sent (409 otherwise)
+- `GET /jobs` and `amesh_job_list` list jobs by creation second, then id; jobs that are ready together are sent in that order too.
 - `GET /jobs/{id}/history` returns job metadata and dispatch attempts in order, with `ask_id`, `peer_id`, `session_id`, `opened_at`, `closed_at`, `closed_by` and `failed`. The session is the registered session at dispatch, when known. An upgrade can only backfill attempts still referenced by live jobs. History and request keys expire after the job has both left the live list and ended at least seven days ago.
 - `DELETE /jobs/{id}` is 409 while a queued or running job depends on it. Deleting a live job also removes its history and request key.
 - Jobs record `created_at` and asks `opened_at` and `closed_by` (`recipient`, `hand` or `hub`: who closed it); rows written before these fields existed leave them empty. A binary from before them rewrites the tables without them, so after a downgrade the times read as empty again. Asks also store `from_circle` and `to_circle`; a row without `to_circle`, written by an older binary or rewritten by one after a downgrade, takes both from the stored peers and jobs when the hub starts.
@@ -83,7 +86,7 @@ How a host is reminded of an ask it has not answered yet. The host-side renderin
 - Cleanup, with both periods set in `config.toml` (default 24 hours):
   - a chain of jobs whose jobs all ended at least `job_keep_secs` ago is deleted
   - a closed ask is deleted once it has been closed `ask_keep_secs` and no job refers to it
-  - copies of closed or deleted asks are never delivered
+  - copies of closed or deleted asks are never delivered; a nudge still in the hub's queue is dropped with its ask
 - `POST /gc`: `{"apply": false}` lists what would go; `{"apply": true}` cleans up now.
 
 A legacy `state.json` is imported only into an empty SQLite state. The database records the import in the same transaction and retains the JSON as a backup. Existing SQLite data takes precedence when both are present.

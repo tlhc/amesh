@@ -1462,7 +1462,6 @@ async fn blocked_job_nudges() {
         "c waits on b, which is not stuck"
     );
 
-    f.0.inner.lock().await.jobs.get_mut(&b).unwrap().nudge_at = Some(now_unix() - 1);
     f.advance().await;
     let notes: Vec<String> = f
         .inbox("boss")
@@ -1471,11 +1470,10 @@ async fn blocked_job_nudges() {
         .filter(|e| e["type"] == "notify")
         .map(|e| e["message"].as_str().unwrap().to_string())
         .collect();
+    let blocked = format!("blocked by {a} (failed)");
     assert!(
-        notes
-            .iter()
-            .any(|m| m.contains(&b) && m.contains(&format!("blocked by {a} (failed)"))),
-        "{notes:?}"
+        matches!(&notes[..], [note] if note.contains(&b) && note.contains(&blocked)),
+        "told at once, and not again a pass later: {notes:?}"
     );
 }
 
@@ -1591,6 +1589,9 @@ async fn job_update_closes_open_ask() {
     let acks = acks_for(&f.inbox("boss").await, &cid);
     assert_eq!(acks.len(), 1);
     assert_eq!(acks[0]["failed"], true, "the text says it in words only");
+    let stop = format!("job {a} a cancelled; your ask is closed, stop working on it");
+    let told = f.inbox("w1").await;
+    assert!(told.iter().any(|e| e["message"] == stop), "{told:?}");
 
     f.advance().await;
     assert_eq!(f.row(&a).await.state, "cancelled");
@@ -1673,9 +1674,11 @@ async fn job_retry_reassigns() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(f.ask(&first).await.failed, "the old ask is closed");
     let told = f.inbox("w1").await;
+    let stop =
+        format!("job {a} a running, reassigned to w2; your ask is closed, stop working on it");
     assert!(
-        told.iter().any(|e| e["type"] == "notify"
-            && e["message"].as_str().unwrap().contains("reassigned to w2")),
+        told.iter()
+            .any(|e| e["type"] == "notify" && e["message"] == stop),
         "{told:?}"
     );
 
@@ -1708,12 +1711,7 @@ async fn job_nudges_orchestrator() {
     assert_eq!(waiting.state, "queued");
     assert!(waiting.nudge_at.is_some(), "ready with nobody to send to");
 
-    {
-        let mut hub = f.0.inner.lock().await;
-        for id in [&a, &c] {
-            hub.jobs.get_mut(id).unwrap().nudge_at = Some(now_unix() - 1);
-        }
-    }
+    f.0.inner.lock().await.jobs.get_mut(&a).unwrap().nudge_at = Some(now_unix() - 1);
     let before = now_unix();
     f.advance().await;
     let notes: Vec<String> = f
@@ -1921,14 +1919,25 @@ async fn closed_job_ask_is_not_replayed() {
         .await;
     f.advance().await;
     let first = f.ask_id(&a).await;
-    let held = |inbox: &[Value], cid: &str| {
-        inbox
-            .iter()
-            .any(|event| event["type"] == "ask" && event["correlation_id"] == cid)
-    };
-    assert!(
-        held(&f.inbox("w1").await, &first),
-        "w1 has not taken it yet"
+    let held =
+        |inbox: &[Value], cid: &str| inbox.iter().any(|event| event["correlation_id"] == cid);
+    {
+        let mut hub = f.0.inner.lock().await;
+        let opened = hub.asks[&first].opened_at.unwrap();
+        let idle = Activity {
+            state: "idle".into(),
+            since: opened - 1,
+            observed_at: opened - 1,
+            source: "test".into(),
+            reason: None,
+        };
+        hub.activity.insert("w1".into(), idle);
+        advance_asks(&mut hub, opened + 10);
+    }
+    assert_eq!(
+        f.inbox("w1").await.len(),
+        2,
+        "w1 has taken neither the ask nor the nudge for it yet"
     );
 
     f.set_state(&a, json!({"state": "queued", "assigned_peer": "w2"}))
@@ -1947,7 +1956,10 @@ async fn closed_job_ask_is_not_replayed() {
     assert!(!held(&w2, &second), "a deleted job is not replayed: {w2:?}");
     assert!(
         w2.iter().any(|event| event["type"] == "notify"
-            && event["message"].as_str().unwrap().contains("deleted")),
+            && event["message"]
+                .as_str()
+                .unwrap()
+                .contains("deleted; your ask is closed, stop working on it")),
         "the worker hears the job is gone: {w2:?}"
     );
 }
@@ -2245,6 +2257,10 @@ async fn delete_job_refuses_open_dependents() {
     assert!(f.0.inner.lock().await.jobs.contains_key(&a));
 
     f.set_state(&b, json!({"state": "cancelled"})).await;
+    assert!(
+        f.inbox("w2").await.is_empty(),
+        "w2 was never sent b, so nobody tells it to stop"
+    );
     let (status, _) = f.request("DELETE", &format!("/jobs/{a}"), json!({})).await;
     assert_eq!(
         status,
@@ -4730,6 +4746,38 @@ async fn mcp_job_list_defaults_to_the_summary_fields() {
     assert!(ids.contains(&running.as_str()) && ids.contains(&queued.as_str()));
 }
 
+/* ids are drawn at random, so their order says nothing */
+#[tokio::test]
+async fn jobs_are_listed_and_sent_oldest_first() {
+    let f = team("one", &["boss", "w1"]).await;
+    let oldest_first = ["c", "b", "a", "d"];
+    for (id, at) in oldest_first.into_iter().zip([1, 2, 3, 3]) {
+        let job = json!({"job_id": id, "title": "", "prompt": "", "path": "", "backend": "",
+            "assigned_peer": "w1", "from_peer": "boss", "circle": "one", "state": "queued",
+            "dispatch": true, "created_at": at});
+        let job = serde_json::from_value(job).unwrap();
+        f.0.inner.lock().await.jobs.insert(id.into(), job);
+    }
+    let ids = |list: Value| -> Vec<String> {
+        let jobs = list.as_array().unwrap().iter();
+        jobs.map(|job| job["job_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, http) = f.request("GET", "/jobs", json!({})).await;
+    let (_, mcp) = f.tool("amesh_job_list", json!({"from_peer": "boss"})).await;
+    f.advance().await;
+    let mut sent = Vec::new();
+    for ask in f.inbox("w1").await {
+        let text = ask["text"].as_str().unwrap();
+        sent.push(text["job ".len()..].split(':').next().unwrap().to_string());
+    }
+    assert_eq!(
+        [ids(http), ids(mcp), sent],
+        [oldest_first; 3],
+        "GET /jobs, amesh_job_list and the asks of one pass"
+    );
+}
+
 #[tokio::test]
 async fn mcp_job_list_detail_returns_the_whole_job() {
     let f = team("one", &["boss", "w1"]).await;
@@ -4879,6 +4927,11 @@ async fn job_create_without_a_ready_assignee_stays_queued() {
     assert_eq!(status, StatusCode::OK, "{job}");
     assert_eq!(job["state"], "queued");
     assert!(job["ask_id"].is_null());
+    let id = job["job_id"].as_str().unwrap();
+    assert!(
+        id.starts_with("job-") && id.len() == 12,
+        "agents repeat an id with eight digits, so these must be all of it: {id}"
+    );
 }
 
 #[tokio::test]
@@ -4888,6 +4941,8 @@ async fn job_requeue_retires_the_old_ask_and_returns_the_new_one() {
         .job(json!({"title": "a", "assigned_peer": "w1", "from_peer": "boss"}))
         .await;
     let old = f.ask_id(&id).await;
+    f.set_state(&id, json!({"state": "running", "deadline_seconds": 60}))
+        .await;
     let (status, job) = f
         .set_state(&id, json!({"state": "queued", "assigned_peer": "w1"}))
         .await;
@@ -4906,6 +4961,11 @@ async fn job_requeue_retires_the_old_ask_and_returns_the_new_one() {
         "the stored row names another ask"
     );
     assert_eq!(row.state, "running");
+    let told = f.inbox("w1").await;
+    assert!(
+        told.iter().all(|event| event["type"] == "ask"),
+        "w1 kept the job and then got it again, so nobody tells it to stop: {told:?}"
+    );
 }
 
 #[tokio::test]
@@ -4931,6 +4991,14 @@ async fn job_requeue_keeps_the_old_ask_reply_and_failed_flag() {
         "the old reply was rewritten"
     );
     assert!(!kept.failed, "the old failed flag was rewritten");
+    assert_eq!(
+        f.row(&id).await.result_summary,
+        None,
+        "the retry started with the old answer as its result"
+    );
+    let given = json!({"state": "queued", "result_summary": "so far"});
+    let _ = f.set_state(&id, given).await;
+    assert_eq!(f.row(&id).await.result_summary.as_deref(), Some("so far"));
     let again = f
         .ask(&f.row(&id).await.ask_id.expect("the retry dispatched"))
         .await;

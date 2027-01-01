@@ -99,7 +99,7 @@ mesh
   peer mcp delete NAME SERVER
 
 jobs
-  jobs create TITLE [--prompt TEXT] [--path PATH] [--backend BACKEND] [--assigned-peer ID]
+  jobs create TITLE [--prompt TEXT] [--assigned-peer ID]
               [--depends-on ID,ID] [--from-peer ID] [--watch true|false] [--deadline-seconds N]
               [--request-key KEY] [--cross-circle true]
   jobs list|show ID|history ID|cancel ID|delete ID
@@ -1626,10 +1626,6 @@ fn jobs(raw: &[String]) -> Result<Value> {
                 "cancel" => request("POST", &format!("{path}/cancel"), Some(json!({}))),
                 "delete" => request("DELETE", &path, None),
                 _ => {
-                    if !args.flags.contains_key("state") && !args.flags.contains_key("coordinator")
-                    {
-                        return Err("jobs update requires --state or --coordinator".into());
-                    }
                     let mut body = json!({});
                     args.copy(&mut body);
                     watch_flags(&args, &mut body)?;
@@ -5297,7 +5293,7 @@ fn mesh_primer(peer_id: &str, backend: Backend, circle: &str) -> String {
     );
     text.push_str("\n\nWhen a new error or blocker appears and before asking a peer to troubleshoot, call amesh_knowledge_search with one or two distinctive terms, then read candidates with amesh_knowledge_get. If still blocked, amesh_ask the peer who would know rather than broadcasting. Include observed facts, a concrete next check and the precise question.");
     text.push_str("\n\nBefore assigning work, use amesh_list_peers(detail=true) when current peer load or delivery state is unknown. Return the result, evidence, artifact paths and remaining limits.");
-    text.push_str("\n\nWhile a job runs, send progress and extra context with amesh_notify_peer(). Use amesh_ask() for a new question and create a new job for a new independent deliverable. Workers ack the job's ask with the actual result or failed=true and the reason. The hub settles the job. Coordinators take the result from the pushed ack.");
+    text.push_str("\n\nWhile a job runs, send extra context with amesh_notify_peer(). Use amesh_ask() for a new question and create a new job for a new independent deliverable. Workers ack the job's ask with the actual result or failed=true and the reason. The hub settles the job. Coordinators take the result from the pushed ack.");
     text.push_str("\n\nThe hub pushes the ack even with watch=false. Keep the watch while waiting. It adds one notice each for stall (one nudge to the recipient), offline, gone and deadline. amesh_ask arms a watch by default (deadline 300 s; set deadline_seconds to the time you expect). amesh_job_create does so at each dispatch (1200 s). Use watch=false only for one blocking amesh_wait or when no reply is needed. amesh_watch re-arms a watch or registers one late, for example after a resume; without deadline_seconds it uses its own default of 1200 s.");
     if backend == Backend::ClaudeCode {
         text.push_str(

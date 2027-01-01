@@ -298,7 +298,7 @@ async fn a_refused_second_answer_points_at_notify() {
         app.clone(),
         "POST",
         "/ack",
-        json!({"correlation_id": cid, "message": "first"}),
+        json!({"correlation_id": cid, "message": "first".repeat(1000)}),
     )
     .await;
     let (st, body) = json_req(
@@ -315,6 +315,15 @@ async fn a_refused_second_answer_points_at_notify() {
             .unwrap_or("")
             .contains("amesh_notify_peer"),
         "the refusal must say how to send a follow-up: {body}"
+    );
+    assert_eq!(
+        body["reply"].as_str().unwrap().len(),
+        PREVIEW_CHARS,
+        "a long first answer must not bury the hint"
+    );
+    assert_eq!(
+        body["reply_len"], 5000,
+        "nothing says that the first answer is cut"
     );
 }
 

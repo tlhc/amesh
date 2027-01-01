@@ -2334,7 +2334,11 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             sweep_pi_inbox().await;
         }
     });
-    eprintln!("amesh http://{bind} state {}", app.state_path.display());
+    eprintln!(
+        "amesh http://{bind} state {} at {}",
+        app.state_path.display(),
+        now_unix()
+    );
     axum::serve(listener, router(app)).await?;
     Ok(())
 }
@@ -3273,7 +3277,8 @@ async fn ack_ask(
                 Json(json!({
                     "error": "ask already answered",
                     "correlation_id": req.correlation_id,
-                    "reply": ask.reply,
+                    "reply": ask.reply.as_deref().map(preview),
+                    "reply_len": ask.reply.as_deref().map_or(0, |r| r.chars().count()),
                     "failed": ask.failed,
                     "hint": "the ask is closed; send follow-ups with amesh_notify_peer"
                 })),
@@ -4137,7 +4142,16 @@ fn watch_state(hub: &Hub, ask: &Ask, now: u64) -> Option<(&'static str, String)>
     let to = &ask.to_peer_id;
     match derive::progress(hub, Some(to), Some(ask), now) {
         Progress::Idle { why, .. } => {
+            let cid = &ask.correlation_id;
+            let queued = hub.inbox.records(to).iter().any(|record| {
+                let held = record.event();
+                held["type"] == "ask" && held["correlation_id"] == *cid
+            });
             let why = match why {
+                /* it may have never arrived, or only the receipt for it is missing */
+                _ if queued && !ask_was_shown(hub, to, cid) => {
+                    "has not confirmed receipt of the ask, which is still queued on the hub"
+                }
                 IdleWhy::NotPickedUp => "was idle before the ask and has not picked it up",
                 IdleWhy::AskStillOpen => "went idle with the ask still open",
                 _ => "ended its turn with the ask still open",
@@ -4932,7 +4946,19 @@ async fn create_job(
     } else {
         None
     };
-    let job_id = format!("job-{}", Uuid::new_v4().simple());
+    /* eight digits, because agents shorten a longer id to that in their texts; drawn again while
+    the history, which holds the live jobs too, has a job with that id */
+    let job_id = loop {
+        let id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let taken = hub
+            .db
+            .prepare_cached("SELECT 1 FROM job_history WHERE job_id=?1")
+            .and_then(|mut known| known.exists([&id]))
+            .map_err(database_error)?;
+        if !taken {
+            break id;
+        }
+    };
     let circle = stamp_job_circle(
         &hub,
         req.from_peer.as_deref(),
@@ -5092,20 +5118,10 @@ fn job_dependencies(
     Ok(depends_on)
 }
 
-/* the peer holding a running job's ask is the one at work on it, whatever its name is now;
-a job with nothing in flight goes to its assignee, and only inside the job's circle */
+/* the peer holding a running job's ask is the one at work on it, whatever its name is now */
 fn job_holder(hub: &Hub, job: &Job) -> Option<String> {
-    let in_flight = job
-        .ask_id
-        .as_deref()
-        .filter(|_| job.state == "running")
-        .and_then(|cid| hub.asks.get(cid));
-    if let Some(ask) = in_flight {
-        return Some(ask.to_peer_id.clone());
-    }
-    let peer = job.assignee(&hub.peers)?;
-    let circle = job.assignee_circle();
-    (circle.is_empty() || peer.circle == circle).then(|| peer.peer_id.clone())
+    let cid = job.ask_id.as_deref().filter(|_| job.state == "running")?;
+    hub.asks.get(cid).map(|ask| ask.to_peer_id.clone())
 }
 
 /* a job that leaves running takes its open ask along, or the worker's name stays
@@ -5135,13 +5151,12 @@ fn close_job_ask(hub: &mut Hub, job: &Job, reply: String, failed: bool) -> Optio
     Some(ack)
 }
 
-/* a copy the recipient has not taken yet would still be replayed to it and worked on, and
-one an attached acknowledger holds would count against the queue where no receipt comes */
+/* a copy the recipient has not taken yet would still be replayed to it and worked on, a nudge
+would ask for the ack again, and what an attached acknowledger holds would count against the
+queue where no receipt comes */
 fn retire_ask_copies(hub: &mut Hub, recipient: &str, cid: &str) {
-    hub.inbox.retain(recipient, |record| {
-        let held = record.event();
-        !(held["type"] == "ask" && held["correlation_id"] == cid)
-    });
+    hub.inbox
+        .retain(recipient, |record| record.event()["correlation_id"] != cid);
     if !owes_an_ask(hub, recipient) {
         hub.live_since.remove(recipient);
     }
@@ -5188,17 +5203,20 @@ fn ask_was_shown(hub: &Hub, peer_id: &str, cid: &str) -> bool {
     })
 }
 
+/* oldest first; the ids order the jobs of one second, so every call gives the same order */
+fn oldest_first<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<&'a Job> {
+    let mut jobs: Vec<&Job> = jobs.collect();
+    jobs.sort_by_key(|job| (job.created_at, &job.job_id));
+    jobs
+}
+
 async fn list_jobs(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
     let facts = app.inner.facts();
-    Ok(Json(json!(facts
-        .jobs
-        .values()
-        .cloned()
-        .collect::<Vec<_>>())))
+    Ok(Json(json!(oldest_first(facts.jobs.values()))))
 }
 
 fn unknown_job(id: &str) -> (StatusCode, Json<Value>) {
@@ -5318,7 +5336,8 @@ async fn update_job(
     }
     let previous_holder = job_holder(&hub, &job);
     set_job_state(&mut job, &state, now_unix());
-    if req.result_summary.is_some() {
+    /* a retry does not start with the text of the try before it */
+    if state == "queued" || req.result_summary.is_some() {
         job.result_summary = req.result_summary;
     }
     if let Some(prompt) = req.prompt {
@@ -5347,25 +5366,24 @@ async fn update_job(
     if state == "queued" {
         job.ask_id = None;
     }
-    /* the peer that held the job hears about the change, including where it went */
-    let notice = match moved_to {
-        Some(to) => format!(
-            "job {} {} {}, reassigned to {to}",
-            job.job_id, job.title, job.state
-        ),
-        None => format!("job {} {} {}", job.job_id, job.title, job.state),
-    };
-    if let Some(to) = previous_holder.or_else(|| job_holder(&hub, &job)) {
+    hub.jobs.insert(id.clone(), job);
+    dispatch_job(&mut hub, &id, now, &mut events);
+    /* the worker that loses the job hears so; one that keeps it or gets it again does not */
+    let job = &hub.jobs[&id];
+    let holder = job_holder(&hub, job);
+    if let Some(to) = previous_holder.filter(|to| holder.as_ref() != Some(to)) {
+        let moved = moved_to.map_or(String::new(), |to| format!(", reassigned to {to}"));
         events.push(json!({
             "type": "notify",
             "id": format!("notif-{}", &Uuid::new_v4().simple().to_string()[..8]),
             "from_peer": "amesh",
             "to_peer": to,
-            "message": notice,
+            "message": format!(
+                "job {} {} {}{moved}; your ask is closed, stop working on it",
+                job.job_id, job.title, job.state
+            ),
         }));
     }
-    hub.jobs.insert(id.clone(), job);
-    dispatch_job(&mut hub, &id, now, &mut events);
     let queued = queue_replies(&mut hub, events, now);
     persist_ok(&mut hub)?;
     deliver_queued(&mut hub, queued);
@@ -5510,8 +5528,7 @@ async fn delete_job(
         ));
     }
     let mut replies = Vec::new();
-    let running = job.state == "running";
-    if running {
+    if job.state == "running" {
         replies.extend(close_job_ask(
             &mut hub,
             &job,
@@ -5522,13 +5539,16 @@ async fn delete_job(
     hub.jobs.remove(&id);
     drop_handoff_notices(&mut hub, |topic| topic == id);
     /* a worker that already holds the ask hears that the job is gone */
-    if let Some(to) = job_holder(&hub, &job).filter(|_| running) {
+    if let Some(to) = job_holder(&hub, &job) {
         replies.push(json!({
             "type": "notify",
             "id": format!("notif-{}", &Uuid::new_v4().simple().to_string()[..8]),
             "from_peer": "amesh",
             "to_peer": to,
-            "message": format!("job {} {} deleted", job.job_id, job.title),
+            "message": format!(
+                "job {} {} deleted; your ask is closed, stop working on it",
+                job.job_id, job.title
+            ),
         }));
     }
     let replies = queue_replies(&mut hub, replies, now);
@@ -6138,18 +6158,19 @@ async fn run_scheduler(app: App, period: Duration, mut after_tick: impl FnMut())
 last dependency finished in this pass is sent in the same pass. A job that can make no
 progress on its own reminds its creator every JOB_NUDGE_SECS: running without an ack,
 ready with nobody to send it to, or blocked by a dependency that failed, was cancelled or
-is gone. Jobs further down a blocked chain only wait. Nothing is written unless something
-moved. */
+is gone. The last two say so at once. Jobs further down a blocked chain only wait. Nothing is
+written unless something moved. */
 fn advance_jobs(hub: &mut Hub) {
     let now = now_unix();
     let config = hub.config;
-    let mut ids: Vec<String> = hub
+    let open = hub
         .jobs
         .values()
-        .filter(|job| job.dispatch && matches!(job.state.as_str(), "queued" | "running"))
+        .filter(|job| job.dispatch && matches!(job.state.as_str(), "queued" | "running"));
+    let ids: Vec<String> = oldest_first(open)
+        .iter()
         .map(|job| job.job_id.clone())
         .collect();
-    ids.sort();
     let mut changed = false;
     let mut events = Vec::new();
     for id in &ids {
@@ -6166,7 +6187,7 @@ fn advance_jobs(hub: &mut Hub) {
         let assessment = derive::assess_dispatch(&*hub, job);
         let nudge_at = assessment
             .nudge_eligible
-            .then(|| job.nudge_at.unwrap_or(now + config.job_nudge_secs));
+            .then(|| job.nudge_at.unwrap_or(now));
         if job.nudge_at != nudge_at {
             if let Some(job) = hub.jobs.get_mut(id) {
                 job.nudge_at = nudge_at;
@@ -6288,7 +6309,7 @@ fn job_ask_text(hub: &Hub, job: &Job) -> String {
         text.push('\n');
         text.push_str(&job.prompt);
     }
-    text.push_str("\n\nAck this ask with the result. If you cannot finish, ack with failed=true and the reason. If the ack call hits a network error or a 5xx, retry it a few times; on 404 the ask is gone, so stop; report a 403 or 409.");
+    text.push_str("\n\nAck this ask with the result. If you cannot finish, ack with failed=true and the reason.");
     let upstream: Vec<String> = job
         .depends_on
         .iter()
@@ -6671,7 +6692,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
             t
         },
         {
-            let mut t = obj("Fire-and-forget notify. Same-circle by default; set cross_circle for another circle.", json!({
+            let mut t = obj("Fire-and-forget notify. It starts a turn in an idle receiver: send what it will use, not thanks or receipts. Same-circle by default; set cross_circle for another circle.", json!({
                 "peer_name": {"type": "string"},
                 "to_peer": {"type": "string"},
                 "message": {"type": "string"},
@@ -6722,8 +6743,6 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
                 json!({
                     "title": {"type": "string"},
                     "prompt": {"type": "string"},
-                    "path": {"type": "string"},
-                    "backend": {"type": "string", "description": "optional runtime label; empty when not given, dispatch does not use it"},
                     "assigned_peer": {"type": "string", "description": "Peer id string; omit or use null for an unassigned job. Invalid types return INVALID_ARGUMENT and create no job."},
                     "depends_on": {"type": "array", "items": {"type": "string"}},
                     "cross_circle": {"type": "boolean"},
@@ -7210,12 +7229,12 @@ async fn mcp_call(app: &App, params: Value) -> Result<Value, (StatusCode, Json<V
                     ))
                 }
             };
-            let jobs: Vec<&Job> = hub
+            let jobs = hub
                 .jobs
                 .values()
                 .filter(|job| filter.as_deref().is_none_or(|circle| job.circle == circle))
-                .filter(|job| state.is_none_or(|wanted| job.state == wanted))
-                .collect();
+                .filter(|job| state.is_none_or(|wanted| job.state == wanted));
+            let jobs = oldest_first(jobs);
             if detail {
                 serde_json::to_string(&jobs).unwrap_or_default()
             } else {

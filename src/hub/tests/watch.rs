@@ -105,6 +105,34 @@ fn a_watch_pushes_stalled_once_and_nudges_the_recipient() {
     );
 }
 
+/* the recipient may never have seen an ask the hub still holds, so it has not left it lying */
+#[test]
+fn a_stall_says_so_when_this_ask_is_still_queued_and_was_not_shown() {
+    for (kind, queued, shown, says) in [
+        ("ask", "ask-1", false, "still queued on the hub"),
+        ("ask", "ask-1", true, "has not picked it up"),
+        ("ask", "ask-2", false, "has not picked it up"),
+        ("notify", "ask-1", false, "has not picked it up"),
+    ] {
+        let (mut hub, _state, mut boss, mut worker, t0) = watched_hub("watch-queued");
+        let event = json!({"type": kind, "id": "evt-1", "correlation_id": queued});
+        queue_inbox(&mut hub, "worker", [event], t0);
+        hub.peers.get_mut("worker").unwrap().session_id = "s-worker".into();
+        if shown {
+            hub.shown.insert("ask-1".into(), "s-worker".into());
+        }
+        register_watch(&mut hub, "ask-1", None, None, t0).unwrap();
+        advance_asks(&mut hub, t0 + 11);
+        let told = pushed(&mut boss);
+        let message = told[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(says),
+            "{kind} {queued}, shown {shown}: {message}"
+        );
+        assert_eq!(pushed(&mut worker).len(), 1, "the nudge goes out as before");
+    }
+}
+
 /* the next turn of a Claude whose quota or login ended this one fails too: the asker hears why at
 once, and no nudge starts that turn */
 #[test]
@@ -823,6 +851,13 @@ async fn an_ask_to_an_offline_recipient_pushes_only_what_changes() {
     let stalled = pushed(&mut boss);
     assert_eq!(stalled.len(), 1, "{stalled:?}");
     assert_eq!(stalled[0]["event"], "stalled");
+    assert!(
+        stalled[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still queued on the hub"),
+        "it came back without having taken the ask, and ended no turn with it: {stalled:?}"
+    );
     assert_eq!(pushed(&mut worker).len(), 1, "the recipient is nudged once");
 }
 
