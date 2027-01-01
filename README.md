@@ -34,7 +34,7 @@ Windows (PowerShell):
 powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/tlhc/amesh/releases/latest/download/install.ps1 | iex"
 ```
 
-The Linux and macOS installer uses `curl`. Once installed, amesh connects directly to the Hub.
+Run the same command again to upgrade: a running hub moves to the new version by itself, and open agent sessions keep the old one until you reopen them (OpenCode: `opencode reload`). `amesh status` lists those as `stale`.
 
 ### Build from source
 
@@ -48,23 +48,20 @@ amesh --help
 ## Quick start
 
 ```bash
-# terminal 1
-amesh serve
-
-# terminal 2
-amesh setup pi          # bare `amesh setup` installs all four runtimes
-amesh status
-amesh doctor
+amesh serve --background
+amesh setup
 ```
 
-Use `amesh serve --background` to start the hub in the background and return to the terminal once it is ready. If it is already running, the command leaves it alone.
+This starts the hub, or leaves a running one alone, and sets up all four runtimes; `amesh setup pi` sets up only pi. Open pi and a second agent in the same git repository, and restart agents that are already open (OpenCode: `opencode reload`): they load amesh when they start. Tell the second one: "Ask pi to review my last commit and tell me what it finds."
 
-Two agents in the same repo (peer names are `{folder}-{backend}`, so this repo's pi session is `amesh-pi`):
+The same from a terminal, with the name the list shows. Peer names are `{folder}-{backend}`: in a folder `amesh`, pi is `amesh-pi` and a second one `amesh-pi-2`:
 
 ```bash
 amesh peer list --cwd .
 amesh peer ask amesh-pi "status of the tests" --from-peer operator
 ```
+
+The ask prints a `correlation_id`. With it, or with a job's `ask_id`, `amesh peer wait ID --timeout-seconds 300` waits for the answer and prints it.
 
 ## Setup
 
@@ -85,15 +82,7 @@ The pi extension keeps an accept log per peer name in `~/.pi/agent/amesh-inbox`,
 
 ### Codex (App Server)
 
-Codex receives messages through App Server. After `amesh setup codex`, start one server and attach sessions with `--remote unix://`:
-
-```bash
-codex app-server --listen unix://          # keep running; socket: ~/.codex/app-server-control/app-server-control.sock
-codex --remote unix:// -C "$PWD"           # new session in this repo
-codex --remote unix:// -C "$PWD" resume --last
-```
-
-Pass `-C "$PWD"` to both, since App Server starts in `/`. `amesh setup codex --peer-id ID` pins the name for both MCP and hooks.
+Codex receives messages through its App Server. `codex` (0.180.0 on macOS) starts one and joins it, except with `-c`, `-p`, `--oss` or `--strict-config`: put such settings in Codex's `config.toml`. Another version or OS may need `codex app-server --listen unix://` running and `codex --remote unix:// -C "$PWD"`. The server outlives the window with the environment it started in: after setting `AMESH_TOKEN`, run `codex app-server daemon stop` and open Codex again. `amesh setup codex --peer-id ID` pins the name for both MCP and hooks.
 
 On Windows, a hub started by Codex can end when Codex exits. Run `amesh serve --background` once from a terminal before opening Codex to keep the hub running independently in the background until reboot.
 
@@ -103,9 +92,11 @@ Multi-agent v2 sub-agents share the peer of their session.
 
 ### OpenCode v2
 
+Run this while OpenCode is idle:
+
 ```bash
 amesh setup opencode
-opencode reload          # run when idle
+opencode reload
 ```
 
 Opening a session in the TUI brings its peer online. Closing the TUI takes it offline. Child agents share the root peer. Other clients join on a prompt or tool call.
@@ -181,9 +172,11 @@ work. Prompts, disconnected workers and jobs whose prerequisite was cancelled or
 An idle worker or stuck queue needs attention after one minute.
 
 ```bash
-amesh tui                    # this directory's circle
-amesh tui --all --ascii      # every circle, ASCII only
+amesh tui
+amesh tui --all --ascii
 ```
+
+`--all` shows every circle, `--ascii` draws in ASCII only.
 
 On HOME, press `x` on a failed job to move it to the finished group. Press `x` on it there to undo. This lasts only in this TUI and only for that failure.
 
@@ -205,7 +198,7 @@ Move with `j`/`k` or the arrows. On these four, search with `/` and repeat with 
 | `AMESH_STATE` | `~/.amesh/state.db` |
 | `AMESH_PEER_ID` | peer name override, read by `mcp` / `hook`; `setup` writes it only with `--peer-id` |
 
-`serve` reads `config.toml` next to the state file once at start; the first start writes it with every key commented out. Restart the hub after changing it.
+`serve` reads `config.toml` next to the state file once at start; the first start writes it with every key commented out. Restart the hub after changing it: `kill "$(cat ~/.amesh/state.db.pid)"; amesh serve --background` (on Windows, end the process whose ID stands before the colon in that file). `serve.log` says what it did not take.
 
 | key | default | minimum | meaning |
 |-----|---------|---------|---------|
@@ -226,7 +219,6 @@ Set `AMESH_TOKEN` before exposing the port and restart the hub after changing it
 
 - A roster read (`amesh status`, `peer list`) removes peers with no live WebSocket that have been silent for 30 s.
 - The hub keeps the last 500 events in memory and clears them on restart; they are not an audit log.
-- An older amesh rewrites the state file without the fields it does not know. Copy `state.db` before downgrading; to keep in-flight jobs, stop the hub and restore that copy when upgrading back.
 - `gc` and `uninstall` are dry-run until `--apply true`.
 
 ## Troubleshooting
@@ -234,7 +226,7 @@ Set `AMESH_TOKEN` before exposing the port and restart the hub after changing it
 ```bash
 amesh doctor
 amesh status
-tail -f ~/.amesh/serve.log   # or $AMESH_STATE's directory
+tail -f ~/.amesh/serve.log
 ```
 
 `amesh status` shows the running Hub's version and Git revision when available, plus peer build freshness, delivery state and queue counts. For Codex, `thread-not-loaded` means the drainer checked App Server and found the registered thread absent. Wrong `AMESH_TOKEN` returns HTTP 401.

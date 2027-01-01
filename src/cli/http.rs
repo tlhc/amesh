@@ -27,7 +27,7 @@ pub(crate) enum HubError {
 impl fmt::Display for HubError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreachable(detail) => write!(f, "{HUB_CONNECT_FAILED} {detail}; run `amesh doctor`"),
+            Self::Unreachable(detail) => write!(f, "{HUB_CONNECT_FAILED} {detail}; start it there with `amesh serve --background`"),
             Self::Incomplete(detail) => write!(f, "{HUB_RESPONSE_INCOMPLETE} {detail}; outcome unknown, the hub may have applied the request; check state before retrying anything with side effects"),
             Self::Status {code, request, body} => write!(f, "{request}: HTTP {code} {body}"),
         }
@@ -220,5 +220,14 @@ pub(super) fn send(
         }
         .into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).map_err(|err| {
+        let at = context(&err);
+        /* a write may have been applied all the same; as text, so that `peer wait` does not ask
+        whatever holds the port again and again */
+        match method {
+            "GET" => format!("no amesh hub answers {at}"),
+            _ => HubError::Incomplete(at).to_string(),
+        }
+        .into()
+    })
 }

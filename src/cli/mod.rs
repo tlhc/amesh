@@ -78,7 +78,7 @@ mesh
   peer register [--name NAME] [--backend pi|claude-code|codex|opencode] [--path PATH]
                 [--peer-id ID] [--circle CIRCLE]
   peer whoami [--peer-id ID]         Defaults to AMESH_PEER_ID
-  peer asks [--peer-id ID]
+  peer asks [--peer-id ID]           Print ID's open asks and take its waiting messages: ID never gets those
   peer settle LEASE [--peer-id ID]   Drop what a pending read leased; peer asks does it after printing
   peer ask TO TEXT [--from-peer ID] [--cross-circle true] [--watch true|false]
                                    [--deadline-seconds N]
@@ -2281,7 +2281,14 @@ fn doctor(args: &Args) -> Result<Value> {
             runtime["extension"] = extension;
         }
         if backend == Backend::Codex {
-            let error = crate::bridge::app_server_socket_error(&socket);
+            /* the socket is the one of this environment's Codex, not of the profile in --home */
+            let used =
+                installed && runtime["available"] == true && !args.flags.contains_key("home");
+            let error = crate::bridge::app_server_socket_error(&socket).or_else(|| {
+                (used && !crate::sys::local_endpoint_exists(&socket)).then(|| {
+                    "no App Server is running, and Codex gets messages only through one; open Codex without options or run `codex app-server --listen unix://`".into()
+                })
+            });
             runtime["app_server_socket"] = json!({
                 "path": socket_text, "ok": error.is_none(), "error": error
             });
@@ -3110,6 +3117,7 @@ fn setup(args: &Args) -> Result<()> {
             }
         }
     }
+    println!("Restart open agents, except OpenCode: they load amesh when they start.");
     Ok(())
 }
 
@@ -3334,7 +3342,7 @@ fn install_hooks(
             &["mcp_servers", "amesh", "env", "AMESH_BACKEND"],
             value("codex"),
         )?;
-        forward_codex_home(&mut config["mcp_servers"]["amesh"]);
+        forward_codex_env(&mut config["mcp_servers"]["amesh"]);
         if let Some(id) = peer_id.filter(|id| !id.is_empty()) {
             set_toml(
                 &mut config,
@@ -3348,22 +3356,26 @@ fn install_hooks(
     write_together(&files)
 }
 
-/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME only when the entry
-names it in env_vars (Codex 0.47.0 on); the server's drainer finds the App Server socket under it.
-Named rather than written as a path, it follows whichever Codex reads a config shared between
-homes. Returns whether the name was added */
-fn forward_codex_home(server: &mut toml_edit::Item) -> bool {
+/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME and AMESH_TOKEN only
+when the entry names them in env_vars (Codex 0.47.0 on); the server's drainer finds the App Server
+socket under the first, and the hub may ask for the second. A name instead of a value follows
+whichever Codex reads a config shared between homes, and keeps the token out of the file. Returns
+whether a name was added */
+fn forward_codex_env(server: &mut toml_edit::Item) -> bool {
     let names = &mut server["env_vars"];
     if names.is_none() {
         *names = toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new()));
     }
-    match names.as_array_mut() {
-        Some(names) if !names.iter().any(|name| name.as_str() == Some("CODEX_HOME")) => {
-            names.push("CODEX_HOME");
-            true
+    let Some(names) = names.as_array_mut() else {
+        return false;
+    };
+    let before = names.len();
+    for name in ["CODEX_HOME", "AMESH_TOKEN"] {
+        if !names.iter().any(|known| known.as_str() == Some(name)) {
+            names.push(name);
         }
-        _ => false,
     }
+    names.len() > before
 }
 
 /* Codex queues a SessionStart for a compaction, and what a hook adds there is a developer

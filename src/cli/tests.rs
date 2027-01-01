@@ -1350,19 +1350,24 @@ fn only_a_health_answer_is_cut_off_at_its_cap() {
         !hub_at(cap + 1),
         "an answer one byte longer is not read to its end"
     );
-    let other = send(
-        answering("[]", cap + 1),
-        "GET",
-        "/peers",
-        None,
-        None,
-        STUCK,
-        STUCK,
-    );
+    let other = |method, body, length| {
+        let bind = answering(body, length);
+        send(bind, method, "/jobs", None, None, STUCK, STUCK).map_err(|error| error.to_string())
+    };
     assert_eq!(
-        other.map_err(|error| error.to_string()),
+        other("GET", "[]", cap + 1),
         Ok(json!([])),
         "any other answer is read whatever its length"
+    );
+    let page = other("GET", "<p>", 3).unwrap_err();
+    assert!(
+        page.starts_with("no amesh hub answers at"),
+        "a page is no hub's answer: {page}"
+    );
+    let written = other("POST", "{", 1).unwrap_err();
+    assert!(
+        written.contains("outcome unknown"),
+        "a hub that answers half may have done it all: {written}"
     );
 }
 
@@ -1933,9 +1938,9 @@ fn a_codex_hook_line_quotes_its_program_for_the_platform_shell() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME only when the entry
-names it; the server's drainer finds the App Server socket under it. Named, not written as a path,
-it follows whichever Codex reads the entry, and a name the user listed stays */
+/* Codex starts an MCP server with HOME, PATH and a few more, and CODEX_HOME and AMESH_TOKEN only
+when the entry names them; the server's drainer finds the App Server socket under the first. Named,
+not written as a path, it follows whichever Codex reads the entry, and a name the user listed stays */
 #[test]
 fn a_codex_mcp_entry_forwards_codex_home_by_name() {
     let dir = std::env::temp_dir().join(format!("amesh-codex-home-{}", uuid::Uuid::new_v4()));
@@ -1956,16 +1961,13 @@ fn a_codex_mcp_entry_forwards_codex_home_by_name() {
                 .collect::<Vec<_>>()
         })
     };
-    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
-    assert_eq!(
-        names(),
-        Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()])
-    );
-    install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
-    assert_eq!(
-        names(),
-        Some(vec!["HTTPS_PROXY".into(), "CODEX_HOME".into()])
-    );
+    for _ in 0..2 {
+        install_hooks(&dir.join("hooks.json"), Backend::Codex, "/opt/amesh", None).unwrap();
+        assert_eq!(
+            names().unwrap(),
+            ["HTTPS_PROXY", "CODEX_HOME", "AMESH_TOKEN"]
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

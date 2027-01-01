@@ -434,7 +434,7 @@ function Install-Amesh {
         }
         Write-Host "Installed amesh $target at $executable"
         if (!$existing) { Write-Host 'Next step: amesh setup' }
-        else { Write-Host 'Open agent sessions keep their old clients until reopened.' }
+        else { Write-Host 'Open agent sessions keep their old clients until reopened (OpenCode: opencode reload).' }
         Write-Host 'Reopen your terminal if its PATH has not updated.'
     } catch {
         $failure = $_

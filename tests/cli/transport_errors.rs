@@ -277,7 +277,7 @@ fn refused_connect_keeps_connect_diagnostic() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{output:?}");
     assert!(error.contains("amesh daemon unreachable"), "{error}");
-    assert!(error.contains("amesh doctor"), "{error}");
+    assert!(error.contains("amesh serve --background"), "{error}");
     assert!(!error.contains("outcome unknown"), "{error}");
 }
 

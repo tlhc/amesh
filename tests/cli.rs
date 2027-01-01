@@ -629,7 +629,7 @@ fn setup_from_refreshes_only_the_installation_being_moved() {
 }
 
 /* an upgrade runs setup --from in place, so an entry an earlier amesh wrote learns to forward
-CODEX_HOME there, once */
+CODEX_HOME and AMESH_TOKEN there, once, and by name only */
 /* Windows CODEX_HOME fallback would address the real account profile */
 #[cfg(unix)]
 #[test]
@@ -652,6 +652,7 @@ fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     let run = || {
         let result = isolate_session_env(&mut Command::new(&binary), root)
             .env("HOME", root)
+            .env("AMESH_TOKEN", "the-token-itself")
             .env_remove("CODEX_HOME")
             .current_dir(root)
             .args(["setup", "codex", "--from", binary.to_str().unwrap()])
@@ -662,7 +663,8 @@ fn setup_from_lets_an_earlier_codex_entry_forward_codex_home() {
     };
     let upgraded = run();
     assert!(
-        upgraded.contains("env_vars = [\"CODEX_HOME\"]"),
+        upgraded.contains("env_vars = [\"CODEX_HOME\", \"AMESH_TOKEN\"]")
+            && !upgraded.contains("the-token-itself"),
         "{upgraded}"
     );
     assert_eq!(run(), upgraded);
@@ -3253,9 +3255,16 @@ fn configured_profiles_are_used_for_doctor_and_uninstall() {
     let env = [
         ("CODEX_HOME", profile.to_str().unwrap()),
         ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+        ("PATH", profile.to_str().unwrap()),
     ];
     let output = sandbox.run_text(&["setup", "--home", home], "", &env);
     assert!(output.status.success(), "{output:?}");
+    /* the App Server is looked for under CODEX_HOME, which is not the profile --home names */
+    fs::write(profile.join("codex"), "").unwrap();
+    let named = sandbox.run_text(&["doctor", "--home", home], "", &env);
+    let named: Value = serde_json::from_slice(&named.stdout).unwrap();
+    assert_eq!(named["runtimes"]["codex"]["app_server_socket"]["ok"], true);
+    fs::remove_file(profile.join("codex")).unwrap();
     for (source, destination) in [
         (".codex/hooks.json", "hooks.json"),
         (".codex/config.toml", "config.toml"),
@@ -3264,8 +3273,21 @@ fn configured_profiles_are_used_for_doctor_and_uninstall() {
     ] {
         fs::rename(sandbox.root.join(source), profile.join(destination)).unwrap();
     }
-    let doctor = sandbox.run_text(&["doctor"], "", &env);
-    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let doctor = || -> Value {
+        let doctor = sandbox.run_text(&["doctor"], "", &env);
+        serde_json::from_slice(&doctor.stdout).unwrap()
+    };
+    /* hooks alone bring Codex no message, so a missing App Server is an error, but not where there
+    is no Codex: a bare setup writes its hooks there too */
+    let server = || doctor()["runtimes"]["codex"]["app_server_socket"]["ok"].clone();
+    assert_eq!(server(), true, "no Codex");
+    fs::write(profile.join("codex"), "").unwrap();
+    assert_eq!(server(), false, "a Codex without an App Server");
+    let socket = profile.join("app-server-control/app-server-control.sock");
+    fs::create_dir(socket.parent().unwrap()).unwrap();
+    fs::write(&socket, "").unwrap();
+    assert_eq!(server(), true, "a Codex with an App Server");
+    let report = doctor();
     let mut removed = 0;
     for runtime in ["codex", "claude-code"] {
         let uninstall = sandbox.run_text(&["uninstall", runtime, "--apply", "true"], "", &env);
@@ -3283,8 +3305,9 @@ fn configured_profiles_are_used_for_doctor_and_uninstall() {
         ),
         (&json!(true), &json!(true), &json!(true), &json!(true), 4)
     );
-    let doctor = sandbox.run_text(&["doctor"], "", &env);
-    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    fs::remove_file(socket).unwrap();
+    assert_eq!(server(), true, "a Codex without the hooks");
+    let report = doctor();
     for runtime in ["codex", "claude-code"] {
         assert_eq!(report["runtimes"][runtime]["hooks_installed"], false);
         assert_eq!(report["runtimes"][runtime]["mcp_installed"], false);
@@ -11548,7 +11571,7 @@ fn status_names_the_unreachable_hub_and_the_next_step() {
     let stderr = String::from_utf8_lossy(&status.stderr);
     assert!(
         stderr.contains(&format!("unreachable at {}", sandbox.bind))
-            && stderr.contains("amesh doctor"),
+            && stderr.contains("amesh serve --background"),
         "{stderr}"
     );
 }

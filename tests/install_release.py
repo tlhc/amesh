@@ -273,8 +273,11 @@ class InstallReleaseTests(unittest.TestCase):
     def upgraded(self, version, *args, setup_from=None):
         self.server.requests.clear()
         self.setup_log.unlink(missing_ok=True)
+        upgrade = setup_from or self.target.exists()
         result = self.run_installer(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1],
+                         "Open agent sessions keep their old clients until reopened (OpenCode: opencode reload)." if upgrade else "Next step: amesh setup")
         self.assertEqual(self.server.requests, ["/SHA256SUMS", "/" + self.archive.name])
         self.assertEqual(subprocess.check_output([self.target, "--version"], text=True),
                          f"amesh {version}\n")

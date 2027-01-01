@@ -167,8 +167,8 @@ pub(super) fn update_hooks(
                 config_changed = true;
             }
             /* an upgrade in place runs setup --from too, so an entry an earlier amesh wrote
-            learns the name here */
-            config_changed |= forward_codex_home(server);
+            learns the names here */
+            config_changed |= forward_codex_env(server);
         }
     }
     let source = read_optional(path)?;

@@ -394,5 +394,7 @@ if [ -n "$root" ]; then
     printf 'Cargo entry at %s is pending cleanup. When old clients and references are gone, rerun with --cleanup.\n' "$old"
 fi
 if [ "$(command -v amesh 2>/dev/null || :)" != "$local_bin" ]; then
-    printf 'Put %s/bin before other amesh entries in PATH.\n' "$local_root"
+    printf "Put amesh first in PATH: export PATH=\"%s/bin:\$PATH\"\n" "$local_root"
 fi
+[ -n "$installed" ] || printf 'Next step: amesh setup\n'
+[ -z "$installed" ] || printf 'Open agent sessions keep their old clients until reopened (OpenCode: opencode reload).\n'
