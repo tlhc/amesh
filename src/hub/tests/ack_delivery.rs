@@ -313,10 +313,10 @@ async fn a_closing_acknowledging_connection_hands_nothing_back() {
         token: None,
         state_path: path.clone(),
     };
-    let (mut rx, gen) = {
+    let (mut rx, generation) = {
         let mut hub = state.inner.lock().await;
         let rx = recv_peer(&mut hub, "w");
-        let gen = hub.conn_gen;
+        let generation = hub.conn_gen;
         persist_then_deliver(
             &mut hub,
             "w",
@@ -324,13 +324,13 @@ async fn a_closing_acknowledging_connection_hands_nothing_back() {
             now_unix(),
         )
         .unwrap();
-        (rx, gen)
+        (rx, generation)
     };
     let copy = rx.try_recv().unwrap();
     assert_eq!(state.inner.lock().await.inbox.records("w").len(), 1);
     /* the write of that copy fails and the link dies: the record is already in the
     inbox, so handing the copy back must not make a second one */
-    close_connection(&state, "w", gen, true, rx, vec![copy]).await;
+    close_connection(&state, "w", generation, true, rx, vec![copy]).await;
     let hub = state.inner.lock().await;
     assert_eq!(
         hub.inbox.records("w").len(),
@@ -698,7 +698,7 @@ async fn a_dropped_link_owes_its_events_to_the_inbox_not_to_itself() {
         state_path: path.clone(),
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let gen = {
+    let generation = {
         let mut hub = state.inner.lock().await;
         hub.peers.insert(
             "worker".into(),
@@ -716,9 +716,10 @@ async fn a_dropped_link_owes_its_events_to_the_inbox_not_to_itself() {
             },
         );
         hub.conn_gen += 1;
-        let gen = hub.conn_gen;
-        hub.sockets.insert("worker".into(), (gen, tx.clone()));
-        gen
+        let generation = hub.conn_gen;
+        hub.sockets
+            .insert("worker".into(), (generation, tx.clone()));
+        generation
     };
     /* one event the socket task had taken off the channel and failed to write, and one
     still sitting in the channel when the link died: both are owed to the peer */
@@ -731,7 +732,7 @@ async fn a_dropped_link_owes_its_events_to_the_inbox_not_to_itself() {
     close_connection(
         &state,
         "worker",
-        gen,
+        generation,
         false,
         rx,
         taken.into_iter().map(test_outbound).collect(),
@@ -1294,7 +1295,7 @@ async fn a_refused_legacy_connection_keeps_the_acknowledging_socket_attached() {
     let (state, _path, url) = socket_hub().await;
     let mut socket = connect_worker(&url, true).await;
     assert_eq!(socket_frame(&mut socket).await["type"], "connected");
-    let gen = state.inner.lock().await.sockets["worker"].0;
+    let generation = state.inner.lock().await.sockets["worker"].0;
     let mut legacy = connect_worker(&url, false).await;
     assert_eq!(
         socket_frame(&mut legacy).await["error"],
@@ -1308,7 +1309,7 @@ async fn a_refused_legacy_connection_keeps_the_acknowledging_socket_attached() {
     ));
     {
         let mut hub = state.inner.lock().await;
-        assert_eq!(hub.sockets["worker"].0, gen);
+        assert_eq!(hub.sockets["worker"].0, generation);
         assert!(hub.recv_live.contains("worker"));
         persist_then_deliver(
             &mut hub,
@@ -1391,7 +1392,7 @@ fn a_legacy_socket_keeps_new_internal_records_owed_to_an_acknowledger() {
 async fn a_closing_legacy_connection_does_not_duplicate_its_durable_copies() {
     let (mut hub, path) = undelivered_hub();
     let rx = recv_peer(&mut hub, "worker");
-    let gen = hub.conn_gen;
+    let generation = hub.conn_gen;
     persist_then_deliver(
         &mut hub,
         "worker",
@@ -1406,7 +1407,7 @@ async fn a_closing_legacy_connection_does_not_duplicate_its_durable_copies() {
         token: None,
         state_path: path.to_path_buf(),
     };
-    close_connection(&state, "worker", gen, false, rx, vec![copy]).await;
+    close_connection(&state, "worker", generation, false, rx, vec![copy]).await;
     assert_eq!(
         state.inner.lock().await.inbox.count("worker"),
         1,
@@ -1477,7 +1478,7 @@ async fn a_failed_replacement_keeps_the_incumbent_registered() {
     let (state, _path, url) = socket_hub().await;
     let mut incumbent = connect_worker(&url, true).await;
     assert_eq!(socket_frame(&mut incumbent).await["type"], "connected");
-    let gen = {
+    let generation = {
         let hub = state.inner.lock().await;
         hub.db.execute_batch("CREATE TEMP TRIGGER fail_connect BEFORE INSERT ON recv_peers BEGIN SELECT RAISE(ABORT, 'forced connect failure'); END;").unwrap();
         hub.sockets["worker"].0
@@ -1487,8 +1488,8 @@ async fn a_failed_replacement_keeps_the_incumbent_registered() {
     {
         let mut hub = state.inner.lock().await;
         assert_eq!(
-            hub.sockets.get("worker").map(|(gen, _)| *gen),
-            Some(gen),
+            hub.sockets.get("worker").map(|(generation, _)| *generation),
+            Some(generation),
             "a failed replacement must leave the incumbent registered"
         );
         hub.db.execute_batch("DROP TRIGGER fail_connect").unwrap();
@@ -1510,14 +1511,14 @@ async fn a_failed_replacement_keeps_the_incumbent_registered() {
         socket_frame(&mut successor).await["message"],
         "for incumbent"
     );
-    assert_ne!(state.inner.lock().await.sockets["worker"].0, gen);
+    assert_ne!(state.inner.lock().await.sockets["worker"].0, generation);
 }
 
 #[tokio::test]
 async fn a_received_copy_is_not_requeued_when_a_legacy_connection_closes() {
     let (mut hub, path) = undelivered_hub();
     let mut rx = recv_peer(&mut hub, "worker");
-    let gen = hub.conn_gen;
+    let generation = hub.conn_gen;
     persist_then_deliver(
         &mut hub,
         "worker",
@@ -1537,7 +1538,7 @@ async fn a_received_copy_is_not_requeued_when_a_legacy_connection_closes() {
         token: None,
         state_path: path.to_path_buf(),
     };
-    close_connection(&state, "worker", gen, false, rx, vec![copy]).await;
+    close_connection(&state, "worker", generation, false, rx, vec![copy]).await;
     assert_eq!(
         state.inner.lock().await.inbox.count("worker"),
         0,

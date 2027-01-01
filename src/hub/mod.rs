@@ -7646,7 +7646,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
     let recv = req.recv;
     let mark_replay = recv && req.mark_replay;
     let build = req.build;
-    let (peer_id, name, session_id, gen, mut rx, drained) = loop {
+    let (peer_id, name, session_id, generation, mut rx, drained) = loop {
         let mut hub = app.inner.lock().await;
         let Some(peer) = resolve(&hub, &key).cloned() else {
             drop(hub);
@@ -7689,7 +7689,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
             continue;
         }
         hub.conn_gen += 1;
-        let gen = hub.conn_gen;
+        let generation = hub.conn_gen;
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(p) = hub.peers.get_mut(&peer.peer_id) {
             p.status = "online".into();
@@ -7743,7 +7743,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
                 json!({"type": DISPLACED, "peer_id": peer.peer_id}),
             ));
         }
-        hub.sockets.insert(peer.peer_id.clone(), (gen, tx));
+        hub.sockets.insert(peer.peer_id.clone(), (generation, tx));
         hub.unloaded_threads.remove(&peer.peer_id);
         hub.awaiting_confirmation.remove(&peer.peer_id);
         if recv {
@@ -7756,7 +7756,14 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
             Some(build) => hub.builds.insert(peer.peer_id.clone(), build),
             None => hub.builds.remove(&peer.peer_id),
         };
-        break (peer.peer_id, peer.name, peer.session_id, gen, rx, drained);
+        break (
+            peer.peer_id,
+            peer.name,
+            peer.session_id,
+            generation,
+            rx,
+            drained,
+        );
     };
     /* a peer that stops reading leaves a send pending forever while everything delivered to it
     piles up in the channel; a frame not written within the deadline counts as a failed send.
@@ -7772,7 +7779,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
         tokio::time::timeout(write, socket.send(greeting)).await,
         Ok(Ok(()))
     ) {
-        close_connection(&app, &peer_id, gen, recv, rx, drained).await;
+        close_connection(&app, &peer_id, generation, recv, rx, drained).await;
         return;
     }
     let mut remain = 0;
@@ -7780,7 +7787,15 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
         let frame = Message::Text(drained[remain].wire_text(mark_replay).into());
         let sent = tokio::time::timeout(write, socket.send(frame)).await;
         if !matches!(sent, Ok(Ok(()))) {
-            close_connection(&app, &peer_id, gen, recv, rx, drained[remain..].to_vec()).await;
+            close_connection(
+                &app,
+                &peer_id,
+                generation,
+                recv,
+                rx,
+                drained[remain..].to_vec(),
+            )
+            .await;
             return;
         }
         remain += 1;
@@ -7797,13 +7812,13 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
                             peer.last_seen = now_unix();
                         }
                         let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                        if frame["type"] == "ping" && hub.sockets.get(&peer_id).is_some_and(|(current, _)| *current == gen) {
+                        if frame["type"] == "ping" && hub.sockets.get(&peer_id).is_some_and(|(current, _)| *current == generation) {
                             let unloaded = hub.peers.get(&peer_id).is_some_and(|peer| {
                                 peer.backend == "codex" && !peer.session_id.is_empty()
                                     && frame["unloaded_thread"].as_str() == Some(peer.session_id.as_str())
                             });
                             if recv {
-                                record_awaiting_confirmation(&mut hub, &peer_id, gen, &frame);
+                                record_awaiting_confirmation(&mut hub, &peer_id, generation, &frame);
                             }
                             if unloaded {
                                 hub.unloaded_threads.insert(peer_id.clone());
@@ -7811,7 +7826,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
                                 hub.unloaded_threads.remove(&peer_id);
                             }
                         } else if recv && frame["type"] == "recv"
-                            && hub.sockets.get(&peer_id).is_some_and(|(current, _)| *current == gen)
+                            && hub.sockets.get(&peer_id).is_some_and(|(current, _)| *current == generation)
                             && frame.get("session_id").is_none_or(|session| {
                                 hub.peers.get(&peer_id).is_some_and(|peer| session.as_str() == Some(peer.session_id.as_str()))
                             })
@@ -7847,7 +7862,7 @@ async fn ws_loop(app: App, mut socket: WebSocket) {
             }
         }
     }
-    close_connection(&app, &peer_id, gen, recv, rx, undelivered).await;
+    close_connection(&app, &peer_id, generation, recv, rx, undelivered).await;
 }
 
 /* the peer took the frame: the record it refers to is no longer owed. Unknown or repeated
@@ -7951,14 +7966,14 @@ can send while we hold the lock, so draining after the removal closes the last w
 async fn close_connection(
     app: &App,
     peer_id: &str,
-    gen: u64,
+    generation: u64,
     recv: bool,
     mut rx: mpsc::UnboundedReceiver<Outbound>,
     mut undelivered: Vec<Outbound>,
 ) {
     let mut hub = app.inner.lock().await;
     let mut dirty = false;
-    if hub.sockets.get(peer_id).map(|(g, _)| *g) == Some(gen) {
+    if hub.sockets.get(peer_id).map(|(g, _)| *g) == Some(generation) {
         hub.sockets.remove(peer_id);
         hub.recv_live.remove(peer_id);
         if !owes_an_ask(&hub, peer_id) {

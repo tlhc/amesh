@@ -3398,14 +3398,14 @@ async fn activity_resets_when_the_session_is_replaced_or_the_peer_leaves() {
 
     report(&f, json!({"session_id": "s2", "state": "work"})).await;
     let (tx, rx) = mpsc::unbounded_channel();
-    let gen = {
+    let generation = {
         let mut hub = f.0.inner.lock().await;
         hub.conn_gen += 1;
-        let gen = hub.conn_gen;
-        hub.sockets.insert("w".into(), (gen, tx));
-        gen
+        let generation = hub.conn_gen;
+        hub.sockets.insert("w".into(), (generation, tx));
+        generation
     };
-    close_connection(&f.0, "w", gen, false, rx, Vec::new()).await;
+    close_connection(&f.0, "w", generation, false, rx, Vec::new()).await;
     assert_eq!(
         activity_of(&f, "w").await,
         Value::Null,
