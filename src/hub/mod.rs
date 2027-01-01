@@ -1275,7 +1275,8 @@ fn read_snapshot(db: &Connection) -> Result<DiskState, String> {
             .is_none_or(|peer| peer.session_id.is_empty())
             && !owed.owner.is_empty()
             && (disk.inbox.get(peer_id).is_some_and(|q| !q.is_empty())
-                || has_open_ask(disk.asks.values(), peer_id))
+                || has_open_ask(disk.asks.values(), peer_id)
+                || has_queued_job(disk.jobs.values(), peer_id))
     });
     disk.inbox.retain(|peer_id, records| {
         !records.is_empty() && (disk.peers.contains_key(peer_id) || disk.owed.contains_key(peer_id))
@@ -2044,6 +2045,8 @@ struct RegisterReq {
     #[serde(default)]
     session_start: bool,
     #[serde(default)]
+    window_peer: Option<String>,
+    #[serde(default)]
     activity: Option<ActivityReport>,
     #[serde(default)]
     model: Option<String>,
@@ -2668,6 +2671,7 @@ fn allocate_peer_id(
     backend: &str,
     session: &str,
     claimed: Option<String>,
+    window: Option<String>,
 ) -> String {
     if let Some(id) = claimed {
         return id;
@@ -2681,6 +2685,10 @@ fn allocate_peer_id(
         name back along with what it is owed */
         if let Some((id, _)) = hub.owed.iter().find(|(_, owed)| owed.owner == session) {
             return id.clone();
+        }
+        /* any other takes the name of its window, unless something waits for the session before it */
+        if let Some(id) = window.filter(|id| hub.peers.contains_key(id) && !waited_for(hub, id)) {
+            return id;
         }
     }
     let base = format!("{}-{backend}", folder_name(path));
@@ -2757,6 +2765,7 @@ async fn register_peer(
         backend,
         &session,
         req.peer_id.filter(|s| !s.is_empty()),
+        req.window_peer,
     );
     /* a reconnect that names nothing keeps the name it had, custom or not */
     let name = if req.name.is_empty() {
@@ -3012,12 +3021,12 @@ fn refresh_peers(hub: &mut Hub) -> (bool, Vec<(String, QueuedRecord)>) {
         hub.peers.remove(id);
         hub.mcp_servers.remove(id);
         hub.activity.remove(id);
-        /* what a session-bound peer is still owed, a queued message or an open ask to it or
-        from it, stays behind for that session, drainer or not: freed, the name would hand
-        it to the next session that takes it. A peer with no known session has nobody to
-        hand it to, so its backlog is dropped and its asks are closed below */
-        let holds_backlog = hub.inbox.count(id) > 0 || has_open_ask(hub.asks.values(), id);
-        if holds_backlog && !session.is_empty() {
+        /* what a session-bound peer is still owed, a queued message, an open ask to it or
+        from it or a queued job of its own, stays behind for that session, drainer or not:
+        freed, the name would hand it to the next session that takes it. A peer with no known
+        session has nobody to hand it to, so its backlog is dropped and its asks are closed
+        below */
+        if waited_for(hub, id) && !session.is_empty() {
             /* an owed record is persisted with the recv_known row, drainer or not */
             hub.recv_known.insert(id.clone());
             hub.owed.entry(id.clone()).or_insert(Owed {
@@ -3081,8 +3090,18 @@ fn sender_id(hub: &Hub, from: Option<&str>) -> Option<String> {
         .map(|name| resolve(hub, name).map_or(name.to_string(), |peer| peer.peer_id.clone()))
 }
 
+fn waited_for(hub: &Hub, id: &str) -> bool {
+    hub.inbox.count(id) > 0
+        || has_open_ask(hub.asks.values(), id)
+        || has_queued_job(hub.jobs.values(), id)
+}
+
 fn has_open_ask<'a>(mut asks: impl Iterator<Item = &'a Ask>, peer_id: &str) -> bool {
     asks.any(|ask| ask.open && (ask.to_peer_id == peer_id || ask.from_peer == peer_id))
+}
+
+fn has_queued_job<'a>(mut jobs: impl Iterator<Item = &'a Job>, peer_id: &str) -> bool {
+    jobs.any(|job| job.dispatch && job.state == "queued" && job.from_peer == peer_id)
 }
 
 fn probe_peers(hub: &mut Hub) -> Result<(), (StatusCode, Json<Value>)> {

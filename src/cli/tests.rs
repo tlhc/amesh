@@ -1451,6 +1451,29 @@ fn app_retry_wakes_the_beat_only_for_a_retry_still_ahead() {
     );
 }
 
+/* between the look at a window's drainers and the stop, another may have taken the slot */
+#[test]
+fn only_the_drainer_that_was_seen_is_stopped() {
+    let dir = std::env::temp_dir().join(format!("amesh-stop-{}", uuid::Uuid::new_v4()));
+    let slot = drainer::Slot::new(&dir, "worker");
+    let running = slot.lock(true).unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let record = |token| json!({"port": port, "token": token, "inbox": "window"});
+    let owner = |token| serde_json::from_value::<drainer::Owner>(record(token)).unwrap();
+    let file = format!("drainers/{:x}.owner", Sha256::digest("worker"));
+    fs::write(dir.join(file), record("now").to_string()).unwrap();
+
+    let mut asked = [0; 8];
+    slot.stop(&owner("before"));
+    assert!(socket.recv(&mut asked).is_err(), "another one was stopped");
+    slot.stop(&owner("now"));
+    assert_eq!(socket.recv(&mut asked).unwrap(), 3);
+    drop(running);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_spawned_drainer_is_told_which_process_spawned_it() {
     let command = drainer_command(Path::new("amesh"), "worker", Backend::Codex);

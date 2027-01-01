@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -84,6 +84,25 @@ impl Slot {
 
     pub(super) fn owner(&self) -> Option<Owner> {
         serde_json::from_slice(&fs::read(self.0.with_extension("owner")).ok()?).ok()
+    }
+
+    /* A drainer writes its record as it starts. */
+    pub(super) fn started(&self) -> Option<SystemTime> {
+        let record = fs::metadata(self.0.with_extension("owner")).ok()?;
+        record.modified().ok()
+    }
+
+    /* Stops the drainer that wrote this record, never one that took the slot since, and gives it
+    a second to let go. */
+    pub(super) fn stop(&self, owner: &Owner) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline
+            && self.lock(false).is_err()
+            && self.owner().as_ref() == Some(owner)
+        {
+            let _ = owner.request_stop();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

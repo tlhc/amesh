@@ -881,6 +881,11 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn resolve_registered_peer(derived: &str, cwd: &Path, backend: &str) -> String {
+    if backend == Backend::ClaudeCode.as_str() {
+        if let Some((_, id, _)) = window_drainers().pop() {
+            return id;
+        }
+    }
     let Ok(peers) = request("GET", "/peers", None) else {
         return derived.into();
     };
@@ -5130,6 +5135,30 @@ fn legacy_drainer_socket(peer_id: &str) -> Option<String> {
     )
 }
 
+/* the running drainers that feed the inbox of this Claude window, with their peers. The last one
+started is the one of the session that the window shows */
+fn window_drainers() -> Vec<(SystemTime, String, drainer::Owner)> {
+    let Some(inbox) = claude_inbox_socket() else {
+        return Vec::new();
+    };
+    let dir = drainer_dir(&state_file());
+    let files = fs::read_dir(&dir).into_iter().flatten().flatten();
+    let mut found: Vec<_> = files
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let peer = runtime_file_peer(file.to_str()?)?;
+            let slot = drainer::Slot::new(&dir, peer);
+            let owner = slot.owner()?;
+            let feeds = owner.inbox.as_ref() == Some(&inbox) && slot.lock(false).is_err();
+            feeds.then_some((slot.started()?, peer.to_string(), owner))
+        })
+        .collect();
+    found.sort_by_key(|(started, ..)| *started);
+    /* a drainer has a log and a stamp */
+    found.dedup_by(|a, b| a.1 == b.1);
+    found
+}
+
 fn claude_inbox_path(socket: &str) -> &Path {
     Path::new(socket.strip_prefix("uds:").unwrap_or(socket))
 }
@@ -5654,10 +5683,19 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     let path = crate::sys::unprefixed(path);
     let path = crate::sys::path_text(&path, "cwd")?;
     let claude = backend == Backend::ClaudeCode;
+    /* /clear, /resume and /branch put another session into a Claude window, and its MCP servers
+    are not told: they speak as the peer whose drainer feeds the window. A first start or a stop
+    brings no other session, and can come late */
+    let window = if claude && payload["source"] != "startup" {
+        window_drainers()
+    } else {
+        Vec::new()
+    };
     /* pi and OpenCode run the session hook at a reconnect too, which starts no session */
     let mut body = json!({
         "path": path, "backend": backend.as_str(), "circle": circle, "session_id": session,
         "session_start": claude && event == "SessionStart",
+        "window_peer": window.last().map(|(_, id, _)| id).filter(|_| event != "Stop"),
         /* a subagent's hook names the subagent's model */
         "model": payload["model"].as_str().filter(|_| payload["agent_id"].is_null())
     });
@@ -5686,6 +5724,14 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
             remember_activity(session, &activity, false);
         }
         body["activity"] = activity;
+    }
+    /* a Notification can come late, about a session its window no longer shows: while a drainer
+    runs it only reports */
+    if event == "Notification" && !window.is_empty() {
+        let mut report = body["activity"].take();
+        report["session_id"] = json!(session);
+        let _ = request("POST", "/activity", Some(report));
+        return Ok(());
     }
     if let Some(id) = claimed_peer_id(&args) {
         body["peer_id"] = json!(id.clone());
@@ -5749,6 +5795,16 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
         .as_str()
         .ok_or("register missing peer_id")?
         .to_string();
+    /* a late stop, when the window shows another session already: what waits for this one stays */
+    if event == "Stop" && window.last().is_some_and(|(_, id, _)| *id != peer_id) {
+        report_activity(session, "idle", backend, "stop", false);
+        return Ok(());
+    }
+    /* from now on, what comes for a session that left the window waits for it */
+    let dir = drainer_dir(&state_file());
+    for (_, id, owner) in window.iter().filter(|(_, id, _)| *id != peer_id) {
+        drainer::Slot::new(&dir, id).stop(owner);
+    }
     let circle = registered["circle"]
         .as_str()
         .map(str::to_string)
@@ -5937,7 +5993,18 @@ fn hook(raw: &[String], native: Option<&NativeArg>) -> Result<()> {
     settled is gone from the queue when the drainer attaches and replays it, so the host is not
     handed it a second time. One already attached kept the hook off its records all along */
     if claude && (event == "SessionStart" || event == "UserPromptSubmit") {
-        let _ = spawn_peer_ws(&peer_id, backend);
+        let slot = drainer::Slot::new(&dir, &peer_id);
+        let before = slot.owner();
+        if let Some(mut child) = spawn_peer_ws(&peer_id, backend) {
+            /* until it has written its record, the tools speak as another session */
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline
+                && slot.owner() == before
+                && child.try_wait().is_ok_and(|ended| ended.is_none())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     Ok(())
 }

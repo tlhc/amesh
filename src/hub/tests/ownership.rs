@@ -131,17 +131,17 @@ fn another_session_cannot_take_a_name_with_a_waiting_backlog() {
     let mut hub = owed_hub(&path, "S1");
     refresh_peers(&mut hub);
     assert_eq!(
-        allocate_peer_id(&hub, "/tmp", "pi", "S2", None),
+        allocate_peer_id(&hub, "/tmp", "pi", "S2", None, None),
         "tmp-pi-2",
         "a newcomer in the same folder must not inherit the name and its backlog"
     );
     assert_eq!(
-        allocate_peer_id(&hub, "/tmp", "pi", "", None),
+        allocate_peer_id(&hub, "/tmp", "pi", "", None, None),
         "tmp-pi-2",
         "nor may a sessionless newcomer"
     );
     assert_eq!(
-        allocate_peer_id(&hub, "/tmp", "pi", "S1", None),
+        allocate_peer_id(&hub, "/tmp", "pi", "S1", None, None),
         "tmp-pi",
         "the owner gets its name back"
     );
@@ -208,6 +208,35 @@ async fn an_open_ask_keeps_the_pruned_name_owed_across_a_restart() {
     let reopened = Hub::open(Path::new(&path)).unwrap();
     assert_eq!(reopened.owed["tmp-codex"].owner, "A");
     let _ = fs::remove_file(&path);
+}
+
+/* the answer to a job that has not gone out yet will come to the name that created it */
+#[tokio::test]
+async fn a_queued_job_keeps_the_name_of_its_creator() {
+    let (app, hub, _state) = test_app_with_hub();
+    let name = "tmp-claude-code";
+    let in_the_window = |session: &str| {
+        let row = json!({"path": "/tmp", "backend": "claude-code", "circle": "c",
+            "session_id": session, "window_peer": name});
+        json_req(app.clone(), "POST", "/peers", row)
+    };
+    assert_eq!(in_the_window("A").await.1["peer_id"], name);
+    assert_eq!(in_the_window("B").await.1["peer_id"], name);
+    let worker = json!({"name": "worker", "peer_id": "worker", "backend": "pi", "circle": "c"});
+    let _ = json_req(app.clone(), "POST", "/peers", worker).await;
+    let first = json!({"title": "first", "from_peer": "worker"});
+    let (_, first) = json_req(app.clone(), "POST", "/jobs", first).await;
+    let job = json!({"title": "later", "from_peer": name, "assigned_peer": "worker",
+        "depends_on": [first["job_id"]]});
+    let (_, job) = json_req(app.clone(), "POST", "/jobs", job).await;
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(in_the_window("C").await.1["peer_id"], "tmp-claude-code-2");
+
+    hub.lock().await.peers.get_mut(name).unwrap().last_seen = 1;
+    let _ = json_req(app.clone(), "GET", "/peers", json!({})).await;
+    let path = hub.lock().await.db.path().unwrap().to_string();
+    let reopened = Hub::open(Path::new(&path)).unwrap();
+    assert_eq!(reopened.owed[name].owner, "B");
 }
 
 #[tokio::test]
@@ -428,7 +457,7 @@ async fn ownership_failed_claim_keeps_the_reservation_after_restart() {
     assert!(pending["inbox"].as_array().unwrap().is_empty(), "{pending}");
     let reopened = Hub::open(Path::new(&path)).unwrap();
     assert_eq!(
-        allocate_peer_id(&reopened, "/tmp", "codex", "B", None),
+        allocate_peer_id(&reopened, "/tmp", "codex", "B", None, None),
         "tmp-codex-2"
     );
     assert_eq!(

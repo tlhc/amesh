@@ -2513,6 +2513,148 @@ fn claude_mcp_keeps_two_sessions_in_one_folder_apart() {
     );
 }
 
+/* /clear, /resume and /branch put another session into a Claude window, while its MCP servers keep
+the first one in their environment. The window stays one peer, and what is sent to it can be
+answered. A session that has a name, or that something waits for, keeps it */
+#[test]
+fn a_claude_window_is_one_peer_whatever_session_it_shows() {
+    let mut sandbox = Sandbox::new();
+    sandbox.start();
+    let socket = claude_socket_path(&sandbox);
+    let inbox = live_inbox(&socket);
+    let window = [
+        ("AMESH_BACKEND", "claude-code"),
+        ("CLAUDE_CODE_SESSION_ID", "first"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", socket.to_str().unwrap()),
+    ];
+    let files = ["hook-in", "hook-out"].map(|name| sandbox.root.join(name));
+    let hook = |event: &str, mut input: Value| {
+        input["cwd"] = json!(sandbox.root);
+        fs::write(&files[0], input.to_string()).unwrap();
+        let mut hook = sandbox.command();
+        hook.args(["hook", event]).envs(window);
+        hook.stdin(fs::File::open(&files[0]).unwrap());
+        hook.stdout(fs::File::create(&files[1]).unwrap());
+        assert!(hook.status().unwrap().success(), "{event}");
+        fs::read_to_string(&files[1]).unwrap()
+    };
+    /* one MCP server runs all along, so that a call can come right after a hook has ended */
+    let mut server = sandbox.command();
+    let mut server = server.arg("mcp").envs(window).spawn().unwrap();
+    let calls = server.stdin.take().unwrap();
+    let stdout = BufReader::new(server.stdout.take().unwrap());
+    let _server = KillChild(Some(server));
+    let (tx, replies) = std::sync::mpsc::channel();
+    std::thread::spawn(move || stdout.lines().try_for_each(|line| tx.send(line)));
+    let tool = |name: &str, arguments: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}});
+        writeln!(&calls, "{call}").unwrap();
+        let reply = replies.recv_timeout(STUCK).unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    /* the tools speak under the name a start hook told as soon as it ends */
+    let named = |told: &str| {
+        let name = told.split("you are ").nth(1).expect(told);
+        let name = name.split(' ').next().unwrap().trim_end_matches('.');
+        assert_eq!(tool("amesh_whoami", json!({})), name);
+        name.to_string()
+    };
+    let told = |session: &str, source: &str| {
+        hook("session", json!({"session_id": session, "source": source}))
+    };
+    let start = |session: &str, source: &str| named(&told(session, source));
+    /* an ask that reaches the inbox starts a turn of the session the window shows */
+    let turn = |session: &str, name: &str| {
+        let ask = ["peer", "ask", name, session, "--from-peer", "asker"];
+        let ask = sandbox.json(&ask, None);
+        let cid = ask["correlation_id"].as_str().unwrap().to_string();
+        let deadline = Instant::now() + STUCK;
+        let mut line = String::new();
+        while !line.contains(&cid) {
+            assert!(Instant::now() < deadline, "{session}: no ask came");
+            match inbox.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    line.clear();
+                    BufReader::new(stream).read_line(&mut line).unwrap();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        hook("prompt", json!({"session_id": session, "prompt": line}));
+        cid
+    };
+    let answer = |cid: &str| {
+        let ack = json!({"correlation_id": cid, "message": "done"});
+        tool("amesh_ack", ack);
+    };
+    let left = |peers: &[&String]| {
+        let deadline = Instant::now() + STUCK;
+        while peers.iter().any(|peer| peer_is_online(&sandbox, peer)) {
+            assert!(
+                Instant::now() < deadline,
+                "the window still feeds {peers:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    claude_hook(&sandbox, "session", "other", &sandbox.root, None);
+    sandbox.json(&["peer", "register", "--name", "asker"], None);
+
+    let mine = start("first", "startup");
+    answer(&turn("first", &mine));
+    for (session, source) in [("second", "clear"), ("third", "resume"), ("fourth", "fork")] {
+        assert_eq!(start(session, source), mine, "{source}");
+        /* hooks about a session that has left the window change nothing */
+        hook(
+            "notification",
+            json!({"session_id": "first", "notification_type": "idle_prompt"}),
+        );
+        hook("stop", json!({"session_id": "first"}));
+        answer(&turn(session, &mine));
+    }
+
+    /* what comes for a session that left is kept for it before the hook prints, here to nobody */
+    let open = turn("fourth", &mine);
+    let (reader, unread) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut silent = sandbox.command();
+    silent.args(["hook", "session"]).envs(window).stdout(unread);
+    let mut silent = silent.spawn().unwrap();
+    let input = json!({"session_id": "fifth", "source": "clear", "cwd": sandbox.root});
+    write!(silent.stdin.take().unwrap(), "{input}").unwrap();
+    assert!(!silent.wait().unwrap().success());
+    left(&[&mine]);
+    let next = start("fifth", "clear");
+    assert_ne!(next, mine, "an ask waits for the fourth session");
+    answer(&turn("fifth", &next));
+    /* and a stop that comes late does not take it */
+    sandbox.json(&["peer", "notify", &mine, "meanwhile"], None);
+    assert_eq!(hook("stop", json!({"session_id": "fourth"})), "");
+    let activity = &snapshot_row(&sandbox, &mine)["activity"]["state"];
+    assert_eq!(activity, "idle", "its turn has ended all the same");
+    let back = told("fourth", "resume");
+    assert!(back.contains("meanwhile"), "{back}");
+    assert_eq!(named(&back), mine);
+    /* a start hook that comes late adds a drainer, until the next prompt */
+    let late = start("late", "startup");
+    wait_for_push(&sandbox, &late);
+    answer(&turn("fourth", &mine));
+    answer(&open);
+
+    let folder = sandbox.root.file_name().unwrap().to_string_lossy();
+    let other = format!("{folder}-claude-code");
+    assert_eq!(start("other", "resume"), other);
+    answer(&turn("other", &other));
+    left(&[&mine, &next, &late]);
+}
+
 #[test]
 fn mcp_wait_honors_timeout_seconds_past_five() {
     let mut sandbox = Sandbox::new();
