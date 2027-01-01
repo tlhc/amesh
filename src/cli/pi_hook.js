@@ -742,6 +742,7 @@ export default function AmeshHooks(pi) {
       pendingSeen = false;
       landedAsk = false;
       wholePending = [];
+      failure = null;
     }
     return session;
   }
@@ -1246,6 +1247,8 @@ export default function AmeshHooks(pi) {
       reports it again: work while pi runs, idle once the idle check finds pi idle */
       const use = lastCtx;
       if (body.type === "connected" && use) {
+        /* the start failed before its primer, and no message goes out until the primer has */
+        if (!intro) void SessionStart({}, use);
         CancelIdle();
         if (use.isIdle?.() === false) {
           settling = settling.then(() => Invoke("work", use)).then(
@@ -1372,65 +1375,11 @@ export default function AmeshHooks(pi) {
         cross_circle: !!params.cross_circle,
       }, 5000)),
     );
-    for (const name of [
-      "job_create",
-      "job_list",
-      "job_status",
-      "job_update",
-      "job_cancel",
-      "job_delete",
-      "schedule_create",
-      "schedule_list",
-      "schedule_delete",
-      "ask_many",
-      "wait",
-      "list_peers",
-      "events",
-      "broadcast",
-    ]) {
-      tool(name);
+    /* the rest of the hub's catalogue takes the hub's own route */
+    for (const fullName of definitions.keys()) {
+      const name = fullName.slice("amesh_".length);
+      if (!["whoami", "ask", "ack", "notify_peer"].includes(name)) tool(name);
     }
-    tool(
-      "knowledge_publish",
-      (params) => {
-        /* inline values keep a title or a body that starts with "--" out of the flag parser */
-        const args = [
-          "knowledge", "publish",
-          `--title=${params.title}`,
-          `--body=${params.body}`,
-          `--applies-to=${params.applies_to}`,
-          `--evidence=${params.evidence}`,
-        ];
-        if (params.ttl_seconds !== undefined) args.push(`--ttl-seconds=${params.ttl_seconds}`);
-        if (params.replaces !== undefined) args.push(`--replaces=${params.replaces}`);
-        args.push(...FromPeer());
-        return Cli(args);
-      },
-    );
-    tool(
-      "knowledge_search",
-      (params) => {
-        /* the query goes after "--" so a term that looks like a flag still reaches the hub */
-        const args = ["knowledge", "search"];
-        if (params.limit !== undefined) args.push("--limit", String(params.limit));
-        args.push(...FromPeer(), "--", params.query);
-        return Cli(args);
-      },
-    );
-    tool(
-      "knowledge_get",
-      (params) => Cli(["knowledge", "get", params.id, ...FromPeer()]),
-    );
-    tool(
-      "knowledge_revoke",
-      (params) => Cli(["knowledge", "revoke", params.id, `--reason=${params.reason}`, ...FromPeer()]),
-    );
-    tool(
-      "knowledge_delete",
-      (params) => Cli(["knowledge", "delete", params.id, ...FromPeer()]),
-    );
-    tool("watch");
-    tool("job_history");
   }
 
   let retry;
@@ -1566,6 +1515,9 @@ export default function AmeshHooks(pi) {
   let settling = Promise.resolve();
   let lastCtx = null;
   let idleCheck = null;
+  /* what an idle pi reports once its provider's error ended the last run: by then pi has repeated
+  the request itself, and the next good answer clears it. The source is the hub's FAILED_TURN */
+  let failure = null;
   const CancelIdle = () => {
     clearTimeout(idleCheck);
     idleCheck = null;
@@ -1585,7 +1537,9 @@ export default function AmeshHooks(pi) {
         CheckIdle(ctx, tries - 1);
         return;
       }
-      settling = Invoke("idle", ctx).then(
+      settling = (failure
+        ? PostHub("/activity", { session_id: localSession, ...failure }, 1000)
+        : Invoke("idle", ctx)).then(
         () => {},
         (error) => console.error(`[amesh] ${error.message}`),
       );
@@ -1601,6 +1555,7 @@ export default function AmeshHooks(pi) {
     }
     await PostHub("/activity", {
       session_id: localSession, state: idle ? "idle" : "work", source: "pi-check", check: true,
+      ...(idle && failure),
     }, 1000);
   }
 
@@ -1927,7 +1882,11 @@ export default function AmeshHooks(pi) {
   });
 
   /* the appended entry follows this event, so the check runs one tick later */
-  pi.on("message_end", (_event, ctx) => {
+  pi.on("message_end", ({ message }, ctx) => {
+    if (message?.role === "assistant") {
+      failure = message.stopReason === "error"
+        ? { state: "wait", source: "claude-code-failure", reason: message.errorMessage } : null;
+    }
     if (ctx) {
       lastCtx = ctx;
     }

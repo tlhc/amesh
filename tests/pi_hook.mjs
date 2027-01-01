@@ -136,7 +136,6 @@ try {
 const handlers = new Map();
 const messages = [];
 const userMsgs = [];
-const tools = [];
 const schemas = {};
 const defs = {};
 let failSend = false;
@@ -150,67 +149,8 @@ AmeshHooks({
     }
     userMsgs.push({ content, options });
   },
-  registerTool(def) { tools.push(def.name); schemas[def.name] = def.parameters; defs[def.name] = def; },
+  registerTool(def) { schemas[def.name] = def.parameters; defs[def.name] = def; },
 });
-/* the four knowledge tools register last: the original eighteen keep their order, so a
-runtime that presents tools in registration order does not reshuffle what existed */
-const registrationOrder = [...tools];
-assert.deepEqual(registrationOrder.slice(0, 18), [
-  "amesh_whoami",
-  "amesh_ask",
-  "amesh_ack",
-  "amesh_notify_peer",
-  "amesh_job_create",
-  "amesh_job_list",
-  "amesh_job_status",
-  "amesh_job_update",
-  "amesh_job_cancel",
-  "amesh_job_delete",
-  "amesh_schedule_create",
-  "amesh_schedule_list",
-  "amesh_schedule_delete",
-  "amesh_ask_many",
-  "amesh_wait",
-  "amesh_list_peers",
-  "amesh_events",
-  "amesh_broadcast",
-]);
-assert.deepEqual(registrationOrder.slice(18), [
-  "amesh_knowledge_publish",
-  "amesh_knowledge_search",
-  "amesh_knowledge_get",
-  "amesh_knowledge_revoke",
-  "amesh_knowledge_delete",
-  "amesh_watch",
-  "amesh_job_history",
-]);
-assert.deepEqual(tools.sort(), [
-  "amesh_ack",
-  "amesh_ask",
-  "amesh_ask_many",
-  "amesh_broadcast",
-  "amesh_events",
-  "amesh_job_cancel",
-  "amesh_job_create",
-  "amesh_job_delete",
-  "amesh_job_history",
-  "amesh_job_list",
-  "amesh_job_status",
-  "amesh_job_update",
-  "amesh_knowledge_delete",
-  "amesh_knowledge_get",
-  "amesh_knowledge_publish",
-  "amesh_knowledge_revoke",
-  "amesh_knowledge_search",
-  "amesh_list_peers",
-  "amesh_notify_peer",
-  "amesh_schedule_create",
-  "amesh_schedule_delete",
-  "amesh_schedule_list",
-  "amesh_wait",
-  "amesh_watch",
-  "amesh_whoami",
-]);
 assert.equal(schemas.amesh_ask.properties.query.type, "string");
 assert.equal(schemas.amesh_ask.properties.text, undefined);
 assert.equal(schemas.amesh_schedule_create.properties.text.type, "string");
@@ -603,9 +543,8 @@ await test("knowledge tools round-trip against the daemon", async () => {
   assert.equal(published.knowledge.status, "active");
   assert.equal(published.knowledge.publisher_peer, peerId);
   assert.equal(published.knowledge.title, "pi tool round trip");
-  assert.equal(published.knowledge.body, "the four knowledge tools reach the hub");
+  assert.equal(published.knowledge.body, undefined, "a publish does not repeat what pi just sent");
   assert.equal(published.knowledge.applies_to, "tests/pi_hook.mjs");
-  assert.equal(published.knowledge.evidence, "node harness against a running daemon");
   const found = await call("amesh_knowledge_search", { query: "round trip" });
   assert.equal(found.items[0].id, id, JSON.stringify(found));
   assert.equal(found.items[0].status, "active");
@@ -626,11 +565,11 @@ await test("knowledge tools round-trip against the daemon", async () => {
   const bad = await defs.amesh_knowledge_search.execute("too-many-words", {
     query: "one two three four five six seven eight nine",
   }).then(() => null, (error) => error);
-  assert.match(String(bad), /8 words/, "a rejected query is an error, never an empty list");
+  assert.match(String(bad), /8 terms/, "a rejected query is an error, never an empty list");
   /* a query that looks like a flag must reach the hub as a term instead of being parsed */
   const flagged = await call("amesh_knowledge_search", { query: "--timeout" });
   assert.ok(Array.isArray(flagged.items), JSON.stringify(flagged));
-  /* a body that starts with -- travels inline, so the value is not taken for a flag either */
+  /* and so must a body that starts with -- */
   const dashed = await call("amesh_knowledge_publish", {
     title: "dash body",
     body: "-- keep\nnotes",
@@ -638,7 +577,8 @@ await test("knowledge tools round-trip against the daemon", async () => {
     evidence: "node harness against a running daemon",
   });
   assert.equal(dashed.ok, true, JSON.stringify(dashed));
-  assert.equal(dashed.knowledge.body, "-- keep\nnotes");
+  const kept = await call("amesh_knowledge_get", { id: dashed.knowledge.id });
+  assert.equal(kept.knowledge.body, "-- keep\nnotes");
 });
 await handlers.get("before_agent_start")({}, context);
 assert.equal(messages.length, 1);
@@ -700,7 +640,7 @@ await test("a settled agent reports idle when pi still says so a second later", 
     const Hooks = Tracked((await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`)).default);
     const on = new Map();
     Hooks({ on(event, handler) { on.set(event, handler); }, sendMessage() {}, sendUserMessage() {}, registerTool() {} });
-    const call = (event, ctx = context) => on.get(event)({}, ctx);
+    const call = (event, ctx = context, body = {}) => on.get(event)(body, ctx);
     instances.push(call);
     return call;
   };
@@ -734,6 +674,12 @@ await test("a settled agent reports idle when pi still says so a second later", 
   await live("agent_end");
   await live("agent_settled", done);
   assert.equal(await reaches("idle"), "idle", "idle once pi says so, however starts and ends paired");
+  for (const [stopReason, state] of [["error", "wait"], ["stop", "idle"]]) {
+    await live("before_agent_start");
+    await live("message_end", done, { message: { role: "assistant", stopReason, errorMessage: "403" } });
+    await live("agent_settled", done);
+    assert.equal(await reaches(state), state, `a run whose last answer was ${stopReason}`);
+  }
 
   /* measured on pi: its run flag is already down at agent_settled and a queued prompt starts
   a run right after, so isIdle() alone reads idle mid-work */
@@ -1488,14 +1434,20 @@ await test("HTTP Inbox delivers ack replies with their correlation ID", async ()
   }
 });
 
-for (const fault of ["context-lookup", "primer-write"]) {
-  await test(`startup retains Inbox through ${fault} failure and retries`, async () => {
+for (const fault of ["session-hook", "context-lookup", "primer-write"]) {
+  await test(`startup retains Inbox through ${fault} failure and retries once connected`, async () => {
     const state = InboxSession();
     const manager = state.ctx.sessionManager;
     const originalBuild = manager.buildContextEntries;
     if (fault === "context-lookup") manager.buildContextEntries = () => { throw new Error("context-lookup-fault"); };
     SendInbox(state, "notify", "retained-http-inbox");
-    const instance = InboxInstance(state, fault === "primer-write");
+    const failed = JSON.stringify(`${cwd}/session-hook-failed`);
+    const flaky = WriteExecutable(`${cwd}/flaky-hook-amesh`,
+      `#!/bin/sh\n[ "$2" = session ] && mkdir ${failed} 2>/dev/null && exit 1\nexec ${JSON.stringify(executable)} "$@"\n`,
+      NativeForward(`if (args[1] === "session" && !fs.existsSync(${failed})) { fs.mkdirSync(${failed}); process.exit(1); }`));
+    const instance = fault === "session-hook"
+      ? await PinnedInbox(state, source.split(JSON.stringify(executable)).join(JSON.stringify(flaky)))
+      : InboxInstance(state, fault === "primer-write");
     try {
       await instance.handlers.get("session_start")({}, state.ctx);
       assert.equal(instance.primers.length, 0);
@@ -1507,7 +1459,8 @@ for (const fault of ["context-lookup", "primer-write"]) {
       fire(instance.sockets[0], { id: "early-ws", type: "notify", text: "retained-ws-inbox", from_peer: peerId });
       assert.equal(instance.users.length, 0, "WebSocket must also wait for the primer");
       manager.buildContextEntries = originalBuild;
-      await instance.handlers.get("session_start")({}, state.ctx);
+      fire(instance.sockets[0], { type: "connected", session_id: manager.getSessionId() });
+      await waitCount(instance.users, 1);
       assert.deepEqual(instance.order, ["primer", "user"]);
       assert.equal(instance.primers[0].content, state.primer);
       assert.match(instance.users[0].content, /retained-http-inbox/);
@@ -1608,7 +1561,7 @@ await test("every beat says pi's state again, so a lost report is made good", as
   let idle = false;
   let waiting = false;
   const ctx = { ...state.ctx, isIdle: () => idle, hasPendingMessages: () => waiting };
-  const session = state.ctx.sessionManager.getSessionId();
+  let session = state.ctx.sessionManager.getSessionId();
   const said = [];
   const { request } = http;
   t.mock.method(http, "request", (options, done) => {
@@ -1639,6 +1592,25 @@ await test("every beat says pi's state again, so a lost report is made good", as
     await instance.handlers.get("session_start")({}, ctx);
     await waitCount(instance.sockets, 2);
     assert.deepEqual(beat(), check("idle"), "a socket that is still closing leaves no beat behind");
+    const reason = "403 Consumer is forbidden.";
+    const answer = (stopReason) => instance.handlers.get("message_end")(
+      { message: { role: "assistant", stopReason, errorMessage: stopReason === "error" ? reason : undefined } }, ctx);
+    answer("error");
+    idle = false;
+    assert.deepEqual(beat(), check("work"), "pi repeats the request by itself");
+    idle = true;
+    const [refused] = check("wait");
+    assert.deepEqual(beat(), [{ ...refused, source: "claude-code-failure", reason }], "pi gave up");
+    await instance.handlers.get("message_end")({ message: { role: "user" } }, ctx);
+    assert.equal(beat()[0].state, "wait", "only an answer ends it");
+    answer("toolUse");
+    assert.deepEqual(beat(), check("idle"), "a good answer ends it");
+    answer("error");
+    ctx.sessionManager = InboxSession().ctx.sessionManager;
+    session = ctx.sessionManager.getSessionId();
+    await instance.handlers.get("session_start")({ reason: "new" }, ctx);
+    await waitCount(instance.sockets, 3);
+    assert.deepEqual(beat(), check("idle"), "a new session starts without it");
     await instance.handlers.get("agent_settled")({}, ctx);
     assert.deepEqual(beat(), [], "the idle check under way speaks for itself");
     ctx.isIdle = () => { throw new Error("a stale context throws"); };

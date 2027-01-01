@@ -2485,7 +2485,7 @@ const ACTIVITY_STATES: [&str; 3] = ["work", "idle", "wait"];
 /* a check yields to another state reported this recently: a turn that has just reported
 work may not have started when its thread is read */
 const CHECK_GRACE_SECS: u64 = 15;
-/* the source of a Claude session's wait after its quota, its login or the like ended a turn */
+/* the source of the wait after a quota, a login or the like ended a Claude or pi turn */
 pub(crate) const FAILED_TURN: &str = "claude-code-failure";
 
 fn check_activity(report: &ActivityReport) -> Result<(), (StatusCode, Json<Value>)> {
@@ -4243,7 +4243,7 @@ fn deadline_state(hub: &Hub, ask: &Ask, now: u64) -> String {
 
 /* Watched asks move here, once a second. Each actionable state of an open ask reaches its
 asker once: idle without an ack (the recipient is nudged once as well), a turn its quota or
-login ended, offline, gone, and the deadline, which also ends the watch and is pushed instead
+the like ended, offline, gone, and the deadline, which also ends the watch and is pushed instead
 of them, carrying the state it finds so a re-armed watch starts from it. A closed ask takes its
 watch with it. */
 fn advance_asks(hub: &mut Hub, now: u64) {
@@ -6955,7 +6955,7 @@ pub(crate) fn mcp_tools() -> Vec<Value> {
         },
         {
             let mut t = obj(
-                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), cannot go on because of its quota or login, goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then keep working without polling and end the turn only when waiting is all that remains. amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
+                "Register pushes for an ask and return at once; only the asker can register it. The hub sends you a peer-message once each when the recipient sits idle without acking (it nudges the recipient once), cannot go on because of its quota, login or the like, goes offline, leaves the hub, or when deadline_seconds pass with the ask still open (default 1200, at most 86400; the deadline ends the watch). The ack itself is pushed anyway. amesh_ask and job_create arm it by default; call this to re-arm or to register late, then keep working without polling and end the turn only when waiting is all that remains. amesh_wait is the blocking alternative. Re-registering while the watch is alive moves the deadline and never repeats an already-pushed event; after the deadline a new registration starts a fresh cycle. An ask-many batch id is not an ask; watch its child correlation_ids.",
                 json!({
                     "correlation_id": {"type": "string"},
                     "deadline_seconds": {"type": "integer"}

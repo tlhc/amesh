@@ -131,7 +131,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 
 ## Activity
 
-- A runtime reports what it is doing: `work`, `idle`, or `wait` (a permission prompt, or a Claude turn its quota or login ended). The hub keeps it in memory only; after a restart every peer is unknown until it reports again.
+- A runtime reports what it is doing: `work`, `idle`, or `wait` (a permission prompt, or a Claude Code or pi turn that its quota, its login or the like ended). The hub keeps it in memory only; after a restart every peer is unknown until it reports again.
 - `POST /activity` takes `{"session_id", "state", "source"?, "reason"?}` and finds the peer by its session; a `peer_id` names the peer directly.
   - A report from a session that is not the peer's current one gets 409; an unknown peer 404; any other state 400.
   - A repeated state keeps its `since`; `reason` and `source` are cut to 120 and 32 characters and lose control characters.
@@ -141,7 +141,7 @@ A legacy `state.json` is imported only into an empty SQLite state. The database 
 - The hooks report:
   - Claude Code: `UserPromptSubmit` work; `Notification` `permission_prompt` wait with its message, `idle_prompt` idle; `PostToolUse` (async, so Claude never waits for it) work; `Stop` idle unless the hook blocks the stop. `StopFailure` wait with Claude's own text, when the quota, the login, the bill or the model is what ended the turn, since the next turn would end the same way; a subagent's failure does not count. It stays until the next prompt or session start: `idle_prompt` and the check below repeat it instead of an idle. A turn that Esc or any other API error ends runs no `Stop`, so every 10 seconds the drainer reads the state Claude keeps in `sessions/<CLAUDE_PID>.json` of its config directory (`CLAUDE_PID` comes with Claude Code 2.1.214) and, if the file names the peer's session, reports `idle` or `shell`, idle with a background command still running, as an idle check.
   - Codex: `UserPromptSubmit` work; `Stop` idle unless the hook blocks it. A failed or interrupted turn runs no `Stop`, so the drainer reads its thread every 10 seconds and reports one that is `idle` or in `systemError` (a turn the server failed) as an idle check. The drainer also starts a turn for the next message on such a thread, as on an idle one.
-  - pi: `before_agent_start` and `agent_start` work. `agent_settled` reports idle a second later if pi's context still says idle with nothing pending, looking again each second while it does not, then every ten seconds after thirty tries; a run that starts meanwhile cancels it. pi clears its run flag just before `agent_settled` and may start a queued prompt right after it, so the settle alone does not mean idle. `agent_end` reports nothing.
+  - pi: `before_agent_start` and `agent_start` work. `agent_settled` reports idle a second later if pi's context still says idle with nothing pending, looking again each second while it does not, then every ten seconds after thirty tries; a run that starts meanwhile cancels it. pi clears its run flag just before `agent_settled` and may start a queued prompt right after it, so the settle alone does not mean idle. `agent_end` reports nothing. A run that its provider's error ended, after pi's own retries, is reported as wait with that error instead of idle, by the settle and by every check until the next good answer.
 
 ## WebSocket
 
