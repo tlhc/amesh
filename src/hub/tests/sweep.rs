@@ -62,19 +62,21 @@ async fn the_sweep_deletes_attachments_past_their_keep_time() {
     };
     /* a keep time of a minute, which the sweep can only have from the config */
     state.inner.lock().await.config.attachment_keep_secs = 60;
-    let (old, young) = (attachments.join("att-old"), attachments.join("att-young"));
-    fs::write(&old, "x").unwrap();
-    fs::write(&young, "x").unwrap();
+    /* an upload is named by 32 hex digits; the folder can be another program's as well */
+    let (old, young) = ("a".repeat(32), "b".repeat(32));
+    let [old, young, foreign] = [&old, &young, "photo.jpg"].map(|name| attachments.join(name));
     let past = std::time::SystemTime::now() - Duration::from_secs(120);
-    fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(past)
-        .unwrap();
+    for path in [&old, &young, &foreign] {
+        fs::write(path, "x").unwrap();
+    }
+    for path in [&old, &foreign] {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(past).unwrap();
+    }
     sweep_runtime_files(&state).await;
     assert!(!old.exists(), "an attachment past its keep time is deleted");
     assert!(young.exists(), "a younger one stays");
+    assert!(foreign.exists(), "a file amesh did not name stays");
     let _ = fs::remove_dir_all(&dir);
 }
 

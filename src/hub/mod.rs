@@ -467,6 +467,11 @@ fn attachments_dir(app: &App) -> PathBuf {
         .join("attachments")
 }
 
+/* an upload's id, which is also its file name: 32 hex digits */
+pub(crate) fn valid_attachment_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 const WAL_LIMIT: i64 = 1 << 20;
 pub(super) const BUSY_MS: u64 = 5000;
 /* auto_vacuum=INCREMENTAL: the file keeps a map of which page refers to which, so free
@@ -4605,9 +4610,8 @@ async fn get_attachment(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     check_auth(&app, &headers)?;
-    /* ids are minted as 32 hex digits; join would follow anything else, an absolute path
-    or a ../, out of the directory */
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    /* join would follow anything but an id, an absolute path or a ../, out of the directory */
+    if !valid_attachment_id(&id) {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "missing"}))));
     }
     let path = attachments_dir(&app).join(&id);

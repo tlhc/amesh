@@ -2303,49 +2303,45 @@ fn codex_hooks_never_take_an_unbound_peer() {
 }
 
 #[test]
-fn mcp_keeper_respawns_after_external_drainer_exits() {
+fn mcp_keeper_replaces_a_drainer_that_ended() {
     let mut sandbox = Sandbox::new();
     sandbox.start();
-    let expected = format!(
-        "{}-codex",
-        sandbox.root.file_name().unwrap().to_string_lossy()
-    );
-    let mut mcp = sandbox
-        .command()
-        .arg("mcp")
-        .env("AMESH_BACKEND", "codex")
-        .spawn()
-        .unwrap();
-    codex_first_call(&mut mcp, Some("T1"));
-    let deadline = Instant::now() + STUCK;
-    while !hook_ws_alive(&expected) {
-        assert!(Instant::now() < deadline, "MCP must start hook ws");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut external = sandbox
-        .command()
-        .args(["hook", "ws", "--peer-id", &expected, "--backend", "codex"])
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    let _ = external.kill();
-    let _ = external.wait();
-    let deadline = Instant::now() + STUCK;
-    let mut back = false;
-    while Instant::now() < deadline {
-        if hook_ws_alive(&expected) {
-            back = true;
-            break;
+    let mut mcp = KillChild(Some(
+        sandbox
+            .command()
+            .arg("mcp")
+            .env("AMESH_BACKEND", "codex")
+            .spawn()
+            .unwrap(),
+    ));
+    codex_first_call(mcp.0.as_mut().unwrap(), Some("T1"));
+    /* a drainer writes down the port and the token it can be stopped with */
+    let drainer_after = |last: &Value| {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let owner = fs::read_dir(sandbox.root.join("drainers"))
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "owner"))
+                .and_then(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+                .filter(|owner: &Value| owner != last);
+            if let Some(owner) = owner {
+                return owner;
+            }
+            assert!(Instant::now() < deadline, "no drainer after {last}");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(mcp.stdin.take());
-    let _ = mcp.kill();
-    let _ = mcp.wait();
-    assert!(
-        back,
-        "keeper must spawn hook ws again after the external drainer exits"
-    );
+    };
+    let first = drainer_after(&Value::Null);
+    let stop = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = first["port"].as_u64().unwrap();
+    stop.send_to(
+        first["token"].as_str().unwrap().as_bytes(),
+        format!("127.0.0.1:{port}"),
+    )
+    .unwrap();
+    drainer_after(&first);
 }
 
 #[test]
@@ -11430,6 +11426,30 @@ fn a_hub_stays_healthy_when_the_marker_cannot_be_written() {
     fs::create_dir(sandbox.root.join("state.db.pid")).unwrap();
     sandbox.start();
     assert!(sandbox.root.join("state.db.pid").is_dir());
+}
+
+/* a hub outlives the terminal or pipe it was started on, and a full disk refuses a log line the
+same way; here nobody reads the pipe from the start */
+#[test]
+fn a_hub_whose_stderr_cannot_be_written_serves_on() {
+    let sandbox = Sandbox::new();
+    let (reader, stderr) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut hub = KillChild(Some(
+        sandbox
+            .command()
+            .arg("serve")
+            .stderr(stderr)
+            .spawn()
+            .unwrap(),
+    ));
+    let deadline = Instant::now() + STUCK;
+    while health_name(&sandbox.bind).as_deref() != Some("amesh") {
+        let ended = hub.0.as_mut().unwrap().try_wait().unwrap();
+        assert!(ended.is_none(), "the hub ended over a log line: {ended:?}");
+        assert!(Instant::now() < deadline, "the hub never answered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

@@ -1,3 +1,14 @@
+/* std's eprintln! panics when stderr cannot be written, because its disk is full or its terminal or
+pipe is gone, and one such panic ends the hub's once-a-second work while the hub still answers. A
+test keeps std's, whose output the harness captures. It must stand above the modules to reach them */
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod backend;
 mod bridge;
 mod cli;

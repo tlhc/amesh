@@ -734,7 +734,8 @@ fn gc_deletes_attachments_older_than_the_days_given() {
             .unwrap();
         path
     };
-    let (old, recent) = (aged("att-old", 2 * 86400), aged("att-recent", 2 * 3600));
+    let old = aged(&"a".repeat(32), 2 * 86400);
+    let recent = aged(&"b".repeat(32), 2 * 3600);
     let args: Vec<String> = [
         "--home",
         &root.display().to_string(),

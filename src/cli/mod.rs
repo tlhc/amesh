@@ -689,13 +689,8 @@ fn keep_drainer(
     stop: &AtomicBool,
     wake_rx: &mpsc::Receiver<()>,
 ) {
-    let poll_secs = env_secs("AMESH_KEEPER_POLL_SECS", 0);
+    let poll = Duration::from_secs(env_secs("AMESH_KEEPER_POLL_SECS", 1));
     while !stop.load(Ordering::Relaxed) {
-        let vacant = ws_child
-            .lock()
-            .ok()
-            .map(|slot| slot.is_none())
-            .unwrap_or(true);
         let need = if let Ok(mut slot) = ws_child.lock() {
             if let Some(child) = slot.as_mut() {
                 if child.try_wait().ok().flatten().is_some() {
@@ -721,14 +716,7 @@ fn keep_drainer(
                 }
             }
         }
-        let idle = if poll_secs > 0 {
-            Duration::from_secs(poll_secs)
-        } else if vacant || need {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(200)
-        };
-        match wake_rx.recv_timeout(idle) {
+        match wake_rx.recv_timeout(poll) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -871,7 +859,7 @@ fn bind_codex_thread(
             return Some(id);
         }
         if !matches!(
-            wake_rx.recv_timeout(Duration::from_millis(200)),
+            wake_rx.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             return None;
@@ -2434,7 +2422,12 @@ pub(crate) fn gc_candidates(
             if let Ok(files) = fs::read_dir(&path) {
                 for file in files.flatten() {
                     let file_path = file.path();
-                    if !file_path.is_file() {
+                    /* AMESH_STATE can lie beside an attachments folder of another program */
+                    let upload = file
+                        .file_name()
+                        .to_str()
+                        .is_some_and(crate::hub::valid_attachment_id);
+                    if !upload || !file_path.is_file() {
                         continue;
                     }
                     let old = file

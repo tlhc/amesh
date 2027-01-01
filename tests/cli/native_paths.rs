@@ -924,50 +924,24 @@ fn gc_accepts_non_utf8_state_name_without_candidates() {
 }
 
 #[test]
-fn gc_ignores_non_utf8_attachment_directory() {
+fn gc_ignores_non_utf8_names_among_the_attachments() {
     let sandbox = Sandbox::new();
     let attachments = sandbox.root.join("attachments");
-    let foreign = byte_path(&attachments, b"foreign-\xff");
-    fs::create_dir_all(&foreign).unwrap();
-    let output = sandbox
-        .command()
-        .args(["gc", "--apply", "false", "--attachments-days", "0"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(foreign.is_dir());
-}
-
-#[test]
-fn gc_rejects_non_utf8_attachment_candidate_before_contact() {
-    let sandbox = Sandbox::new();
-    let attachments = sandbox.root.join("attachments");
-    fs::create_dir_all(&attachments).unwrap();
+    let dir = byte_path(&attachments, b"foreign-\xff");
+    fs::create_dir_all(&dir).unwrap();
     let file = byte_path(&attachments, b"attachment-\xff");
     let handle = fs::File::create(&file).unwrap();
     handle
         .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
         .unwrap();
     drop(handle);
-    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
-    hub.set_nonblocking(true).unwrap();
     let output = sandbox
         .command()
-        .env("AMESH_BIND", hub.local_addr().unwrap().to_string())
         .args(["gc", "--apply", "true", "--attachments-days", "0"])
         .output()
         .unwrap();
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success() && error.contains(&format!("{file:?}")),
-        "{output:?}"
-    );
-    assert!(error.contains("UTF-8"), "{error}");
-    assert!(file.exists());
-    assert_eq!(
-        hub.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(dir.is_dir() && file.is_file());
 }
 
 #[test]
@@ -1174,7 +1148,7 @@ fn codex_mcp_with_non_utf8_git_root_stays_unbound_and_answers() {
         "{stderr}"
     );
     assert!(
-        during >= before && during - before <= 10,
+        during >= before && during - before <= 1,
         "before={before} after={during}; {stderr}"
     );
 }

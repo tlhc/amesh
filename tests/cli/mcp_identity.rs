@@ -700,7 +700,7 @@ fn codex_pinned_mcp_without_a_thread_speaks_for_its_pin_unregistered() {
     let who = mcp.call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "amesh_whoami", "arguments": {}}}));
     assert_eq!(who["result"]["content"][0]["text"], pinned, "{who}");
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(QUIET);
     assert!(!hook_ws_alive(pinned), "a pin with no thread never drains");
     assert_eq!(row_session(&sandbox, pinned), "A", "nor moves the row");
     let asks = sandbox.json(&["peer", "asks", "--peer-id", pinned], None);
