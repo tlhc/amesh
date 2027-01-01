@@ -489,6 +489,33 @@ async fn attachment_get_refuses_a_path_out_of_the_directory() {
     );
 }
 
+/* a browser sends Origin with every websocket handshake and every POST, "null" where it hides the
+page */
+#[tokio::test]
+async fn a_request_from_a_web_page_is_refused_on_every_route() {
+    let (app, _state) = test_app();
+    for (method, uri) in [
+        ("GET", "/ws"),
+        ("GET", "/health"),
+        ("POST", "/notify"),
+        ("POST", "/jobs/none/cancel"),
+    ] {
+        for origin in [Some("https://page.invalid"), Some("null"), None] {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(
+                status == StatusCode::FORBIDDEN,
+                origin.is_some(),
+                "{method} {uri} from {origin:?}: {status}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn attachments_up_to_the_cap_fit_either_upload_route() {
     let (app, _state) = test_app();

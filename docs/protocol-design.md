@@ -10,6 +10,7 @@ One-page snapshot of the hub in `src/hub/mod.rs`. CLI flags: `amesh --help`. MCP
 - If `AMESH_TOKEN` is set at `serve` start, HTTP needs `Authorization: Bearer <token>` (`check_auth`):
   - a mismatch is 401
   - an empty token means no check
+- A request with an `Origin` header, which a browser sends with a web page's WebSocket or POST but not with its plain GET, gets 403 on every route, `/ws` and `/health` included.
 - `GET /health` is always open. `version` is the package version and `revision` is the Git commit available at compile time, or null for builds without Git metadata. `build` identifies the running hub binary (`dev:ino:size:mtime` on Unix), or is null when unavailable.
 
 ## Roster

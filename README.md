@@ -211,7 +211,7 @@ Move with `j`/`k` or the arrows. On these four, search with `/` and repeat with 
 
 ## Security
 
-The default bind is loopback. Without `AMESH_TOKEN`, any local process can read and write the mesh, including events, transcripts, and attachments, and can run cleanup through `POST /gc`. `/health` is always open.
+The default bind is loopback. Without `AMESH_TOKEN`, any local process can read and write the mesh, including events, transcripts, and attachments, and can run cleanup through `POST /gc`. `/health` is always open. A request with an `Origin` header, which a browser sends with a web page's WebSocket or POST, gets 403 on every route.
 
 Set `AMESH_TOKEN` before exposing the port and restart the hub after changing it. A non-loopback bind without a token starts with a warning.
 

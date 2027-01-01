@@ -2442,6 +2442,17 @@ fn router(app: App) -> Router {
         .route("/peers/{name}/mcp/{server}", delete(remove_peer_mcp))
         .route("/ws", get(ws_upgrade))
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        /* a browser names the page behind a socket or a POST in Origin and no client of amesh sends
+        one: a web page must not take an agent's socket, and its messages, nor write to the hub */
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.headers().contains_key(header::ORIGIN) {
+                    let error = json!({"error": "a request with an Origin header is refused"});
+                    return (StatusCode::FORBIDDEN, Json(error)).into_response();
+                }
+                next.run(request).await
+            },
+        ))
         .with_state(app)
 }
 
