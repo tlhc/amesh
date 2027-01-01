@@ -755,6 +755,8 @@ fn bind_codex_peer(
 
 /* before there is a name, a tool call that names its thread in _meta binds it, the probe
 for this process's own thread included, and CODEX_THREAD_ID stands in for a missing _meta.
+The session goes before the thread because the hooks report it: for a sub-agent it is the
+root thread's id, so the sub-agent speaks under that name and is no peer of its own.
 A bind probe is answered here: its own gets the nonce it looks for, which is all an App
 Server without _meta has to go on, and while there is no name any other gets this nonce
 too, so it can never match here. A call that names no thread comes from a Codex too old to
@@ -776,9 +778,11 @@ fn codex_bind_step(
     let params = &message["params"];
     let probe = &params["arguments"]["bind"];
     let is_probe = params["name"] == "amesh_whoami" && probe.is_string();
-    let thread = params["_meta"]["threadId"]
+    let meta = &params["_meta"];
+    let thread = meta["x-codex-turn-metadata"]["session_id"]
         .as_str()
         .filter(|id| !id.is_empty())
+        .or_else(|| meta["threadId"].as_str().filter(|id| !id.is_empty()))
         .map(str::to_string)
         .or_else(codex_thread_env);
     let bound = match thread.as_deref() {

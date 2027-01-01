@@ -99,6 +99,8 @@ On Windows, a hub started by Codex can end when Codex exits. Run `amesh serve --
 
 A thread admits one turn at a time. While a turn amesh started is running on the thread, `codex exec --remote unix:// … resume <id>` cannot start another one and exits with `already has an active turn`; wait for that turn to end and run the command again, or open a new thread. The native check retries the round on that message (`tests/native_hosts.py`, `codex_session`).
 
+Multi-agent v2 sub-agents share the peer of their session.
+
 ### OpenCode v2
 
 ```bash

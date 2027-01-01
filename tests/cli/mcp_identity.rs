@@ -384,6 +384,13 @@ fn whoami(meta: Value) -> Value {
         "params": {"name": "amesh_whoami", "arguments": {}, "_meta": meta}})
 }
 
+/* as Codex stamps a call its model makes: the session bears the id of its root thread, and a
+sub-agent's thread is part of that session */
+fn whoami_from(thread: &str, session: &str) -> Value {
+    whoami(json!({"threadId": thread,
+        "x-codex-turn-metadata": {"session_id": session, "thread_id": thread}}))
+}
+
 #[test]
 fn codex_mcp_takes_back_its_thread_name_after_resume() {
     let resume = Resume::start(Target::Relayed, "target");
@@ -443,6 +450,43 @@ fn codex_mcp_binds_the_thread_named_by_a_tool_call() {
         resume.probes.lock().unwrap().is_empty(),
         "a refused thread is never relayed"
     );
+}
+
+#[test]
+fn codex_mcp_of_a_sub_agent_speaks_under_its_sessions_name() {
+    let resume = Resume::start(Target::Refused, "root");
+    let home = resume.sandbox.root.join("root");
+    fs::create_dir(&home).unwrap();
+    let mut root = Mcp::start(resume.sandbox.command(), &home, &[]);
+    root.call(whoami_from("root", "root"));
+    assert!(
+        resume.wait_for_drainer(&resume.expected),
+        "the session's own MCP serves its name"
+    );
+    let who = resume
+        .mcp
+        .lock()
+        .unwrap()
+        .call(whoami_from("target", "root"));
+    assert_eq!(
+        who["result"]["content"][0]["text"],
+        resume.expected.as_str(),
+        "{who}"
+    );
+    assert_eq!(
+        resume.rows(),
+        vec![(resume.expected.clone(), "root".to_string())],
+        "the sub-agent is no peer of its own"
+    );
+    /* the session's drainer ends with its MCP, so the next one is the sub-agent's: for the
+    same name, and the only one it keeps */
+    root.close();
+    assert!(
+        resume.wait_for_drainer(&resume.expected),
+        "log={}",
+        resume.log()
+    );
+    assert!(!hook_ws_alive(&format!("{}-2", resume.expected)));
 }
 
 /* waits out the probe window: past it, a process with no thread would have to register */
@@ -673,6 +717,19 @@ fn codex_pinned_mcp_names_its_thread_before_it_registers_or_drains() {
         asks["asks"].as_array().unwrap().is_empty(),
         "A's ask is closed, not handed to B: {asks}"
     );
+    mcp.close();
+}
+
+#[test]
+fn codex_pinned_mcp_of_a_sub_agent_leaves_the_pin_with_its_session() {
+    let (sandbox, home) = pinned_after_a_previous_run();
+    let pinned = sandbox.id("pinned");
+    let mut mcp = Mcp::start(sandbox.command(), &home, &["--peer-id", pinned]);
+    let who = mcp.call(whoami_from("B", "A"));
+    assert_eq!(who["result"]["content"][0]["text"], pinned, "{who}");
+    assert_eq!(row_session(&sandbox, pinned), "A");
+    let asks = sandbox.json(&["peer", "asks", "--peer-id", pinned], None);
+    assert_eq!(asks["asks"][0]["text"], "for A only", "{asks}");
     mcp.close();
 }
 
